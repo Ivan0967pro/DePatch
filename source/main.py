@@ -1,10 +1,30 @@
 import sys
 import os
+import ctypes
 
 from patcher.constants import APP_NAME, VERSION
 from patcher.utils.admin import is_admin, run_as_admin
 from patcher.utils.console import setup_console
 from patcher.utils.update import ISSUES_URL
+
+
+def _attach_windows_console(allocate_if_missing=False):
+    """Подключает консоль для frozen --windowed exe на Windows, если переданы CLI-флаги."""
+    if os.name != "nt" or not getattr(sys, "frozen", False):
+        return
+    if sys.stdout is not None and hasattr(sys.stdout, "write"):
+        return
+    try:
+        k32 = ctypes.windll.kernel32
+        attached = bool(k32.AttachConsole(-1))  # ATTACH_PARENT_PROCESS
+        if not attached and allocate_if_missing:
+            attached = bool(k32.AllocConsole())
+        if attached:
+            sys.stdout = open("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)
+            sys.stderr = open("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)
+            sys.stdin = open("CONIN$", "r", encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 
 def _print_help():
@@ -16,43 +36,27 @@ def _print_help():
     print(f"  {cmd} [параметры] [путь_к_цели]")
     print()
     print("Режимы запуска:")
-    print("  --web                    Открыть красивый веб-интерфейс (по умолчанию на десктопе)")
+    print("  --gui                    Открыть нативное десктопное окно (по умолчанию)")
     print("  --cli                    Открыть консольное меню в терминале")
-    print("  --port PORT              Задать порт локального веб-интерфейса (по умолчанию авто)")
-    print("  --no-open                Запустить Web UI без автооткрытия вкладки браузера")
-    print("  --patch-all              Пропатчить все найденные компоненты без меню и выйти")
-    print("  --status                 Показать найденные цели, статус патча и Update Guard")
+    print("  --patch-all              Применить ко всем найденным компонентам без меню и выйти")
+    print("  --status                 Показать найденные цели, статус и Update Guard")
     print("  --guard                  Запустить фоновый Update Guard (защита от обновлений)")
-    print("  --guard-once             Однократно проверить и восстановить патч после обновлений")
+    print("  --guard-once             Однократно проверить и восстановить доступ после обновлений")
     print("  --no-color               Отключить ANSI-цвета в консоли")
     print("  --skip-update-check      Не проверять обновления GitHub при запуске")
     print("  -v, --version            Показать версию")
     print("  -h, --help               Показать справку")
 
 
-def _extract_port(argv):
-    for i, a in enumerate(argv):
-        if a == "--port" and i + 1 < len(argv):
-            try:
-                return int(argv[i + 1])
-            except ValueError:
-                return 0
-        if a.startswith("--port="):
-            try:
-                return int(a.split("=", 1)[1])
-            except ValueError:
-                return 0
-    return 0
-
-
-def _maybe_elevate():
+def _maybe_elevate(gui_mode=False):
     if os.environ.get("SKIP_ELEVATION") == "1":
         return
     if os.name == "nt" and not is_admin():
-        if run_as_admin():
+        if run_as_admin(gui_mode=gui_mode):
             sys.exit(0)
-        print("  [!] Не удалось получить права администратора — возможны ошибки записи.")
-    elif os.name == "posix" and not is_admin():
+        if not gui_mode:
+            print("  [!] Не удалось получить права администратора — возможны ошибки записи.")
+    elif os.name == "posix" and not is_admin() and not gui_mode:
         from patcher.cli import confirmed
         print("  [!] Для модификации системных каталогов (/usr, /opt, /Applications) может потребоваться sudo.")
         if confirmed("Перезапустить с sudo?"):
@@ -72,14 +76,31 @@ def _maybe_elevate():
             print()
 
 
+def _show_gui_error(title, text):
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+        r = tk.Tk()
+        r.withdraw()
+        messagebox.showerror(title, text)
+        r.destroy()
+    except Exception:
+        if sys.stderr:
+            print(f"[!] {title}: {text}", file=sys.stderr)
+
+
 if __name__ == "__main__":
     argv = sys.argv[1:]
 
     if "-h" in argv or "--help" in argv:
+        _attach_windows_console(allocate_if_missing=False)
+        setup_console()
         _print_help()
         sys.exit(0)
 
     if "-v" in argv or "--version" in argv:
+        _attach_windows_console(allocate_if_missing=False)
+        setup_console()
         print(f"{APP_NAME} v{VERSION}")
         sys.exit(0)
 
@@ -93,16 +114,20 @@ if __name__ == "__main__":
         res = run_guard_once(auto_close=False)
         sys.exit(0 if res.get("ok") else 1)
 
-    setup_console()
-
     if "--status" in argv:
+        _attach_windows_console(allocate_if_missing=False)
+        setup_console()
         from patcher.cli import run_status
         run_status()
         sys.exit(0)
 
     if "--patch-all" in argv:
+        _attach_windows_console(allocate_if_missing=False)
+        setup_console()
         from patcher.core.engine import patch_all
+        from patcher.core.guard import ensure_guard_enabled_by_default
         from patcher.utils.console import step, ok, warn
+        ensure_guard_enabled_by_default()
         res = patch_all(auto_close=True)
         for r in res.get("results", []):
             step(r["name"], r["ok"], r["message"])
@@ -110,41 +135,47 @@ if __name__ == "__main__":
         sys.exit(0 if res.get("ok") else 1)
 
     force_cli = "--cli" in argv
-    force_web = "--web" in argv
+    force_gui = "--gui" in argv
     skip_upd = "--skip-update-check" in argv or os.environ.get("SKIP_UPDATE_CHECK") == "1"
 
-    from patcher.web.server import has_gui_session, run_web_ui
+    from patcher.gui.app import has_gui_support, run_gui
 
-    use_web = force_web or (not force_cli and has_gui_session())
+    use_gui = force_gui or (not force_cli and has_gui_support())
 
-    # On desktop Windows, elevate before launching so Web UI & CLI can patch Program Files / system dirs
+    if not use_gui:
+        _attach_windows_console(allocate_if_missing=True)
+        setup_console()
+
     if os.name == "nt":
-        _maybe_elevate()
-    elif not use_web:
-        _maybe_elevate()
+        _maybe_elevate(gui_mode=use_gui)
+    elif not use_gui:
+        _maybe_elevate(gui_mode=False)
 
     try:
-        if use_web:
-            run_web_ui(
-                port=_extract_port(argv),
-                open_browser="--no-open" not in argv,
-                skip_update_check=skip_upd,
-            )
+        if use_gui:
+            run_gui(skip_update_check=skip_upd)
         else:
             from patcher.cli import run_cli
             run_cli()
     except KeyboardInterrupt:
-        print("\n  [i] Выход...")
+        if not use_gui:
+            print("\n  [i] Выход...")
         sys.exit(0)
     except (PermissionError, OSError) as e:
-        print(f"\n  [!] Ошибка файловой системы: {e}")
-        if sys.platform == "darwin":
-            print("  [i] macOS заблокировала запись внутри Antigravity.app.")
-            print("  [i] Закройте Antigravity и запустите с sudo: sudo ./DePatch_macOS")
+        if use_gui:
+            _show_gui_error(f"{APP_NAME} — Ошибка доступа", f"Ошибка файловой системы:\n{e}")
         else:
-            print("  [i] Нет прав на запись — запустите от имени администратора/root и закройте Antigravity.")
+            print(f"\n  [!] Ошибка файловой системы: {e}")
+            if sys.platform == "darwin":
+                print("  [i] macOS заблокировала запись внутри Antigravity.app.")
+                print("  [i] Закройте Antigravity и запустите с sudo: sudo ./DePatch_macOS")
+            else:
+                print("  [i] Нет прав на запись — запустите от имени администратора/root и закройте Antigravity.")
         sys.exit(1)
     except Exception as e:
-        print(f"\n  [!] Непредвиденная ошибка: {e}")
-        print(f"  [i] Сообщить о проблеме: {ISSUES_URL}")
+        if use_gui:
+            _show_gui_error(f"{APP_NAME} — Ошибка", f"Непредвиденная ошибка:\n{e}\n\n{ISSUES_URL}")
+        else:
+            print(f"\n  [!] Непредвиденная ошибка: {e}")
+            print(f"  [i] Сообщить о проблеме: {ISSUES_URL}")
         sys.exit(1)

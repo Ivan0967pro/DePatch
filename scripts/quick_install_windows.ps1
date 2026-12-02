@@ -36,5 +36,5 @@ try {
 }
 
 Write-Host "[+] Установлено в: $ExePath" -ForegroundColor Green
-Write-Host "[*] Запускаю DePatch (откроется веб-интерфейс в браузере)..." -ForegroundColor Cyan
+Write-Host "[*] Запускаю DePatch..." -ForegroundColor Cyan
 Start-Process -FilePath $ExePath

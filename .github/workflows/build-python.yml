@@ -76,13 +76,15 @@ jobs:
       - name: Build with PyInstaller
         run: >
           pyinstaller --onefile
+          --windowed
           --uac-admin
           --icon=icon.ico
+          --add-data "icon.ico;."
           --name="DePatch_Windows_x64"
           --noupx
           --clean
-          --hidden-import=patcher.web.server
-          --hidden-import=patcher.web.ui
+          --hidden-import=tkinter
+          --hidden-import=patcher.gui.app
           --hidden-import=patcher.core.engine
           --hidden-import=patcher.core.guard
           --version-file=version.txt
@@ -119,13 +121,15 @@ jobs:
       - name: Build with PyInstaller
         run: >
           pyinstaller --onefile
+          --windowed
           --uac-admin
           --icon=icon.ico
+          --add-data "icon.ico;."
           --name="DePatch_Windows_arm64"
           --noupx
           --clean
-          --hidden-import=patcher.web.server
-          --hidden-import=patcher.web.ui
+          --hidden-import=tkinter
+          --hidden-import=patcher.gui.app
           --hidden-import=patcher.core.engine
           --hidden-import=patcher.core.guard
           --version-file=version.txt
@@ -149,26 +153,39 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install Tk runtime libraries
+        run: sudo apt-get update -qq && sudo apt-get install -y python3-tk libtk8.6 libtcl8.6
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.13'
 
+      - name: Select Python with Tkinter support
+        run: |
+          if python -c "import tkinter" 2>/dev/null; then
+            echo "BUILD_PY=$(which python)" >> "$GITHUB_ENV"
+          else
+            sudo apt-get install -y python3-venv python3-pip
+            /usr/bin/python3 -m venv .venv-tk
+            echo "BUILD_PY=$(pwd)/.venv-tk/bin/python" >> "$GITHUB_ENV"
+          fi
+
       - name: Install build dependencies
-        run: pip install -r requirements-build.txt
+        run: "$BUILD_PY" -m pip install -r requirements-build.txt
         working-directory: source
 
       - name: Build with PyInstaller
         run: >
-          pyinstaller --onefile
+          "$BUILD_PY" -m PyInstaller --onefile
           --icon=icon.ico
           --name="DePatch_Linux_x64"
+          --hidden-import=tkinter
           --hidden-import=packaging
           --hidden-import=packaging.version
           --hidden-import=packaging.specifiers
           --hidden-import=packaging.requirements
-          --hidden-import=patcher.web.server
-          --hidden-import=patcher.web.ui
+          --hidden-import=patcher.gui.app
           --hidden-import=patcher.core.engine
           --hidden-import=patcher.core.guard
           --clean
@@ -193,26 +210,39 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install Tk runtime libraries
+        run: sudo apt-get update -qq && sudo apt-get install -y python3-tk libtk8.6 libtcl8.6
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.13'
 
+      - name: Select Python with Tkinter support
+        run: |
+          if python -c "import tkinter" 2>/dev/null; then
+            echo "BUILD_PY=$(which python)" >> "$GITHUB_ENV"
+          else
+            sudo apt-get install -y python3-venv python3-pip
+            /usr/bin/python3 -m venv .venv-tk
+            echo "BUILD_PY=$(pwd)/.venv-tk/bin/python" >> "$GITHUB_ENV"
+          fi
+
       - name: Install build dependencies
-        run: pip install -r requirements-build.txt
+        run: "$BUILD_PY" -m pip install -r requirements-build.txt
         working-directory: source
 
       - name: Build with PyInstaller
         run: >
-          pyinstaller --onefile
+          "$BUILD_PY" -m PyInstaller --onefile
           --icon=icon.ico
           --name="DePatch_Linux_arm64"
+          --hidden-import=tkinter
           --hidden-import=packaging
           --hidden-import=packaging.version
           --hidden-import=packaging.specifiers
           --hidden-import=packaging.requirements
-          --hidden-import=patcher.web.server
-          --hidden-import=patcher.web.ui
+          --hidden-import=patcher.gui.app
           --hidden-import=patcher.core.engine
           --hidden-import=patcher.core.guard
           --clean
@@ -255,23 +285,23 @@ jobs:
           pyinstaller --onefile \
             --name="DePatch_macOS" \
             --target-arch universal2 \
+            --hidden-import=tkinter \
             --hidden-import=packaging \
             --hidden-import=packaging.version \
             --hidden-import=packaging.specifiers \
             --hidden-import=packaging.requirements \
-            --hidden-import=patcher.web.server \
-            --hidden-import=patcher.web.ui \
+            --hidden-import=patcher.gui.app \
             --hidden-import=patcher.core.engine \
             --hidden-import=patcher.core.guard \
             --clean \
             main.py || pyinstaller --onefile \
             --name="DePatch_macOS" \
+            --hidden-import=tkinter \
             --hidden-import=packaging \
             --hidden-import=packaging.version \
             --hidden-import=packaging.specifiers \
             --hidden-import=packaging.requirements \
-            --hidden-import=patcher.web.server \
-            --hidden-import=patcher.web.ui \
+            --hidden-import=patcher.gui.app \
             --hidden-import=patcher.core.engine \
             --hidden-import=patcher.core.guard \
             --clean \
@@ -327,16 +357,21 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: "DePatch ${{ github.ref_name }} — Web UI, Antigravity 2.0 и Update Guard"
+          name: "DePatch ${{ github.ref_name }} — Нативный интерфейс и Update Guard"
           files: release-assets/*
           generate_release_notes: true
           body: |
-            ## ⚡ DePatch `${{ github.ref_name }}`
+            ## DePatch `${{ github.ref_name }}`
 
-            Полностью русскоязычный инструмент с **Web UI**, **CLI** и фоновой авто-защитой **Update Guard** для снятия региональных ограничений в **Google Antigravity 2.0**, **Antigravity IDE**, **Antigravity CLI (`agy`)** и **Gemini в VS Code**.
+            Нативное десктопное приложение (без браузера и лишних консольных окон) на русском языке для снятия региональных ограничений в **Google Antigravity 2.0**, **Antigravity IDE**, **Antigravity CLI (`agy`)** и **Gemini в VS Code**.
 
-            ### 🚀 Установка в 1 клик
-            - **Windows (PowerShell):**
+            ### Что нового
+            - **Нативное окно приложения** вместо браузерного интерфейса — скачал `.exe`, запустил и сразу работаешь в аккуратном окне (с тёмным заголовком Windows 11, поддержкой HiDPI и системным выбором файлов).
+            - **Сдержанный минималистичный дизайн** без градиентов и лишнего визуального шума.
+            - **Update Guard включён по умолчанию** — фоновый контроль файлов через `os.stat()` и Планировщик задач Windows (без UAC) активируется автоматически при первом запуске и сохраняет доступ после обновлений Antigravity.
+
+            ### Установка в 1 клик
+            - **Windows:** скачайте `DePatch_Windows_x64.exe` (или `arm64.exe`) ниже и запустите двойным кликом, либо в PowerShell:
               ```powershell
               irm https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/quick_install_windows.ps1 | iex
               ```
@@ -349,12 +384,11 @@ jobs:
               curl -fsSL https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/quick_install_macos.sh | bash
               ```
 
-            ### 📦 Файлы в этом релизе
-            - `DePatch_Windows_x64.exe` / `DePatch_Windows_arm64.exe` — автономные сборки для Windows (Python не требуется)
+            ### Файлы в релизе
+            - `DePatch_Windows_x64.exe` / `DePatch_Windows_arm64.exe` — автономные Windows-приложения (Python не нужен)
             - `DePatch_Linux_x64` / `DePatch_Linux_arm64` — автономные сборки для Ubuntu / Linux
             - `DePatch_macOS` — сборка для macOS (`universal2`)
             - `DePatch_Windows.zip`, `DePatch_Ubuntu_Linux.tar.gz`, `DePatch_macOS.tar.gz` — архивы с исходниками и лаунчерами
             - `SHA256SUMS.txt` — контрольные суммы всех файлов
 
             ---
-

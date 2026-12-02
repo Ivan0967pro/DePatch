@@ -18,14 +18,14 @@ fi
 chmod +x "$LAUNCHER" "$ROOT_DIR/run_linux.sh" "$SCRIPT_DIR/build_linux.sh" 2>/dev/null || true
 
 if command -v apt-get >/dev/null 2>&1; then
-    if ! command -v python3 >/dev/null 2>&1 || ! python3 -c "import packaging" >/dev/null 2>&1; then
-        echo "[*] Установка python3 и python3-packaging через apt..."
+    if ! command -v python3 >/dev/null 2>&1 || ! python3 -c "import packaging, tkinter" >/dev/null 2>&1; then
+        echo "[*] Установка python3, python3-tk и python3-packaging через apt..."
         if [ "$(id -u)" -eq 0 ]; then
             apt-get update -qq
-            apt-get install -y python3 python3-venv python3-packaging
+            apt-get install -y python3 python3-venv python3-tk python3-packaging
         else
             sudo apt-get update -qq
-            sudo apt-get install -y python3 python3-venv python3-packaging
+            sudo apt-get install -y python3 python3-venv python3-tk python3-packaging
         fi
     fi
 fi
@@ -46,10 +46,10 @@ cat > "$APP_DIR/depatch.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=DePatch
-Comment=DePatch — Google Antigravity & Gemini Unlock (Web UI)
+Comment=DePatch — снятие региональных ограничений Google Antigravity и Gemini
 Exec=$LAUNCHER
 Path=$ROOT_DIR
-Terminal=true
+Terminal=false
 Categories=Development;Utility;
 EOF
 

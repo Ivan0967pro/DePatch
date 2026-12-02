@@ -92,18 +92,20 @@ def _config_path():
 
 def load_config():
     p = _config_path()
+    default = {"paths": {}, "guard_interval_sec": 15, "guard_opt_out": False}
     if not os.path.isfile(p):
-        return {"paths": {}, "guard_interval_sec": 15}
+        return dict(default, paths={})
     try:
         with open(p, "r", encoding="utf-8") as f:
             data = json.load(f)
         if not isinstance(data, dict):
-            return {"paths": {}, "guard_interval_sec": 15}
+            return dict(default, paths={})
         data.setdefault("paths", {})
         data.setdefault("guard_interval_sec", 15)
+        data.setdefault("guard_opt_out", False)
         return data
     except Exception:
-        return {"paths": {}, "guard_interval_sec": 15}
+        return dict(default, paths={})
 
 
 def save_config(cfg):
@@ -701,7 +703,7 @@ def _patch_vscode_core(js_path, agy_path, force=False, auto_close=False):
 
 
 def patch_target(target_id, path=None, force=False, auto_close=False):
-    """Non-interactive patch entry point for Web UI, Guard, and CLI."""
+    """Non-interactive patch entry point for GUI, Guard, and CLI."""
     paths = _resolve_target_paths({target_id: path} if path else None)
     if target_id == "manager":
         return _patch_manager_core(paths["manager"], force=force, auto_close=auto_close)
@@ -715,7 +717,7 @@ def patch_target(target_id, path=None, force=False, auto_close=False):
 
 
 def restore_target(target_id, path=None):
-    """Non-interactive restore from backup for Web UI and CLI."""
+    """Non-interactive restore from backup for GUI and CLI."""
     paths = _resolve_target_paths({target_id: path} if path else None)
 
     def _restore_file(target_path, bak_ext, resign_bin=False, resign_app=False):

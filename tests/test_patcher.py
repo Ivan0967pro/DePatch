@@ -1,12 +1,9 @@
 import os
 import sys
-import json
-import threading
 import tempfile
 import unittest
-import urllib.request
-import urllib.error
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = REPO_ROOT / "source"
@@ -22,8 +19,7 @@ from patcher.manager import patcher as mgr_patcher
 from patcher.vscode import discovery as vs_discovery
 from patcher.vscode import patcher as vs_patcher
 from patcher.core import engine, guard
-from patcher.web import server as web_server
-from unittest import mock
+from patcher.gui import app as gui_app
 
 
 class DummyGate:
@@ -36,7 +32,7 @@ class DummyGate:
 class TestConstantsAndAtomic(unittest.TestCase):
     def test_versions(self):
         self.assertEqual(constants.APP_NAME, "DePatch")
-        self.assertEqual(constants.VERSION, "2.0.1")
+        self.assertEqual(constants.VERSION, "2.1.0")
         self.assertEqual(constants.MIN_AG_VERSION, "2.5.5")
         self.assertEqual(constants.MIN_ANTIGRAVITY_VERSION, "2.15.0")
 
@@ -169,7 +165,7 @@ class TestVscodePatcherAndDiscovery(unittest.TestCase):
             self.assertEqual(vs_discovery.resolve_extension_path(tmp), str(ext_js))
 
 
-class TestEngineAndWebUI(unittest.TestCase):
+class TestEngineAndDesktopGUI(unittest.TestCase):
     def test_antigravity_2_is_first_in_priority(self):
         self.assertEqual(engine.TARGET_ORDER[0], "manager")
         items = engine.discover_all()
@@ -177,39 +173,17 @@ class TestEngineAndWebUI(unittest.TestCase):
         self.assertEqual(items[0]["name"], "Antigravity 2.0")
         self.assertTrue(items[0]["featured"])
 
-    def test_web_ui_server_html_and_api(self):
-        srv, token, _ev = web_server.create_server("127.0.0.1", 0)
-        port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
-        t.start()
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
-                html = resp.read().decode("utf-8")
-                self.assertEqual(resp.status, 200)
-                self.assertIn("DePatch", html)
-                self.assertIn("Antigravity 2.0", html)
-
-            # Without token -> 403
-            with self.assertRaises(urllib.error.HTTPError) as ctx:
-                urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=5)
-            try:
-                self.assertEqual(ctx.exception.code, 403)
-            finally:
-                ctx.exception.close()
-
-            # With token -> 200 JSON with Antigravity 2.0 first
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{port}/api/state",
-                headers={"X-DePatch-Token": token},
-            )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-                self.assertTrue(payload["ok"])
-                self.assertEqual(payload["app"]["name"], "DePatch")
-                self.assertEqual(payload["targets"][0]["id"], "manager")
-        finally:
-            srv.shutdown()
-            srv.server_close()
+    def test_desktop_gui_module_helpers_and_no_web_module(self):
+        self.assertFalse((SRC_DIR / "patcher" / "web").exists())
+        self.assertTrue(callable(gui_app.run_gui))
+        self.assertTrue(callable(gui_app.has_gui_support))
+        self.assertTrue(gui_app._resource_path("icon.ico").endswith("icon.ico"))
+        short = gui_app._shorten_path(r"C:\Users\ivanp\AppData\Local\Programs\antigravity\resources\bin\language_server.exe", 50)
+        self.assertLessEqual(len(short), 50)
+        self.assertIn("...", short)
+        self.assertTrue(short.endswith("language_server.exe"))
+        self.assertIn("patched", gui_app.STATUS_LABELS)
+        self.assertIn("unpatched", gui_app.STATUS_LABELS)
 
 
 class TestLauncherScriptsLineEndings(unittest.TestCase):
@@ -247,7 +221,7 @@ class TestUpdateGuardAndLocalization(unittest.TestCase):
             sample.write_bytes(b"abc123")
             with (
                 mock.patch.object(guard, "resolve_watch_paths", return_value=[str(sample)]),
-                mock.patch.object(guard, "run_guard_once") as mock_once,
+                mock.patch.object(guard, "run_guard_once", return_value={"ok": True}) as mock_once,
                 mock.patch.object(guard, "append_guard_log"),
                 mock.patch.object(guard, "_write_guard_pid"),
                 mock.patch.object(guard, "_clear_guard_pid"),
@@ -257,12 +231,35 @@ class TestUpdateGuardAndLocalization(unittest.TestCase):
                 # Должен отработать только один стартовый прогон, без повторного скана при неизменных файлах
                 self.assertEqual(mock_once.call_count, 1)
 
+    def test_guard_enabled_by_default_and_respects_opt_out(self):
+        with (
+            mock.patch.object(guard, "load_config", return_value={"guard_opt_out": False}),
+            mock.patch.object(guard, "get_autostart_status", side_effect=[
+                {"enabled": False, "platform": "windows", "method": "не настроено"},
+                {"enabled": True, "platform": "windows", "method": "Планировщик задач Windows (без UAC)"},
+            ]),
+            mock.patch.object(guard, "install_autostart", return_value={"ok": True, "message": "ok"}) as mock_install,
+            mock.patch.object(guard, "append_guard_log"),
+        ):
+            res = guard.ensure_guard_enabled_by_default()
+            self.assertTrue(res["auto_installed"])
+            mock_install.assert_called_once()
+
+        with (
+            mock.patch.object(guard, "load_config", return_value={"guard_opt_out": True}),
+            mock.patch.object(guard, "get_autostart_status", return_value={"enabled": False}),
+            mock.patch.object(guard, "install_autostart") as mock_install2,
+        ):
+            res2 = guard.ensure_guard_enabled_by_default()
+            self.assertFalse(res2["auto_installed"])
+            mock_install2.assert_not_called()
+
     def test_update_module_uses_depatch_branding(self):
         src = (SRC_DIR / "patcher" / "utils" / "update.py").read_text(encoding="utf-8")
         self.assertIn("DePatch/{VERSION}", src)
         self.assertNotIn("OpenAGPatcher", src)
         self.assertNotIn("Open Antigravity Patcher", src)
-        self.assertEqual(update_utils._parse_version("v2.0.1"), (2, 0, 1))
+        self.assertEqual(update_utils._parse_version("v2.1.0"), (2, 1, 0))
 
 
 if __name__ == "__main__":

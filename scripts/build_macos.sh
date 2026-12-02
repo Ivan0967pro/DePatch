@@ -24,12 +24,12 @@ cd "$SRC_DIR"
     --onefile \
     --name="$OUTPUT_NAME" \
     --target-arch "$TARGET_ARCH" \
+    --hidden-import=tkinter \
     --hidden-import=packaging \
     --hidden-import=packaging.version \
     --hidden-import=packaging.specifiers \
     --hidden-import=packaging.requirements \
-    --hidden-import=patcher.web.server \
-    --hidden-import=patcher.web.ui \
+    --hidden-import=patcher.gui.app \
     --hidden-import=patcher.core.engine \
     --hidden-import=patcher.core.guard \
     --clean \

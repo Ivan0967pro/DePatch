@@ -149,7 +149,7 @@ def print_banner():
     print(f"  {_frame_border('╔', '═', '╗')}")
     print(f"  {_frame_row(title_left, title_right)}")
     print(f"  {_frame_row(color('Снятие региональных ограничений Google', COLOR_CYAN))}")
-    print(f"  {_frame_row(color('Web UI • Update Guard • Win / Linux / macOS', COLOR_GREEN))}")
+    print(f"  {_frame_row(color('Desktop GUI • Update Guard • Win / Linux / macOS', COLOR_GREEN))}")
     print(f"  {_frame_border('╟', '─', '╢')}")
     print(f"  {_frame_row(repo_line)}")
     print(f"  {_frame_border('╚', '═', '╝')}")

@@ -59,6 +59,7 @@ from patcher.core.guard import (
     get_autostart_status,
     install_autostart,
     uninstall_autostart,
+    ensure_guard_enabled_by_default,
     run_guard_once,
 )
 
@@ -242,11 +243,11 @@ def show_about():
     print("  для Google Antigravity 2.0, Antigravity IDE, Antigravity CLI (agy) и Gemini VS Code.")
     print()
     hint("Возможности:")
-    print(f"   • {color('Веб-интерфейс (Web UI)', COLOR_GREEN)}      — удобное локальное веб-меню (127.0.0.1)")
+    print(f"   • {color('Нативный GUI', COLOR_GREEN)}                — аккуратное десктопное окно без браузера")
     print(f"   • {color('Antigravity 2.0 (#1)', COLOR_GREEN)}        — бинарный патч language_server (x64 & ARM64)")
     print(f"   • {color('Antigravity IDE', COLOR_GREEN)}             — патч main.js + автоочистка кэша")
     print(f"   • {color('Antigravity CLI & VS Code', COLOR_GREEN)}   — патч agy и расширения google.google-antigravity")
-    print(f"   • {color('Update Guard', COLOR_GREEN)}                — авто-защита от слёта патча при обновлениях")
+    print(f"   • {color('Update Guard', COLOR_GREEN)}                — авто-защита от обновлений (включена по умолчанию)")
     print()
     hint("Ссылки и лицензия:")
     repo_link = link(REPO_URL, REPO_URL.replace("https://", ""), COLOR_CYAN, COLOR_UNDERLINE)
@@ -316,7 +317,7 @@ _CLI_FLAGS = {
     "--skip-update-check",
     "--help", "-h",
     "--version", "-v",
-    "--cli", "--web", "--no-open",
+    "--cli", "--gui",
     "--guard", "--guard-once", "--patch-all",
 }
 
@@ -325,18 +326,7 @@ def _discover_targets(cli_args=None):
     if cli_args is None:
         cli_args = sys.argv[1:]
 
-    args = []
-    skip_next = False
-    for a in cli_args:
-        if skip_next:
-            skip_next = False
-            continue
-        if a == "--port":
-            skip_next = True
-            continue
-        if a in _CLI_FLAGS or a.startswith("--port="):
-            continue
-        args.append(a)
+    args = [a for a in cli_args if a not in _CLI_FLAGS]
 
     overrides = {}
     if args:
@@ -385,6 +375,7 @@ def run_status():
 
 
 def run_cli():
+    ensure_guard_enabled_by_default()
     manager_path, main_js_path, agy_path, vscode_path, vscode_agy_path, searched = _discover_targets()
 
     if "--skip-update-check" not in sys.argv and os.environ.get("SKIP_UPDATE_CHECK") != "1":
@@ -412,7 +403,7 @@ def run_cli():
         guard_st = get_autostart_status()
         g_label = "Отключить Update Guard" if guard_st["enabled"] else "Включить Update Guard"
         print_menu_row("10", g_label, "авто-восстановление после обнов Antigravity", COLOR_CYAN)
-        print_menu_row("11", "Открыть веб-интерфейс (Web UI)", "красивое меню в браузере", COLOR_CYAN)
+        print_menu_row("11", "Открыть графический интерфейс", "нативное десктопное окно", COLOR_CYAN)
         print_menu_row("12", "Указать путь вручную", "Antigravity 2.0 / IDE / CLI / VS Code", COLOR_CYAN)
         print_menu_row("13", "Проверить обновления DePatch", "GitHub Releases", COLOR_CYAN)
         print_menu_row("14", "О программе", "информация и GitHub", COLOR_CYAN)
@@ -507,8 +498,8 @@ def run_cli():
                 (ok if r["ok"] else err)(r["message"])
                 run_guard_once(auto_close=False)
         elif choice == "11":
-            from patcher.web.server import run_web_ui
-            run_web_ui(skip_update_check=True)
+            from patcher.gui.app import run_gui
+            run_gui(skip_update_check=True)
             handled = False
         elif choice == "12":
             print_menu_section("ВЫБОР ПУТИ ВРУЧНУЮ")

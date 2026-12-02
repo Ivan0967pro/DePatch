@@ -1,0 +1,1031 @@
+import os
+import sys
+import ctypes
+import platform
+import threading
+import webbrowser
+
+from patcher.constants import APP_NAME, VERSION, DOWNLOAD_URL
+from patcher.utils.admin import is_admin
+from patcher.utils.update import (
+    REPO_URL,
+    RELEASES_URL,
+    check_for_updates,
+    get_last_update_result,
+)
+from patcher.core.engine import (
+    discover_all,
+    load_config,
+    set_custom_path,
+    patch_target,
+    restore_target,
+    patch_all,
+)
+from patcher.core.guard import (
+    run_guard_once,
+    get_autostart_status,
+    install_autostart,
+    uninstall_autostart,
+    ensure_guard_enabled_by_default,
+    read_guard_logs,
+    append_guard_log,
+)
+
+# Сдержанная нейтральная палитра без неоновых градиентов и визуального шума
+THEME = {
+    "bg": "#141416",
+    "surface": "#1c1c20",
+    "surface_alt": "#111114",
+    "surface_hover": "#232329",
+    "border": "#2a2a32",
+    "border_strong": "#3c3c47",
+    "divider": "#23232a",
+    "text": "#ededf0",
+    "text_sec": "#9c9ca8",
+    "text_muted": "#6e6e7a",
+    "accent": "#2f6feb",
+    "accent_hover": "#3c7bf4",
+    "accent_active": "#245bc7",
+    "accent_text": "#ffffff",
+    "btn_bg": "#24242b",
+    "btn_hover": "#2e2e37",
+    "btn_active": "#1e1e24",
+    "btn_border": "#363642",
+    "btn_text": "#e4e4ea",
+    "btn_dis_bg": "#19191d",
+    "btn_dis_border": "#25252c",
+    "btn_dis_text": "#52525d",
+    "danger_bg": "#261a1c",
+    "danger_hover": "#332023",
+    "danger_active": "#1f1517",
+    "danger_border": "#572c32",
+    "danger_text": "#ee8888",
+    "ok": "#34c77b",
+    "warn": "#e5a93b",
+    "err": "#e55353",
+    "dim": "#60606b",
+    "tag_bg": "#24242c",
+    "tag_text": "#b8b8c4",
+    "banner_bg": "#16241d",
+    "banner_border": "#27533c",
+    "banner_text": "#b7ebd0",
+}
+
+STATUS_LABELS = {
+    "patched": ("Пропатчен", THEME["ok"]),
+    "unpatched": ("Требуется патч", THEME["warn"]),
+    "locked": ("Файл занят", THEME["warn"]),
+    "not_found": ("Не найден", THEME["dim"]),
+    "unknown": ("Неизвестная сборка", THEME["err"]),
+}
+
+
+def has_gui_support():
+    """Возвращает True, если доступен Tkinter и графическая сессия ОС."""
+    if os.name != "nt" and sys.platform != "darwin":
+        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            return False
+    try:
+        import tkinter  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _resource_path(filename):
+    """Находит ресурс рядом с исходниками или внутри распакованного PyInstaller бандла."""
+    bases = []
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        bases.append(sys._MEIPASS)
+    bases.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
+    bases.append(os.getcwd())
+    for base in bases:
+        p = os.path.join(base, filename)
+        if os.path.isfile(p):
+            return p
+    return ""
+
+
+def _os_label():
+    if os.name == "nt":
+        arch = platform.machine() or "x64"
+        if arch.lower() in ("amd64", "x86_64"):
+            arch = "x64"
+        return f"Windows {arch}"
+    if sys.platform == "darwin":
+        return f"macOS ({platform.machine() or 'arm64'})"
+    try:
+        with open("/etc/os-release", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("PRETTY_NAME="):
+                    val = line.split("=", 1)[1].strip().strip('"')
+                    return f"{val} ({platform.machine()})"
+    except Exception:
+        pass
+    return f"Linux ({platform.machine()})"
+
+
+def _shorten_path(path, max_len=64):
+    """Аккуратно сокращает длинный путь в середине, сохраняя диск/корень и имя файла."""
+    if not path or len(path) <= max_len:
+        return path
+    head_len = max(14, int(max_len * 0.38))
+    tail_len = max(20, max_len - head_len - 3)
+    return f"{path[:head_len]}...{path[-tail_len:]}"
+
+
+def _enable_windows_dpi_awareness():
+    if os.name != "nt":
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def _apply_windows_dark_titlebar(root):
+    """Включает нативную тёмную рамку окна Windows 10/11 под цвет фона #141416."""
+    if os.name != "nt":
+        return
+    try:
+        root.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
+        if not hwnd:
+            hwnd = root.winfo_id()
+        dwm = ctypes.windll.dwmapi.DwmSetWindowAttribute
+        dark = ctypes.c_int(1)
+        if dwm(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark)) != 0:
+            dwm(hwnd, 19, ctypes.byref(dark), ctypes.sizeof(dark))
+        # COLORREF = 0x00BBGGRR для #141416
+        caption_bg = ctypes.c_int(0x00161414)
+        dwm(hwnd, 35, ctypes.byref(caption_bg), ctypes.sizeof(caption_bg))
+        caption_fg = ctypes.c_int(0x00F0EDED)
+        dwm(hwnd, 36, ctypes.byref(caption_fg), ctypes.sizeof(caption_fg))
+        border_col = ctypes.c_int(0x00322A2A)
+        dwm(hwnd, 34, ctypes.byref(border_col), ctypes.sizeof(border_col))
+    except Exception:
+        pass
+
+
+def _ui_fonts():
+    if os.name == "nt":
+        sans = "Segoe UI"
+        mono = "Consolas"
+    elif sys.platform == "darwin":
+        sans = "Helvetica Neue"
+        mono = "Menlo"
+    else:
+        sans = "DejaVu Sans"
+        mono = "DejaVu Sans Mono"
+    return {
+        "title": (sans, 14, "bold"),
+        "section": (sans, 9, "bold"),
+        "card_title": (sans, 10, "bold"),
+        "body": (sans, 9),
+        "small": (sans, 8),
+        "btn": (sans, 9),
+        "btn_bold": (sans, 9, "bold"),
+        "mono": (mono, 8),
+        "log": (mono, 8),
+    }
+
+
+def run_gui(skip_update_check=False):
+    """Запускает нативное десктопное окно DePatch (без браузера)."""
+    _enable_windows_dpi_awareness()
+
+    import tkinter as tk
+    from tkinter import filedialog, messagebox
+
+    fonts = _ui_fonts()
+
+    class FlatButton(tk.Frame):
+        """Плоская кнопка с чёткой рамкой 1px, hover-состоянием и нативным откликом."""
+
+        def __init__(self, master, text, command=None, variant="secondary", padx=12, pady=5, width=None):
+            self._variant = variant
+            self._command = command
+            self._enabled = True
+            self._hovered = False
+
+            super().__init__(master, bd=0, highlightthickness=0, padx=1, pady=1)
+            font = fonts["btn_bold"] if variant == "primary" else fonts["btn"]
+            lbl_kw = {
+                "text": text,
+                "font": font,
+                "padx": padx,
+                "pady": pady,
+                "anchor": "center",
+            }
+            if width is not None:
+                lbl_kw["width"] = width
+            self._label = tk.Label(self, **lbl_kw)
+            self._label.pack(fill="both", expand=True)
+
+            for w in (self, self._label):
+                w.bind("<Enter>", self._on_enter)
+                w.bind("<Leave>", self._on_leave)
+                w.bind("<ButtonPress-1>", self._on_press)
+                w.bind("<ButtonRelease-1>", self._on_release)
+
+            self._apply_colors()
+
+        def _palette(self):
+            if not self._enabled:
+                return THEME["btn_dis_bg"], THEME["btn_dis_border"], THEME["btn_dis_text"]
+            if self._variant == "primary":
+                bg = THEME["accent_hover"] if self._hovered else THEME["accent"]
+                return bg, bg, THEME["accent_text"]
+            if self._variant == "danger":
+                bg = THEME["danger_hover"] if self._hovered else THEME["danger_bg"]
+                return bg, THEME["danger_border"], THEME["danger_text"]
+            bg = THEME["btn_hover"] if self._hovered else THEME["btn_bg"]
+            return bg, THEME["btn_border"], THEME["btn_text"]
+
+        def _apply_colors(self, pressed=False):
+            bg, border, fg = self._palette()
+            if pressed and self._enabled:
+                if self._variant == "primary":
+                    bg = THEME["accent_active"]
+                    border = bg
+                elif self._variant == "danger":
+                    bg = THEME["danger_active"]
+                else:
+                    bg = THEME["btn_active"]
+            self.configure(bg=border)
+            self._label.configure(
+                bg=bg,
+                fg=fg,
+                cursor="hand2" if self._enabled else "arrow",
+            )
+
+        def set_text(self, text):
+            self._label.configure(text=text)
+
+        def set_variant(self, variant):
+            self._variant = variant
+            self._label.configure(font=fonts["btn_bold"] if variant == "primary" else fonts["btn"])
+            self._apply_colors()
+
+        def set_enabled(self, enabled):
+            self._enabled = bool(enabled)
+            if not self._enabled:
+                self._hovered = False
+            self._apply_colors()
+
+        def _on_enter(self, _e):
+            if self._enabled:
+                self._hovered = True
+                self._apply_colors()
+
+        def _on_leave(self, _e):
+            if self._hovered:
+                self._hovered = False
+                self._apply_colors()
+
+        def _on_press(self, _e):
+            if self._enabled:
+                self._apply_colors(pressed=True)
+
+        def _on_release(self, e):
+            if not self._enabled:
+                return
+            self._apply_colors(pressed=False)
+            x, y = e.x, e.y
+            w, h = self._label.winfo_width(), self._label.winfo_height()
+            if 0 <= x <= w and 0 <= y <= h and self._command:
+                self._command()
+
+    class FlatCheckbox(tk.Frame):
+        """Аккуратный плоский чекбокс в тёмной теме без стандартных белых рамок Tk."""
+
+        def __init__(self, master, text, variable, bg=None):
+            bg = bg or THEME["bg"]
+            super().__init__(master, bg=bg, cursor="hand2")
+            self._var = variable
+            self._bg = bg
+
+            self._box = tk.Canvas(self, width=16, height=16, bg=bg, highlightthickness=0, bd=0, cursor="hand2")
+            self._box.pack(side="left", padx=(0, 7))
+            self._lbl = tk.Label(self, text=text, bg=bg, fg=THEME["text_sec"], font=fonts["body"], cursor="hand2")
+            self._lbl.pack(side="left")
+
+            for w in (self, self._box, self._lbl):
+                w.bind("<Button-1>", self._toggle)
+            self._draw()
+
+        def _toggle(self, _e=None):
+            self._var.set(not self._var.get())
+            self._draw()
+
+        def _draw(self):
+            self._box.delete("all")
+            checked = bool(self._var.get())
+            fill = THEME["accent"] if checked else THEME["surface"]
+            outline = THEME["accent"] if checked else THEME["border_strong"]
+            self._box.create_rectangle(1, 1, 14, 14, fill=fill, outline=outline, width=1)
+            if checked:
+                self._box.create_line(4, 8, 7, 11, fill="#ffffff", width=2)
+                self._box.create_line(7, 11, 12, 4, fill="#ffffff", width=2)
+
+    class DePatchWindow:
+        def __init__(self):
+            self.root = tk.Tk()
+            self.root.title(f"{APP_NAME} {VERSION}")
+            self.root.configure(bg=THEME["bg"])
+
+            icon_path = _resource_path("icon.ico")
+            if icon_path and os.name == "nt":
+                try:
+                    self.root.iconbitmap(icon_path)
+                except Exception:
+                    pass
+
+            # Масштабируем стартовый размер окна с учётом DPI-монитора
+            try:
+                dpi_scale = max(1.0, min(1.75, self.root.winfo_fpixels("1i") / 96.0))
+            except Exception:
+                dpi_scale = 1.0
+
+            scr_w = self.root.winfo_screenwidth()
+            scr_h = self.root.winfo_screenheight()
+            win_w = min(int(790 * dpi_scale), int(scr_w * 0.92))
+            win_h = min(int(770 * dpi_scale), int(scr_h * 0.90))
+            min_w = min(int(700 * dpi_scale), win_w)
+            min_h = min(int(680 * dpi_scale), win_h)
+            pos_x = max(0, (scr_w - win_w) // 2)
+            pos_y = max(0, (scr_h - win_h) // 2 - 16)
+            self.root.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
+            self.root.minsize(min_w, min_h)
+
+            _apply_windows_dark_titlebar(self.root)
+
+            self._busy = False
+            self._state = None
+            self._auto_close_var = tk.BooleanVar(value=True)
+            self._target_widgets = {}
+            self._all_buttons = []
+
+            self._build_ui()
+            self.root.after(40, self._startup_init)
+
+        def _build_ui(self):
+            # ── Шапка ───────────────────────────────────────────────────────
+            header = tk.Frame(self.root, bg=THEME["bg"], padx=20, pady=14)
+            header.pack(fill="x")
+
+            h_left = tk.Frame(header, bg=THEME["bg"])
+            h_left.pack(side="left", fill="x", expand=True)
+
+            title_row = tk.Frame(h_left, bg=THEME["bg"])
+            title_row.pack(anchor="w")
+            tk.Label(
+                title_row, text=APP_NAME, bg=THEME["bg"], fg=THEME["text"], font=fonts["title"]
+            ).pack(side="left")
+            tk.Label(
+                title_row, text=f"v{VERSION}", bg=THEME["bg"], fg=THEME["text_muted"], font=fonts["body"]
+            ).pack(side="left", padx=(8, 0), pady=(3, 0))
+
+            tk.Label(
+                h_left,
+                text="Снятие региональных ограничений Google Antigravity и Gemini",
+                bg=THEME["bg"],
+                fg=THEME["text_sec"],
+                font=fonts["body"],
+            ).pack(anchor="w", pady=(2, 0))
+
+            h_right = tk.Frame(header, bg=THEME["bg"])
+            h_right.pack(side="right", anchor="n")
+            admin_txt = "Администратор" if is_admin() else "Обычный пользователь"
+            admin_col = THEME["ok"] if is_admin() else THEME["warn"]
+            tk.Label(
+                h_right, text=_os_label(), bg=THEME["bg"], fg=THEME["text_sec"], font=fonts["small"]
+            ).pack(anchor="e")
+            tk.Label(
+                h_right, text=admin_txt, bg=THEME["bg"], fg=admin_col, font=fonts["small"]
+            ).pack(anchor="e", pady=(2, 0))
+
+            self._header_divider = tk.Frame(self.root, bg=THEME["divider"], height=1)
+            self._header_divider.pack(fill="x")
+
+            # ── Скрытый баннер обновления (показывается только при новой версии) ─
+            self._upd_wrap = tk.Frame(self.root, bg=THEME["bg"], padx=20)
+            self._upd_box = tk.Frame(
+                self._upd_wrap, bg=THEME["banner_border"], padx=1, pady=1
+            )
+            self._upd_box.pack(fill="x", pady=(10, 0))
+            upd_inner = tk.Frame(self._upd_box, bg=THEME["banner_bg"], padx=12, pady=8)
+            upd_inner.pack(fill="x")
+            self._upd_label = tk.Label(
+                upd_inner, text="", bg=THEME["banner_bg"], fg=THEME["banner_text"], font=fonts["body"]
+            )
+            self._upd_label.pack(side="left")
+            self._upd_url = RELEASES_URL
+            self._upd_btn = FlatButton(
+                upd_inner, "Скачать", command=lambda: webbrowser.open(self._upd_url), variant="secondary", padx=10, pady=3
+            )
+            self._upd_btn.pack(side="right")
+
+            # ── Нижняя строка состояния (упакована заранее с side="bottom", чтобы не обрезалась) ─
+            footer = tk.Frame(self.root, bg=THEME["bg"], padx=20, pady=8)
+            footer.pack(side="bottom", fill="x")
+            self._footer_divider = tk.Frame(self.root, bg=THEME["divider"], height=1)
+            self._footer_divider.pack(side="bottom", fill="x")
+
+            self._status_lbl = tk.Label(
+                footer, text="Загрузка...", bg=THEME["bg"], fg=THEME["text_sec"], font=fonts["small"]
+            )
+            self._status_lbl.pack(side="left")
+
+            f_links = tk.Frame(footer, bg=THEME["bg"])
+            f_links.pack(side="right")
+
+            self._link_update = tk.Label(
+                f_links, text="Проверить обновления", bg=THEME["bg"], fg=THEME["text_sec"], font=fonts["small"], cursor="hand2"
+            )
+            self._link_update.pack(side="left", padx=(0, 14))
+            self._link_update.bind("<Button-1>", lambda _e: self._on_check_updates())
+            self._link_update.bind("<Enter>", lambda _e: self._link_update.configure(fg=THEME["text"]))
+            self._link_update.bind("<Leave>", lambda _e: self._link_update.configure(fg=THEME["text_sec"]))
+
+            link_gh = tk.Label(
+                f_links, text="GitHub", bg=THEME["bg"], fg=THEME["text_sec"], font=fonts["small"], cursor="hand2"
+            )
+            link_gh.pack(side="left")
+            link_gh.bind("<Button-1>", lambda _e: webbrowser.open(REPO_URL))
+            link_gh.bind("<Enter>", lambda _e: link_gh.configure(fg=THEME["text"]))
+            link_gh.bind("<Leave>", lambda _e: link_gh.configure(fg=THEME["text_sec"]))
+
+            # ── Панель общих действий ───────────────────────────────────────
+            toolbar = tk.Frame(self.root, bg=THEME["bg"], padx=20, pady=10)
+            toolbar.pack(fill="x")
+
+            self._btn_patch_all = FlatButton(
+                toolbar, "Применить ко всем", command=self._on_patch_all, variant="primary", padx=14, pady=5
+            )
+            self._btn_patch_all.pack(side="left")
+            self._all_buttons.append(self._btn_patch_all)
+
+            self._btn_refresh = FlatButton(
+                toolbar, "Обновить", command=lambda: self._reload_state(toast="Статус обновлён."), variant="secondary", padx=12, pady=5
+            )
+            self._btn_refresh.pack(side="left", padx=(8, 0))
+            self._all_buttons.append(self._btn_refresh)
+
+            self._chk_autoclose = FlatCheckbox(
+                toolbar, "Закрывать процессы при блокировке файла", self._auto_close_var, bg=THEME["bg"]
+            )
+            self._chk_autoclose.pack(side="right")
+
+            # ── Основная область ────────────────────────────────────────────
+            body = tk.Frame(self.root, bg=THEME["bg"], padx=20)
+            body.pack(fill="both", expand=True)
+
+            tk.Label(
+                body, text="КОМПОНЕНТЫ", bg=THEME["bg"], fg=THEME["text_muted"], font=fonts["section"]
+            ).pack(anchor="w", pady=(0, 5))
+
+            self._targets_frame = tk.Frame(body, bg=THEME["bg"])
+            self._targets_frame.pack(fill="x")
+
+            # ── Блок Update Guard ───────────────────────────────────────────
+            tk.Label(
+                body, text="АВТО-ЗАЩИТА ОТ ОБНОВЛЕНИЙ", bg=THEME["bg"], fg=THEME["text_muted"], font=fonts["section"]
+            ).pack(anchor="w", pady=(10, 5))
+
+            guard_border = tk.Frame(body, bg=THEME["border"], padx=1, pady=1)
+            guard_border.pack(fill="x")
+            guard_card = tk.Frame(guard_border, bg=THEME["surface"], padx=14, pady=8)
+            guard_card.pack(fill="x")
+
+            g_top = tk.Frame(guard_card, bg=THEME["surface"])
+            g_top.pack(fill="x")
+
+            g_title_left = tk.Frame(g_top, bg=THEME["surface"])
+            g_title_left.pack(side="left")
+            self._guard_dot = tk.Canvas(
+                g_title_left, width=10, height=10, bg=THEME["surface"], highlightthickness=0, bd=0
+            )
+            self._guard_dot.pack(side="left", padx=(0, 8), pady=(2, 0))
+            tk.Label(
+                g_title_left,
+                text="Update Guard",
+                bg=THEME["surface"],
+                fg=THEME["text"],
+                font=fonts["card_title"],
+            ).pack(side="left")
+            tk.Label(
+                g_title_left,
+                text="По умолчанию",
+                bg=THEME["tag_bg"],
+                fg=THEME["tag_text"],
+                font=fonts["small"],
+                padx=6,
+                pady=1,
+            ).pack(side="left", padx=(8, 0))
+
+            self._guard_status_lbl = tk.Label(
+                g_top, text="Проверка...", bg=THEME["surface"], fg=THEME["text_sec"], font=fonts["body"]
+            )
+            self._guard_status_lbl.pack(side="right")
+
+            g_bottom = tk.Frame(guard_card, bg=THEME["surface"])
+            g_bottom.pack(fill="x", pady=(5, 0))
+
+            g_info = tk.Frame(g_bottom, bg=THEME["surface"])
+            g_info.pack(side="left", fill="x", expand=True)
+            tk.Label(
+                g_info,
+                text="Автоматически восстанавливает доступ при выходе обновлений Antigravity.",
+                bg=THEME["surface"],
+                fg=THEME["text_sec"],
+                font=fonts["small"],
+            ).pack(anchor="w")
+            self._guard_method_lbl = tk.Label(
+                g_info, text="Режим: ...", bg=THEME["surface"], fg=THEME["text_muted"], font=fonts["small"]
+            )
+            self._guard_method_lbl.pack(anchor="w", pady=(1, 0))
+
+            g_btns = tk.Frame(g_bottom, bg=THEME["surface"])
+            g_btns.pack(side="right", padx=(12, 0))
+            self._btn_guard_check = FlatButton(
+                g_btns, "Проверить", command=self._on_guard_once, variant="secondary", padx=10, pady=3
+            )
+            self._btn_guard_check.pack(side="right", padx=(6, 0))
+            self._all_buttons.append(self._btn_guard_check)
+
+            self._btn_guard_toggle = FlatButton(
+                g_btns, "Отключить", command=self._on_guard_toggle, variant="secondary", padx=10, pady=3
+            )
+            self._btn_guard_toggle.pack(side="right")
+            self._all_buttons.append(self._btn_guard_toggle)
+
+            # ── Компактный журнал ───────────────────────────────────────────
+            log_head = tk.Frame(body, bg=THEME["bg"])
+            log_head.pack(fill="x", pady=(10, 4))
+            tk.Label(
+                log_head, text="ЖУРНАЛ", bg=THEME["bg"], fg=THEME["text_muted"], font=fonts["section"]
+            ).pack(side="left")
+            tk.Label(
+                log_head, text="~/.depatch/guard.log", bg=THEME["bg"], fg=THEME["text_muted"], font=fonts["small"]
+            ).pack(side="right")
+
+            log_border = tk.Frame(body, bg=THEME["border"], padx=1, pady=1)
+            log_border.pack(fill="both", expand=True, pady=(0, 10))
+            log_inner = tk.Frame(log_border, bg=THEME["surface_alt"])
+            log_inner.pack(fill="both", expand=True)
+
+            self._log_text = tk.Text(
+                log_inner,
+                height=5,
+                bg=THEME["surface_alt"],
+                fg=THEME["text_sec"],
+                insertbackground=THEME["text"],
+                selectbackground=THEME["accent"],
+                relief="flat",
+                bd=0,
+                padx=10,
+                pady=6,
+                font=fonts["log"],
+                wrap="word",
+                state="disabled",
+            )
+            self._log_text.tag_configure("ok", foreground=THEME["ok"])
+            self._log_text.tag_configure("err", foreground=THEME["err"])
+            self._log_text.pack(side="left", fill="both", expand=True)
+
+        def _set_status(self, text, color=None):
+            self._status_lbl.configure(text=text, fg=color or THEME["text_sec"])
+
+        def _set_busy(self, busy, status_text=None):
+            self._busy = busy
+            if status_text is not None:
+                self._set_status(status_text, THEME["text_sec"])
+            for btn in self._all_buttons:
+                btn.set_enabled(not busy)
+            for row in self._target_widgets.values():
+                row["set_busy"](busy)
+
+        def _run_async(self, status_text, work_fn, done_fn=None):
+            if self._busy:
+                return
+            self._set_busy(True, status_text)
+
+            def _worker():
+                err_exc = None
+                result = None
+                try:
+                    result = work_fn()
+                except Exception as e:
+                    err_exc = e
+
+                def _finish():
+                    self._set_busy(False)
+                    if err_exc is not None:
+                        self._set_status(f"Ошибка: {err_exc}", THEME["err"])
+                        return
+                    if done_fn:
+                        done_fn(result)
+
+                self.root.after(0, _finish)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _collect_state(self):
+            return {
+                "targets": discover_all(),
+                "guard": get_autostart_status(),
+                "logs": read_guard_logs(limit=40),
+                "custom_paths": load_config().get("paths", {}),
+                "update": get_last_update_result(),
+            }
+
+        def _startup_init(self):
+            def _work():
+                guard_init = ensure_guard_enabled_by_default()
+                st = self._collect_state()
+                st["guard_auto_installed"] = guard_init.get("auto_installed", False)
+                return st
+
+            def _done(st):
+                self._render_state(st)
+                found_cnt = sum(1 for t in st["targets"] if t["found"])
+                if st.get("guard_auto_installed"):
+                    self._set_status(
+                        f"Готово. Найдено компонентов: {found_cnt}. Авто-защита включена по умолчанию.",
+                        THEME["ok"],
+                    )
+                else:
+                    self._set_status(f"Готово. Найдено компонентов: {found_cnt}.", THEME["text_sec"])
+                if not skip_update_check:
+                    threading.Thread(target=self._bg_update_check, daemon=True).start()
+
+            self._run_async("Сканирование компонентов и проверка Update Guard...", _work, _done)
+
+        def _bg_update_check(self):
+            check_for_updates(silent=True)
+            res = get_last_update_result()
+            self.root.after(0, lambda: self._render_update_banner(res))
+
+        def _render_update_banner(self, res):
+            if isinstance(res, tuple) and res[0] == "update_available":
+                _, tag, url = res
+                self._upd_url = url or RELEASES_URL
+                self._upd_label.configure(text=f"Доступна новая версия DePatch {tag} (текущая v{VERSION})")
+                if not self._upd_wrap.winfo_ismapped():
+                    self._upd_wrap.pack(fill="x", after=self._header_divider)
+            else:
+                if self._upd_wrap.winfo_ismapped():
+                    self._upd_wrap.pack_forget()
+
+        def _render_state(self, state):
+            self._state = state
+            custom_paths = state.get("custom_paths", {})
+
+            # Перестраиваем карточки целей
+            for child in self._targets_frame.winfo_children():
+                child.destroy()
+            self._target_widgets.clear()
+
+            for idx, item in enumerate(state["targets"]):
+                self._build_target_row(item, idx, custom_paths)
+
+            # Update Guard
+            guard = state["guard"]
+            g_enabled = bool(guard.get("enabled"))
+            self._guard_dot.delete("all")
+            self._guard_dot.create_oval(1, 1, 9, 9, fill=THEME["ok"] if g_enabled else THEME["dim"], outline="")
+            self._guard_status_lbl.configure(
+                text="Активна" if g_enabled else "Выключена",
+                fg=THEME["ok"] if g_enabled else THEME["text_muted"],
+            )
+            self._guard_method_lbl.configure(text=f"Режим: {guard.get('method', 'не настроено')}")
+            if g_enabled:
+                self._btn_guard_toggle.set_text("Отключить")
+                self._btn_guard_toggle.set_variant("danger")
+            else:
+                self._btn_guard_toggle.set_text("Включить")
+                self._btn_guard_toggle.set_variant("primary")
+
+            # Журнал
+            logs = state.get("logs") or []
+            self._log_text.configure(state="normal")
+            self._log_text.delete("1.0", "end")
+            if not logs:
+                self._log_text.insert("end", "Записей пока нет.\n")
+            else:
+                for ln in logs:
+                    tag = None
+                    low = ln.lower()
+                    if any(w in low for w in ("успешно", "восстановлен", "актуальны", "включена", "установлена")):
+                        tag = "ok"
+                    elif any(w in low for w in ("ошибка", "не удалось", "нет доступа", "заблокирован")):
+                        tag = "err"
+                    self._log_text.insert("end", ln + "\n", tag)
+                self._log_text.see("end")
+            self._log_text.configure(state="disabled")
+
+            self._render_update_banner(state.get("update"))
+
+        def _build_target_row(self, item, idx, custom_paths):
+            tid = item["id"]
+            is_primary = bool(item.get("featured"))
+            border_col = THEME["border_strong"] if is_primary else THEME["border"]
+
+            outer = tk.Frame(self._targets_frame, bg=border_col, padx=1, pady=1)
+            outer.pack(fill="x", pady=(0 if idx == 0 else 5, 0))
+            card = tk.Frame(outer, bg=THEME["surface"], padx=14, pady=7)
+            card.pack(fill="x")
+
+            # Верхняя строка: индикатор, имя, версия + статус справа
+            top = tk.Frame(card, bg=THEME["surface"])
+            top.pack(fill="x")
+
+            left_title = tk.Frame(top, bg=THEME["surface"])
+            left_title.pack(side="left")
+
+            st_text, st_col = STATUS_LABELS.get(item["status"], ("Неизвестно", THEME["err"]))
+            dot = tk.Canvas(left_title, width=10, height=10, bg=THEME["surface"], highlightthickness=0, bd=0)
+            dot.create_oval(1, 1, 9, 9, fill=st_col, outline="")
+            dot.pack(side="left", padx=(0, 8), pady=(2, 0))
+
+            tk.Label(
+                left_title, text=item["name"], bg=THEME["surface"], fg=THEME["text"], font=fonts["card_title"]
+            ).pack(side="left")
+
+            if is_primary:
+                tk.Label(
+                    left_title,
+                    text="Основной",
+                    bg=THEME["tag_bg"],
+                    fg=THEME["tag_text"],
+                    font=fonts["small"],
+                    padx=6,
+                    pady=1,
+                ).pack(side="left", padx=(8, 0))
+
+            if item.get("version"):
+                tk.Label(
+                    left_title,
+                    text=f"v{item['version']}",
+                    bg=THEME["surface"],
+                    fg=THEME["text_muted"],
+                    font=fonts["small"],
+                ).pack(side="left", padx=(8, 0))
+
+            tk.Label(
+                top, text=st_text, bg=THEME["surface"], fg=st_col, font=fonts["body"]
+            ).pack(side="right")
+
+            # Нижняя строка: путь/размер слева + компактные кнопки справа
+            bottom = tk.Frame(card, bg=THEME["surface"])
+            bottom.pack(fill="x", pady=(5, 0))
+
+            info_col = tk.Frame(bottom, bg=THEME["surface"])
+            info_col.pack(side="left", fill="x", expand=True)
+
+            if item["found"]:
+                path_txt = _shorten_path(item["path"], 56)
+                meta = f"{path_txt}  ({item['size_human']})"
+                path_fg = THEME["text_sec"]
+            else:
+                meta = "Не обнаружен автоматически"
+                path_fg = THEME["text_muted"]
+
+            tk.Label(
+                info_col, text=meta, bg=THEME["surface"], fg=path_fg, font=fonts["mono"]
+            ).pack(anchor="w")
+
+            if tid == "vscode" and item.get("extra"):
+                ex = item["extra"]
+                if ex.get("agy_found"):
+                    ast_lbl, _ = STATUS_LABELS.get(ex["agy_status"], ("Неизвестно", THEME["err"]))
+                    sub_txt = f"~/.gemini/bin: {ast_lbl} ({ex['agy_size']})"
+                else:
+                    sub_txt = "Бинарь ~/.gemini/bin не найден"
+                tk.Label(
+                    info_col, text=sub_txt, bg=THEME["surface"], fg=THEME["text_muted"], font=fonts["small"]
+                ).pack(anchor="w", pady=(1, 0))
+
+            btns = tk.Frame(bottom, bg=THEME["surface"])
+            btns.pack(side="right", padx=(10, 0))
+
+            has_custom = bool(custom_paths.get(tid))
+            btn_reset = None
+            if has_custom:
+                btn_reset = FlatButton(
+                    btns, "Сброс", command=lambda t=tid: self._on_reset_path(t), variant="secondary", padx=8, pady=3
+                )
+                btn_reset.pack(side="right", padx=(5, 0))
+
+            btn_path = FlatButton(
+                btns, "Путь...", command=lambda it=item: self._on_pick_path(it), variant="secondary", padx=9, pady=3
+            )
+            btn_path.pack(side="right", padx=(5, 0))
+
+            btn_restore = FlatButton(
+                btns, "Откатить", command=lambda it=item: self._on_restore_one(it), variant="secondary", padx=9, pady=3
+            )
+            btn_restore.set_enabled(bool(item.get("has_backup")))
+            btn_restore.pack(side="right", padx=(5, 0))
+
+            patch_lbl = "Переприменить" if item["status"] == "patched" else "Пропатчить"
+            patch_var = "primary" if (item["found"] and item["status"] != "patched") else "secondary"
+            btn_patch = FlatButton(
+                btns,
+                patch_lbl,
+                command=lambda it=item: self._on_patch_one(it),
+                variant=patch_var,
+                padx=11,
+                pady=3,
+            )
+            btn_patch.set_enabled(bool(item["found"]))
+            btn_patch.pack(side="right")
+
+            def _set_row_busy(busy, it=item, bp=btn_patch, br=btn_restore, bpath=btn_path, bres=btn_reset):
+                bp.set_enabled(not busy and bool(it["found"]))
+                br.set_enabled(not busy and bool(it.get("has_backup")))
+                bpath.set_enabled(not busy)
+                if bres is not None:
+                    bres.set_enabled(not busy)
+
+            self._target_widgets[tid] = {"set_busy": _set_row_busy}
+
+        def _reload_state(self, toast=None, toast_color=None):
+            def _done(st):
+                self._render_state(st)
+                if toast:
+                    self._set_status(toast, toast_color or THEME["text_sec"])
+
+            self._run_async("Сканирование...", self._collect_state, _done)
+
+        def _on_patch_one(self, item):
+            tid = item["id"]
+            force = item["status"] == "patched"
+            auto_close = bool(self._auto_close_var.get())
+
+            def _work():
+                res = patch_target(tid, force=force, auto_close=auto_close)
+                append_guard_log(f"[{item['name']}] {res.get('message', '')}")
+                return res, self._collect_state()
+
+            def _done(payload):
+                res, st = payload
+                self._render_state(st)
+                col = THEME["ok"] if res.get("ok") else THEME["err"]
+                self._set_status(res.get("message", "Готово."), col)
+
+            self._run_async(f"Обработка {item['name']}...", _work, _done)
+
+        def _on_restore_one(self, item):
+            ok_confirm = messagebox.askyesno(
+                "Откат изменений",
+                f"Восстановить оригинальный файл «{item['name']}» из резервной копии?",
+                parent=self.root,
+            )
+            if not ok_confirm:
+                return
+            tid = item["id"]
+
+            def _work():
+                res = restore_target(tid)
+                append_guard_log(f"[Откат: {item['name']}] {res.get('message', '')}")
+                return res, self._collect_state()
+
+            def _done(payload):
+                res, st = payload
+                self._render_state(st)
+                col = THEME["ok"] if res.get("ok") else THEME["err"]
+                self._set_status(res.get("message", "Откат выполнен."), col)
+
+            self._run_async(f"Восстановление {item['name']}...", _work, _done)
+
+        def _on_patch_all(self):
+            auto_close = bool(self._auto_close_var.get())
+
+            def _work():
+                res = patch_all(auto_close=auto_close)
+                append_guard_log(f"[Все компоненты] {res.get('message', '')}")
+                return res, self._collect_state()
+
+            def _done(payload):
+                res, st = payload
+                self._render_state(st)
+                col = THEME["ok"] if res.get("ok") else THEME["warn"]
+                self._set_status(res.get("message", "Готово."), col)
+
+            self._run_async("Применение ко всем найденным компонентам...", _work, _done)
+
+        def _on_pick_path(self, item):
+            tid = item["id"]
+            init_dir = os.path.dirname(item["path"]) if item.get("path") else os.path.expanduser("~")
+            ftypes_map = {
+                "manager": [("language_server", "language_server*"), ("Все файлы", "*.*")],
+                "ide": [("JavaScript (main.js)", "main.js"), ("Все файлы", "*.*")],
+                "agy": [("Исполняемый файл agy", "agy*"), ("Все файлы", "*.*")],
+                "vscode": [("JavaScript (extension.js)", "extension.js"), ("Все файлы", "*.*")],
+            }
+            chosen = filedialog.askopenfilename(
+                parent=self.root,
+                title=f"Выберите файл для {item['name']}",
+                initialdir=init_dir if os.path.isdir(init_dir) else os.path.expanduser("~"),
+                filetypes=ftypes_map.get(tid, [("Все файлы", "*.*")]),
+            )
+            if not chosen:
+                return
+
+            def _work():
+                res = set_custom_path(tid, chosen)
+                append_guard_log(f"[Путь: {item['name']}] {res.get('message', '')}")
+                return res, self._collect_state()
+
+            def _done(payload):
+                res, st = payload
+                self._render_state(st)
+                col = THEME["ok"] if res.get("ok") else THEME["err"]
+                self._set_status(res.get("message", ""), col)
+
+            self._run_async("Проверка пути...", _work, _done)
+
+        def _on_reset_path(self, tid):
+            def _work():
+                res = set_custom_path(tid, "")
+                return res, self._collect_state()
+
+            def _done(payload):
+                res, st = payload
+                self._render_state(st)
+                self._set_status(res.get("message", "Автопоиск восстановлен."), THEME["text_sec"])
+
+            self._run_async("Сброс пути...", _work, _done)
+
+        def _on_guard_toggle(self):
+            enabled = bool(self._state and self._state.get("guard", {}).get("enabled"))
+
+            def _work():
+                res = uninstall_autostart() if enabled else install_autostart()
+                return res, self._collect_state()
+
+            def _done(payload):
+                res, st = payload
+                self._render_state(st)
+                col = THEME["ok"] if res.get("ok") else THEME["err"]
+                self._set_status(res.get("message", ""), col)
+
+            action_lbl = "Отключение авто-защиты..." if enabled else "Включение авто-защиты..."
+            self._run_async(action_lbl, _work, _done)
+
+        def _on_guard_once(self):
+            auto_close = bool(self._auto_close_var.get())
+
+            def _work():
+                res = run_guard_once(auto_close=auto_close)
+                return res, self._collect_state()
+
+            def _done(payload):
+                res, st = payload
+                self._render_state(st)
+                if res.get("repatched"):
+                    msg = f"Восстановлено компонентов после обновления: {len(res['repatched'])}."
+                    col = THEME["ok"]
+                elif res.get("ok"):
+                    msg = "Проверка завершена — все компоненты защищены."
+                    col = THEME["ok"]
+                else:
+                    msg = "Проверка завершена с ошибками — см. журнал."
+                    col = THEME["err"]
+                self._set_status(msg, col)
+
+            self._run_async("Проверка файлов Update Guard...", _work, _done)
+
+        def _on_check_updates(self):
+            def _work():
+                check_for_updates(silent=True)
+                return get_last_update_result()
+
+            def _done(res):
+                self._render_update_banner(res)
+                if isinstance(res, tuple) and res[0] == "update_available":
+                    self._set_status(f"Доступна новая версия DePatch {res[1]}.", THEME["ok"])
+                elif res == "up_to_date":
+                    self._set_status(f"Установлена актуальная версия DePatch v{VERSION}.", THEME["ok"])
+                else:
+                    self._set_status("Не удалось проверить обновления (проверьте сеть/VPN).", THEME["warn"])
+
+            self._run_async("Проверка обновлений на GitHub...", _work, _done)
+
+        def run(self):
+            self.root.mainloop()
+
+    app = DePatchWindow()
+    app.run()

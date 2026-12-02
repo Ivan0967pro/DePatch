@@ -45,9 +45,9 @@ cat > "${APP_DIR}/depatch.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=DePatch
-Comment=DePatch — Google Antigravity & Gemini Unlock (Web UI)
+Comment=DePatch — снятие региональных ограничений Google Antigravity и Gemini
 Exec=${TARGET}
-Terminal=true
+Terminal=false
 Categories=Development;Utility;
 EOF
 

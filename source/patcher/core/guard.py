@@ -12,6 +12,7 @@ from patcher.core.engine import (
     resolve_watch_paths,
     patch_target,
     load_config,
+    save_config,
 )
 from patcher.utils.admin import is_admin
 from patcher.utils.file import fix_posix_permissions, get_posix_invoking_user_home
@@ -209,7 +210,7 @@ def _build_windows_task_xml(cmd):
     )
 
 
-def run_guard_once(auto_close=False):
+def run_guard_once(auto_close=False, quiet_errors=False):
     """Сканирует все цели Antigravity и автоматически восстанавливает патч после обновлений."""
     targets = discover_all()
     repatched = []
@@ -226,7 +227,8 @@ def run_guard_once(auto_close=False):
                 repatched.append({"id": item["id"], "name": item["name"], "message": res["message"]})
             elif not res.get("ok"):
                 msg = f"Не удалось авто-обновить {item['name']}: {res.get('message', '')}"
-                append_guard_log(msg)
+                if not quiet_errors:
+                    append_guard_log(msg)
                 errors.append({"id": item["id"], "name": item["name"], "message": res.get("message", "")})
 
     if not repatched and not errors:
@@ -262,7 +264,8 @@ def run_guard_loop(interval=None, max_iterations=None):
     append_guard_log(f"DePatch Update Guard запущен (PID {my_pid}, интервал проверки: {interval} сек).")
 
     try:
-        run_guard_once(auto_close=False)
+        init_res = run_guard_once(auto_close=False)
+        pending_retry = not bool(init_res and init_res.get("ok", True))
         last_fp = _stat_fingerprint(resolve_watch_paths())
         iterations = 0
 
@@ -271,10 +274,13 @@ def run_guard_loop(interval=None, max_iterations=None):
             iterations += 1
             try:
                 cur_fp = _stat_fingerprint(resolve_watch_paths())
-                if cur_fp != last_fp:
-                    # Даём установщику обновления 2 секунды закончить запись файлов
-                    time.sleep(2)
-                    run_guard_once(auto_close=False)
+                changed = cur_fp != last_fp
+                if changed or pending_retry:
+                    if changed:
+                        # Даём установщику обновления 2 секунды закончить запись файлов
+                        time.sleep(2)
+                    res = run_guard_once(auto_close=False, quiet_errors=(pending_retry and not changed))
+                    pending_retry = not bool(res and res.get("ok", True))
                     cur_fp = _stat_fingerprint(resolve_watch_paths())
                 last_fp = cur_fp
             except KeyboardInterrupt:
@@ -344,8 +350,31 @@ def get_autostart_status():
     return {"enabled": False, "platform": "linux", "method": "не настроено"}
 
 
+def _set_guard_opt_out(opted_out):
+    cfg = load_config()
+    cfg["guard_opt_out"] = bool(opted_out)
+    save_config(cfg)
+
+
+def ensure_guard_enabled_by_default():
+    """Включает авто-защиту Update Guard по умолчанию, если пользователь не отключал её вручную."""
+    cfg = load_config()
+    if cfg.get("guard_opt_out", False):
+        return {"auto_installed": False, "status": get_autostart_status()}
+
+    st = get_autostart_status()
+    if st.get("enabled"):
+        return {"auto_installed": False, "status": st}
+
+    res = install_autostart()
+    if res.get("ok"):
+        append_guard_log("Авто-защита от обновлений включена по умолчанию.")
+    return {"auto_installed": bool(res.get("ok")), "result": res, "status": get_autostart_status()}
+
+
 def install_autostart():
     """Включает фоновую авто-защиту Update Guard для Windows, Ubuntu/Linux или macOS."""
+    _set_guard_opt_out(False)
     cmd = _guard_launch_command()
 
     if os.name == "nt":
@@ -514,6 +543,7 @@ def install_autostart():
 
 def uninstall_autostart():
     """Отключает авто-защиту Update Guard и останавливает фоновый процесс."""
+    _set_guard_opt_out(True)
     if os.name == "nt":
         no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         vbs = _windows_startup_vbs()

@@ -14,7 +14,7 @@ def is_admin():
         return False
 
 
-def run_as_admin():
+def run_as_admin(gui_mode=False):
     if os.name != "nt":
         return True
     if is_admin():
@@ -26,6 +26,10 @@ def run_as_admin():
         args_str = " ".join([f'"{a}"' for a in sys.argv[1:]])
     else:
         executable = sys.executable
+        if gui_mode:
+            pyw = os.path.join(os.path.dirname(executable), "pythonw.exe")
+            if os.path.isfile(pyw):
+                executable = pyw
         script = sys.argv[0]
         args_str = " ".join([f'"{a}"' for a in [script] + sys.argv[1:]])
 

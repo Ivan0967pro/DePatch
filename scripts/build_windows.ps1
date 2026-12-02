@@ -30,13 +30,15 @@ Push-Location $SrcDir
 try {
     & $VenvPy -m PyInstaller `
         --onefile `
+        --windowed `
         --uac-admin `
         --icon=icon.ico `
+        --add-data "icon.ico;." `
         --name=$OutputName `
         --noupx `
         --clean `
-        --hidden-import=patcher.web.server `
-        --hidden-import=patcher.web.ui `
+        --hidden-import=tkinter `
+        --hidden-import=patcher.gui.app `
         --hidden-import=patcher.core.engine `
         --hidden-import=patcher.core.guard `
         --version-file=version.txt `
