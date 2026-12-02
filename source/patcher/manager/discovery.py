@@ -203,6 +203,24 @@ def read_package_json_from_asar(asar_path):
     return None
 
 
+def find_unpacked_package_json_relative_to_manager(manager_path):
+    """Находит распакованный resources/app/package.json (например, при установленном Rudex)."""
+    parent = os.path.dirname(manager_path)
+    for _ in range(4):
+        if not parent or parent == os.path.dirname(parent):
+            break
+        for sub in (
+            os.path.join("resources", "app", "package.json"),
+            os.path.join("app", "package.json"),
+            os.path.join("Contents", "Resources", "app", "package.json"),
+        ):
+            p = os.path.join(parent, sub)
+            if os.path.isfile(p):
+                return p
+        parent = os.path.dirname(parent)
+    return ""
+
+
 def find_asar_relative_to_manager(manager_path):
     parent = os.path.dirname(manager_path)
     for _ in range(4):
@@ -210,13 +228,32 @@ def find_asar_relative_to_manager(manager_path):
             break
         for sub in ("resources/app.asar", "resources/app1.asar", "app.asar", "app1.asar", "Contents/Resources/app.asar", "Contents/Resources/app1.asar"):
             p = os.path.join(parent, sub)
-            if os.path.exists(p):
+            if os.path.isfile(p):
                 return p
+        # Поддержка резервных архивов Rudex: resources/app.asar.orig-*
+        for pat in (
+            os.path.join(parent, "resources", "app.asar.orig-*"),
+            os.path.join(parent, "app.asar.orig-*"),
+            os.path.join(parent, "Contents", "Resources", "app.asar.orig-*"),
+        ):
+            matches = sorted(glob.glob(pat), key=lambda x: os.path.getmtime(x), reverse=True)
+            for m in matches:
+                if os.path.isfile(m):
+                    return m
         parent = os.path.dirname(parent)
     return ""
 
 
 def get_antigravity_version(manager_path):
+    pkg_json = find_unpacked_package_json_relative_to_manager(manager_path)
+    if pkg_json:
+        try:
+            with open(pkg_json, "r", encoding="utf-8") as f:
+                ver = json.load(f).get("version")
+            if ver:
+                return str(ver)
+        except Exception:
+            pass
     asar_path = find_asar_relative_to_manager(manager_path)
     if not asar_path:
         return None

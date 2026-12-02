@@ -15,6 +15,7 @@ from patcher.utils import atomic, console, update as update_utils, version as ve
 from patcher.ide import discovery as ide_discovery
 from patcher.ide import patcher as ide_patcher
 from patcher.agy import patcher as agy_patcher
+from patcher.manager import discovery as mgr_discovery
 from patcher.manager import patcher as mgr_patcher
 from patcher.vscode import discovery as vs_discovery
 from patcher.vscode import patcher as vs_patcher
@@ -184,6 +185,19 @@ class TestEngineAndDesktopGUI(unittest.TestCase):
         self.assertTrue(short.endswith("language_server.exe"))
         self.assertIn("patched", gui_app.STATUS_LABELS)
         self.assertIn("unpatched", gui_app.STATUS_LABELS)
+
+    def test_manager_version_detects_rudex_unpacked_package_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            res_dir = Path(tmp) / "resources"
+            bin_dir = res_dir / "bin"
+            app_dir = res_dir / "app"
+            bin_dir.mkdir(parents=True)
+            app_dir.mkdir(parents=True)
+            ls_bin = bin_dir / "language_server.exe"
+            ls_bin.write_bytes(b"stub")
+            (app_dir / "package.json").write_text('{"name":"antigravity","version":"2.37.0"}', encoding="utf-8")
+
+            self.assertEqual(mgr_discovery.get_antigravity_version(str(ls_bin)), "2.37.0")
 
 
 class TestLauncherScriptsLineEndings(unittest.TestCase):

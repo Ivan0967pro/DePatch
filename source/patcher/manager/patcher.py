@@ -145,11 +145,17 @@ MANAGER_GATE = MultiGate(
 )
 
 
-from patcher.manager.discovery import find_asar_relative_to_manager, read_package_json_from_asar
+from patcher.manager.discovery import (
+    find_asar_relative_to_manager,
+    get_antigravity_version,
+    read_package_json_from_asar,
+)
 
 
-def check_antigravity_version(asar_path):
-    ver_str = read_package_json_from_asar(asar_path)
+def check_antigravity_version(asar_path=None, manager_path=None):
+    ver_str = get_antigravity_version(manager_path) if manager_path else None
+    if ver_str is None and asar_path:
+        ver_str = read_package_json_from_asar(asar_path)
     if ver_str is None:
         return VersionStatus.NOT_FOUND, None
 
@@ -257,24 +263,23 @@ def do_patch_manager(path):
     info(f"Цель: {color(path, COLOR_CYAN)}")
     hint(f"Размер: {color(format_bytes(file_size(path)), COLOR_CYAN)}")
 
-    # Проверка версии Antigravity (считывается из package.json в app.asar)
+    # Проверка версии Antigravity (учитывает как stock app.asar, так и распакованный app/package.json от Rudex)
     asar_path = find_asar_relative_to_manager(path)
-    if asar_path:
-        ver_status, ver_str = check_antigravity_version(asar_path)
-        if ver_status == VersionStatus.TOO_OLD:
-            err(f"Неподдерживаемая версия: {ver_str}")
-            err(f"Минимально требуемая: {MIN_ANTIGRAVITY_VERSION}")
-            hint("Обновите Antigravity и попробуйте снова.")
-            if not confirmed("Продолжить всё равно?"):
-                return
-        elif ver_status == VersionStatus.NOT_FOUND:
-            warn("Не удалось определить версию Antigravity (package.json не найден в ASAR).")
-            if not confirmed("Продолжить без проверки версии?"):
-                return
-        elif ver_status == VersionStatus.PARSE_ERROR:
-            warn(f"Не удалось разобрать строку версии: {ver_str}")
-            if not confirmed("Продолжить всё равно?"):
-                return
+    ver_status, ver_str = check_antigravity_version(asar_path=asar_path, manager_path=path)
+    if ver_status == VersionStatus.TOO_OLD:
+        err(f"Неподдерживаемая версия: {ver_str}")
+        err(f"Минимально требуемая: {MIN_ANTIGRAVITY_VERSION}")
+        hint("Обновите Antigravity и попробуйте снова.")
+        if not confirmed("Продолжить всё равно?"):
+            return
+    elif ver_status == VersionStatus.NOT_FOUND and asar_path:
+        warn("Не удалось определить версию Antigravity (package.json не найден в ASAR).")
+        if not confirmed("Продолжить без проверки версии?"):
+            return
+    elif ver_status == VersionStatus.PARSE_ERROR:
+        warn(f"Не удалось разобрать строку версии: {ver_str}")
+        if not confirmed("Продолжить всё равно?"):
+            return
     print()
 
     write_success = False
