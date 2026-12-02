@@ -33,7 +33,7 @@ class DummyGate:
 class TestConstantsAndAtomic(unittest.TestCase):
     def test_versions(self):
         self.assertEqual(constants.APP_NAME, "DePatch")
-        self.assertEqual(constants.VERSION, "2.2.0")
+        self.assertEqual(constants.VERSION, "2.2.1")
         self.assertEqual(constants.MIN_AG_VERSION, "2.5.5")
         self.assertEqual(constants.MIN_ANTIGRAVITY_VERSION, "2.15.0")
 
@@ -224,12 +224,17 @@ class TestLauncherScriptsLineEndings(unittest.TestCase):
             self.assertTrue(script.is_file(), f"Missing PS1 script: {script}")
             raw = script.read_bytes()
             self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"UTF-8 BOM breaks irm|iex in {script}")
+        ps1_text = (REPO_ROOT / "scripts" / "quick_install_windows.ps1").read_text(encoding="utf-8")
+        self.assertIn("Downloads", ps1_text)
+        self.assertIn("installed_release.txt", ps1_text)
 
     def test_posix_quick_installers_use_atomic_move(self):
         for name in ("quick_install_linux.sh", "quick_install_macos.sh"):
             text = (REPO_ROOT / "scripts" / name).read_text(encoding="utf-8")
             self.assertIn("TMP_TARGET=", text)
             self.assertIn('mv -f "$TMP_TARGET" "$TARGET"', text)
+            self.assertIn("Downloads", text)
+            self.assertIn("installed_release.txt", text)
 
 
 class TestUpdateGuardAndLocalization(unittest.TestCase):
@@ -304,7 +309,14 @@ class TestUpdateGuardAndLocalization(unittest.TestCase):
         self.assertIn("DePatch/{VERSION}", src)
         self.assertNotIn("OpenAGPatcher", src)
         self.assertNotIn("Open Antigravity Patcher", src)
-        self.assertEqual(update_utils._parse_version("v2.2.0"), (2, 2, 0))
+        self.assertEqual(update_utils._parse_version("v2.2.1"), (2, 2, 1))
+
+    def test_network_diagnostics_reports_dns_failure(self):
+        with mock.patch.object(engine.socket, "getaddrinfo", side_effect=engine.socket.gaierror("no such host")):
+            res = engine.check_network_diagnostics(timeout=1.0)
+            self.assertFalse(res["ok"])
+            self.assertIn("DNS", res["message"])
+            self.assertIn("cloudcode-pa.googleapis.com", res["message"])
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ from patcher.core.engine import (
     patch_target,
     restore_target,
     patch_all,
+    check_network_diagnostics,
 )
 from patcher.core.guard import (
     run_guard_once,
@@ -450,6 +451,14 @@ def run_gui(skip_update_check=False):
 
             f_links = tk.Frame(footer, bg=THEME["bg"])
             f_links.pack(side="right")
+
+            self._link_net = tk.Label(
+                f_links, text="Проверить сеть", bg=THEME["bg"], fg=THEME["text_sec"], font=fonts["small"], cursor="hand2"
+            )
+            self._link_net.pack(side="left", padx=(0, 14))
+            self._link_net.bind("<Button-1>", lambda _e: self._on_check_network())
+            self._link_net.bind("<Enter>", lambda _e: self._link_net.configure(fg=THEME["text"]))
+            self._link_net.bind("<Leave>", lambda _e: self._link_net.configure(fg=THEME["text_sec"]))
 
             self._link_update = tk.Label(
                 f_links, text="Проверить обновления", bg=THEME["bg"], fg=THEME["text_sec"], font=fonts["small"], cursor="hand2"
@@ -1025,6 +1034,21 @@ def run_gui(skip_update_check=False):
                 self._set_status(msg, col)
 
             self._run_async("Проверка файлов Update Guard...", _work, _done)
+
+        def _on_check_network(self):
+            def _work():
+                res = check_network_diagnostics()
+                append_guard_log(f"[Сеть] {res['message']}")
+                for line in res.get("details", []):
+                    append_guard_log(f"  · {line}")
+                return res, self._collect_state()
+
+            def _done(payload):
+                res, st = payload
+                self._render_state(st)
+                self._set_status(res["message"], THEME["ok"] if res["ok"] else THEME["err"])
+
+            self._run_async("Проверка DNS и подключения к серверам Google...", _work, _done)
 
         def _on_check_updates(self):
             def _work():

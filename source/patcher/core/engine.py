@@ -3,6 +3,7 @@ import sys
 import json
 import time
 import errno
+import socket
 import shutil
 import filecmp
 
@@ -186,15 +187,24 @@ def _backup_if_needed(path, bak_ext):
     return bak, True
 
 
-def _write_binary_atomic(path, bdata):
+def _write_binary_patches(path, patches):
+    """Применяет бинарные правки безопасно: на Windows точечная запись по смещению (<2 мс),
+    на POSIX атомарная замена файла."""
     if os.name == "nt":
+        file_len = os.path.getsize(path)
+        for off, g in patches:
+            if off < 0 or off + len(g.fix) > file_len:
+                raise ValueError(f"Смещение за пределами файла: 0x{off:x}")
         with open(path, "r+b") as f:
-            f.seek(0)
-            f.write(bdata)
-            f.truncate()
+            for off, g in patches:
+                f.seek(off)
+                f.write(g.fix)
             f.flush()
             os.fsync(f.fileno())
     else:
+        with open(path, "rb") as f:
+            bdata = bytearray(f.read())
+        bdata = apply_patches_to_data(bdata, patches)
         if sys.platform == "darwin":
             ensure_macos_writable(path)
         atomic_replace_posix(path, bytes(bdata))
@@ -440,6 +450,30 @@ def _patch_manager_core(path, force=False, auto_close=False):
     if not path or not os.path.isfile(path):
         return {"ok": False, "changed": False, "status": "not_found", "message": "Файл language_server не найден."}
 
+    # Сначала читаем состояние в read-only режиме (не закрывая Antigravity, если уже пропатчен!)
+    try:
+        with _mgr_mapped(path) as d:
+            try:
+                kind, off, matched_gate = MANAGER_GATE.resolve(d)
+            except LookupError as e:
+                return {
+                    "ok": False,
+                    "changed": False,
+                    "status": "unknown",
+                    "message": f"Сигнатура не найдена ({e}). Возможно, вышла новая несовместимая сборка.",
+                }
+    except OSError as e:
+        return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка чтения: {e}"}
+
+    if kind == "patched" and not force:
+        return {
+            "ok": True,
+            "changed": False,
+            "status": "patched",
+            "message": f"Antigravity 2.0 уже пропатчен ({matched_gate.desc} @ 0x{off:x}).",
+            "details": [f"{matched_gate.desc} @ 0x{off:x}"],
+        }
+
     hash_before = file_hash(path)
     for attempt in range(2):
         if is_mgr_locked(path):
@@ -484,10 +518,7 @@ def _patch_manager_core(path, force=False, auto_close=False):
             return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка создания бэкапа: {e}"}
 
         try:
-            with open(path, "rb") as f:
-                bdata = bytearray(f.read())
-            bdata = apply_patches_to_data(bdata, [(off, matched_gate)])
-            _write_binary_atomic(path, bdata)
+            _write_binary_patches(path, [(off, matched_gate)])
             break
         except PermissionError as e:
             if attempt == 0:
@@ -660,10 +691,7 @@ def _patch_agy_core(path, force=False, auto_close=False, copy_user_bin=True):
             return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка бэкапа: {e}"}
 
         try:
-            with open(path, "rb") as f:
-                bdata = bytearray(f.read())
-            bdata = apply_patches_to_data(bdata, patches)
-            _write_binary_atomic(path, bdata)
+            _write_binary_patches(path, patches)
             break
         except PermissionError as e:
             if attempt == 0:
@@ -868,4 +896,60 @@ def patch_all(auto_close=False):
             f"Готово: обновлено компонентов — {patched_count}."
             if results else "Установленные продукты Antigravity не найдены."
         ),
+    }
+
+
+def check_network_diagnostics(timeout=3.5):
+    """Быстрая диагностика DNS и TCP:443 для хостов Google Antigravity (cloudcode-pa)."""
+    hosts = [
+        "cloudcode-pa.googleapis.com",
+        "daily-cloudcode-pa.googleapis.com",
+        "generativelanguage.googleapis.com",
+    ]
+    dns_failed = []
+    tcp_failed = []
+    details = []
+
+    for host in hosts:
+        try:
+            infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+            ip = infos[0][4][0] if infos else ""
+        except socket.gaierror:
+            dns_failed.append(host)
+            details.append(f"{host}: ошибка DNS (no such host)")
+            continue
+        except Exception as e:
+            dns_failed.append(host)
+            details.append(f"{host}: ошибка резолва ({e})")
+            continue
+
+        try:
+            with socket.create_connection((host, 443), timeout=timeout):
+                details.append(f"{host} ({ip}): OK")
+        except Exception as e:
+            tcp_failed.append(host)
+            details.append(f"{host} ({ip}): нет соединения по TCP:443 ({e})")
+
+    if dns_failed:
+        return {
+            "ok": False,
+            "details": details,
+            "message": (
+                f"Ошибка DNS (no such host) для {', '.join(dns_failed)}. "
+                "Проверьте VPN или смените DNS (1.1.1.1 / 8.8.8.8 / Xbox DNS / dns.malw.link)."
+            ),
+        }
+    if tcp_failed:
+        return {
+            "ok": False,
+            "details": details,
+            "message": (
+                f"Нет TCP-соединения с {', '.join(tcp_failed)} (порт 443). "
+                "Проверьте VPN / прокси или перезапустите Antigravity."
+            ),
+        }
+    return {
+        "ok": True,
+        "details": details,
+        "message": "Сеть и DNS в порядке: все серверы Google Antigravity доступны.",
     }

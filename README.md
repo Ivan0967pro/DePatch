@@ -1,4 +1,4 @@
-# DePatch (`v2.2.0`)
+# DePatch (`v2.2.1`)
 
 Нативное десктопное приложение на русском языке для снятия региональных ограничений в **Google Antigravity 2.0**, **Antigravity IDE**, **Antigravity CLI (`agy`)** и расширении **Gemini для VS Code** — без VPN, без смены региона аккаунта и без слёта после обновлений.
 
@@ -15,7 +15,7 @@
 
 Скачайте [`DePatch_Windows_x64.exe`](https://github.com/Ivan0967pro/DePatch/releases/latest) (или `DePatch_Windows_arm64.exe`) из раздела **Releases** и запустите двойным кликом — сразу откроется окно программы, Python не нужен.
 
-Либо установите одной командой в PowerShell:
+Либо установите одной командой в PowerShell (сохранит `DePatch_Windows_*.exe` в папку **Загрузки**, создаст ярлык и сразу откроет окно; при повторном запуске команды сразу откроет уже скачанный файл без повторной загрузки, пока не выйдет новая версия):
 ```powershell
 irm https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/quick_install_windows.ps1 | iex
 ```
