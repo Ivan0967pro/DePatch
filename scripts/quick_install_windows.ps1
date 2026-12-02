@@ -1,4 +1,4 @@
-﻿# DePatch — 1-click installer & launcher for Windows (PowerShell 5.1 & 7+)
+# DePatch — 1-click installer & launcher for Windows (PowerShell 5.1 & 7+)
 # Usage: irm https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/quick_install_windows.ps1 | iex
 
 $ErrorActionPreference = "Stop"
