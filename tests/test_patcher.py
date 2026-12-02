@@ -32,7 +32,7 @@ class DummyGate:
 class TestConstantsAndAtomic(unittest.TestCase):
     def test_versions(self):
         self.assertEqual(constants.APP_NAME, "DePatch")
-        self.assertEqual(constants.VERSION, "2.1.0")
+        self.assertEqual(constants.VERSION, "2.2.0")
         self.assertEqual(constants.MIN_AG_VERSION, "2.5.5")
         self.assertEqual(constants.MIN_ANTIGRAVITY_VERSION, "2.15.0")
 
@@ -204,6 +204,19 @@ class TestLauncherScriptsLineEndings(unittest.TestCase):
             self.assertTrue(raw.startswith(b"#!/usr/bin/env bash\n"), f"Bad shebang in {script}")
             self.assertNotIn(b"\r\n", raw, f"CRLF found in POSIX script: {script}")
 
+    def test_powershell_scripts_have_no_utf8_bom(self):
+        for name in ("quick_install_windows.ps1", "build_windows.ps1"):
+            script = REPO_ROOT / "scripts" / name
+            self.assertTrue(script.is_file(), f"Missing PS1 script: {script}")
+            raw = script.read_bytes()
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"UTF-8 BOM breaks irm|iex in {script}")
+
+    def test_posix_quick_installers_use_atomic_move(self):
+        for name in ("quick_install_linux.sh", "quick_install_macos.sh"):
+            text = (REPO_ROOT / "scripts" / name).read_text(encoding="utf-8")
+            self.assertIn("TMP_TARGET=", text)
+            self.assertIn('mv -f "$TMP_TARGET" "$TARGET"', text)
+
 
 class TestUpdateGuardAndLocalization(unittest.TestCase):
     def test_windows_task_xml_elevated_and_no_timeout(self):
@@ -220,6 +233,7 @@ class TestUpdateGuardAndLocalization(unittest.TestCase):
             sample = Path(tmp) / "target.bin"
             sample.write_bytes(b"abc123")
             with (
+                mock.patch.object(guard, "get_protected_targets", return_value=["manager"]),
                 mock.patch.object(guard, "resolve_watch_paths", return_value=[str(sample)]),
                 mock.patch.object(guard, "run_guard_once", return_value={"ok": True}) as mock_once,
                 mock.patch.object(guard, "append_guard_log"),
@@ -231,9 +245,26 @@ class TestUpdateGuardAndLocalization(unittest.TestCase):
                 # Должен отработать только один стартовый прогон, без повторного скана при неизменных файлах
                 self.assertEqual(mock_once.call_count, 1)
 
+    def test_guard_only_protects_selected_targets_not_all(self):
+        fake_targets = [
+            {"id": "manager", "name": "Antigravity 2.0", "found": True, "status": "unpatched"},
+            {"id": "ide", "name": "Antigravity IDE", "found": True, "status": "unpatched"},
+        ]
+        with (
+            mock.patch.object(guard, "discover_all", return_value=fake_targets),
+            mock.patch.object(guard, "get_protected_targets", return_value=["manager"]),
+            mock.patch.object(guard, "patch_target", return_value={"ok": True, "changed": True, "message": "ok"}) as mock_patch,
+            mock.patch.object(guard, "append_guard_log"),
+        ):
+            res = guard.run_guard_once(auto_close=False)
+            self.assertTrue(res["ok"])
+            # Guard должен трогать ТОЛЬКО manager, оставляя unpatched ide нетронутым!
+            mock_patch.assert_called_once_with("manager", auto_close=False)
+
     def test_guard_enabled_by_default_and_respects_opt_out(self):
         with (
             mock.patch.object(guard, "load_config", return_value={"guard_opt_out": False}),
+            mock.patch.object(guard, "ensure_protected_targets_initialized", return_value=[]),
             mock.patch.object(guard, "get_autostart_status", side_effect=[
                 {"enabled": False, "platform": "windows", "method": "не настроено"},
                 {"enabled": True, "platform": "windows", "method": "Планировщик задач Windows (без UAC)"},
@@ -259,7 +290,7 @@ class TestUpdateGuardAndLocalization(unittest.TestCase):
         self.assertIn("DePatch/{VERSION}", src)
         self.assertNotIn("OpenAGPatcher", src)
         self.assertNotIn("Open Antigravity Patcher", src)
-        self.assertEqual(update_utils._parse_version("v2.1.0"), (2, 1, 0))
+        self.assertEqual(update_utils._parse_version("v2.2.0"), (2, 2, 0))
 
 
 if __name__ == "__main__":

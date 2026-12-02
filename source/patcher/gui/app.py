@@ -16,6 +16,7 @@ from patcher.utils.update import (
 from patcher.core.engine import (
     discover_all,
     load_config,
+    get_protected_targets,
     set_custom_path,
     patch_target,
     restore_target,
@@ -645,6 +646,7 @@ def run_gui(skip_update_check=False):
             return {
                 "targets": discover_all(),
                 "guard": get_autostart_status(),
+                "protected": get_protected_targets() or [],
                 "logs": read_guard_logs(limit=40),
                 "custom_paths": load_config().get("paths", {}),
                 "update": get_last_update_result(),
@@ -709,7 +711,17 @@ def run_gui(skip_update_check=False):
                 text="Активна" if g_enabled else "Выключена",
                 fg=THEME["ok"] if g_enabled else THEME["text_muted"],
             )
-            self._guard_method_lbl.configure(text=f"Режим: {guard.get('method', 'не настроено')}")
+            short_names = {
+                "manager": "Antigravity 2.0",
+                "ide": "IDE",
+                "agy": "CLI",
+                "vscode": "VS Code",
+            }
+            prot_names = [short_names.get(tid, tid) for tid in state.get("protected", [])]
+            prot_txt = ", ".join(prot_names) if prot_names else "нет (выберите цель выше)"
+            self._guard_method_lbl.configure(
+                text=f"Режим: {guard.get('method', 'не настроено')}  ·  Под защитой: {prot_txt}"
+            )
             if g_enabled:
                 self._btn_guard_toggle.set_text("Отключить")
                 self._btn_guard_toggle.set_variant("danger")
@@ -731,7 +743,10 @@ def run_gui(skip_update_check=False):
                         tag = "ok"
                     elif any(w in low for w in ("ошибка", "не удалось", "нет доступа", "заблокирован")):
                         tag = "err"
-                    self._log_text.insert("end", ln + "\n", tag)
+                    if tag:
+                        self._log_text.insert("end", ln + "\n", (tag,))
+                    else:
+                        self._log_text.insert("end", ln + "\n")
                 self._log_text.see("end")
             self._log_text.configure(state="disabled")
 
@@ -935,12 +950,15 @@ def run_gui(skip_update_check=False):
                 "agy": [("Исполняемый файл agy", "agy*"), ("Все файлы", "*.*")],
                 "vscode": [("JavaScript (extension.js)", "extension.js"), ("Все файлы", "*.*")],
             }
-            chosen = filedialog.askopenfilename(
-                parent=self.root,
-                title=f"Выберите файл для {item['name']}",
-                initialdir=init_dir if os.path.isdir(init_dir) else os.path.expanduser("~"),
-                filetypes=ftypes_map.get(tid, [("Все файлы", "*.*")]),
-            )
+            dlg_kwargs = {
+                "parent": self.root,
+                "title": f"Выберите файл для {item['name']}",
+                "initialdir": init_dir if os.path.isdir(init_dir) else os.path.expanduser("~"),
+            }
+            # На macOS Finder может делать неактивными бинари без расширения при наличии фильтра filetypes
+            if not (sys.platform == "darwin" and tid in ("manager", "agy")):
+                dlg_kwargs["filetypes"] = ftypes_map.get(tid, [("Все файлы", "*.*")])
+            chosen = filedialog.askopenfilename(**dlg_kwargs)
             if not chosen:
                 return
 

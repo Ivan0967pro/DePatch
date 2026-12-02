@@ -119,6 +119,54 @@ def save_config(cfg):
         return False
 
 
+def get_protected_targets():
+    """Возвращает список ID целей, защищённых Update Guard, или None если ещё не инициализирован."""
+    cfg = load_config()
+    raw = cfg.get("protected_targets", None)
+    if raw is None or not isinstance(raw, list):
+        return None
+    valid = set(TARGET_ORDER)
+    return [t for t in TARGET_ORDER if t in raw and t in valid]
+
+
+def set_protected_targets(target_ids):
+    cfg = load_config()
+    valid = set(TARGET_ORDER)
+    ordered = [t for t in TARGET_ORDER if t in target_ids and t in valid]
+    cfg["protected_targets"] = ordered
+    save_config(cfg)
+    return ordered
+
+
+def mark_target_protected(target_id):
+    """Добавляет конкретную цель в список защиты Update Guard (не затрагивая остальные)."""
+    if target_id not in TARGET_ORDER:
+        return []
+    cur = get_protected_targets()
+    items = list(cur) if cur is not None else []
+    if target_id not in items:
+        items.append(target_id)
+    return set_protected_targets(items)
+
+
+def unmark_target_protected(target_id):
+    """Убирает цель из защиты Update Guard (например, при откате), чтобы сторож не перепатчивал её."""
+    cur = get_protected_targets()
+    items = [t for t in (cur or []) if t != target_id]
+    return set_protected_targets(items)
+
+
+def ensure_protected_targets_initialized(items=None):
+    """Однократно переносит уже пропатченные цели в protected_targets, не трогая непатченные."""
+    cur = get_protected_targets()
+    if cur is not None:
+        return cur
+    if items is None:
+        items = discover_all()
+    already_patched = [it["id"] for it in items if it.get("found") and it.get("status") == "patched"]
+    return set_protected_targets(already_patched)
+
+
 def _backup_if_needed(path, bak_ext):
     bak = path + bak_ext
     if os.path.exists(bak):
@@ -189,12 +237,19 @@ def _resolve_target_paths(overrides=None):
     }
 
 
-def resolve_watch_paths(overrides=None):
+def resolve_watch_paths(overrides=None, only_targets=None):
     """Быстро возвращает список путей целевых файлов без чтения и сканирования их содержимого."""
     paths = _resolve_target_paths(overrides=overrides)
+    if only_targets is not None:
+        allowed_keys = set(only_targets)
+        if "vscode" in allowed_keys:
+            allowed_keys.add("vscode_agy")
+        items = [paths[k] for k in paths if k in allowed_keys]
+    else:
+        items = list(paths.values())
     seen = set()
     result = []
-    for p in paths.values():
+    for p in items:
         if p and p not in seen and os.path.isfile(p):
             seen.add(p)
             result.append(p)
@@ -706,18 +761,26 @@ def patch_target(target_id, path=None, force=False, auto_close=False):
     """Non-interactive patch entry point for GUI, Guard, and CLI."""
     paths = _resolve_target_paths({target_id: path} if path else None)
     if target_id == "manager":
-        return _patch_manager_core(paths["manager"], force=force, auto_close=auto_close)
-    if target_id == "ide":
-        return _patch_ide_core(paths["ide"], force=force, auto_close=auto_close)
-    if target_id == "agy":
-        return _patch_agy_core(paths["agy"], force=force, auto_close=auto_close)
-    if target_id == "vscode":
-        return _patch_vscode_core(paths["vscode"], paths["vscode_agy"], force=force, auto_close=auto_close)
-    return {"ok": False, "changed": False, "status": "error", "message": f"Неизвестная цель: {target_id}"}
+        res = _patch_manager_core(paths["manager"], force=force, auto_close=auto_close)
+    elif target_id == "ide":
+        res = _patch_ide_core(paths["ide"], force=force, auto_close=auto_close)
+    elif target_id == "agy":
+        res = _patch_agy_core(paths["agy"], force=force, auto_close=auto_close)
+    elif target_id == "vscode":
+        res = _patch_vscode_core(paths["vscode"], paths["vscode_agy"], force=force, auto_close=auto_close)
+    else:
+        return {"ok": False, "changed": False, "status": "error", "message": f"Неизвестная цель: {target_id}"}
+
+    if res.get("ok"):
+        mark_target_protected(target_id)
+    return res
 
 
 def restore_target(target_id, path=None):
     """Non-interactive restore from backup for GUI and CLI."""
+    if target_id in TARGET_ORDER:
+        # Убираем цель из защиты ДО отката, чтобы Update Guard не перепатчил её обратно
+        unmark_target_protected(target_id)
     paths = _resolve_target_paths({target_id: path} if path else None)
 
     def _restore_file(target_path, bak_ext, resign_bin=False, resign_app=False):

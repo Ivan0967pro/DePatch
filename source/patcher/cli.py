@@ -54,7 +54,13 @@ from patcher.vscode.patcher import (
     do_patch_vscode,
     do_restore_vscode,
 )
-from patcher.core.engine import discover_all, patch_all, set_custom_path
+from patcher.core.engine import (
+    discover_all,
+    patch_all,
+    set_custom_path,
+    mark_target_protected,
+    unmark_target_protected,
+)
 from patcher.core.guard import (
     get_autostart_status,
     install_autostart,
@@ -437,32 +443,40 @@ def run_cli():
         if choice == "1":
             if manager_path and os.path.isfile(manager_path):
                 do_patch_manager(manager_path)
+                mark_target_protected("manager")
             else:
                 new_p = offer_download_and_block("Antigravity 2.0", target_type="manager")
                 if new_p:
                     manager_path = new_p
                     searched = False
                     do_patch_manager(manager_path)
+                    mark_target_protected("manager")
         elif choice == "2":
             if main_js_path and os.path.isfile(main_js_path):
                 do_patch(main_js_path, show_search_line=searched)
+                mark_target_protected("ide")
             else:
                 new_p = offer_download_and_block("Antigravity IDE", target_type="ide")
                 if new_p:
                     main_js_path = new_p
                     searched = False
                     do_patch(main_js_path, show_search_line=searched)
+                    mark_target_protected("ide")
         elif choice == "3":
             if agy_path and os.path.isfile(agy_path):
                 do_patch_agy(agy_path)
+                mark_target_protected("agy")
             else:
                 new_p = offer_download_and_block("Antigravity CLI", target_type="agy")
                 if new_p:
                     agy_path = new_p
                     searched = False
                     do_patch_agy(agy_path)
+                    mark_target_protected("agy")
         elif choice == "4":
-            _, vscode_path, vscode_agy_path = do_patch_vscode_flow(vscode_path, vscode_agy_path)
+            ok_vs, vscode_path, vscode_agy_path = do_patch_vscode_flow(vscode_path, vscode_agy_path)
+            if ok_vs:
+                mark_target_protected("vscode")
         elif choice == "5":
             res = patch_all(auto_close=True)
             for r in res.get("results", []):
@@ -471,21 +485,25 @@ def run_cli():
             (ok if res.get("ok") else warn)(res.get("message", ""))
         elif choice == "6":
             if manager_path:
+                unmark_target_protected("manager")
                 do_restore_manager(manager_path)
             else:
                 err("Путь к Antigravity 2.0 не задан (используйте пункт 12).")
         elif choice == "7":
             if main_js_path:
+                unmark_target_protected("ide")
                 do_restore(main_js_path, show_search_line=searched)
             else:
                 err("Путь к Antigravity IDE не задан (используйте пункт 12).")
         elif choice == "8":
             if agy_path:
+                unmark_target_protected("agy")
                 do_restore_agy(agy_path)
             else:
                 err("Путь к Antigravity CLI не задан (используйте пункт 12).")
         elif choice == "9":
             if vscode_path:
+                unmark_target_protected("vscode")
                 do_restore_vscode(vscode_path)
             else:
                 err("Путь к VS Code расширению не задан (используйте пункт 12).")

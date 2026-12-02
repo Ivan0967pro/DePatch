@@ -13,8 +13,10 @@ from patcher.core.engine import (
     patch_target,
     load_config,
     save_config,
+    get_protected_targets,
+    ensure_protected_targets_initialized,
 )
-from patcher.utils.admin import is_admin
+from patcher.utils.admin import is_admin, _posix_protected_pids
 from patcher.utils.file import fix_posix_permissions, get_posix_invoking_user_home
 
 WINDOWS_TASK_NAME = "DePatchUpdateGuard"
@@ -101,8 +103,53 @@ def _is_guard_process(pid):
         return False
 
 
+def _stop_legacy_guard_processes():
+    """Останавливает старые фоновые процессы --guard (включая версии без guard.pid)."""
+    stopped = False
+    my_pid = os.getpid()
+    parent_pid = os.getppid()
+    if os.name == "nt":
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        ps_cmd = (
+            f"Get-CimInstance Win32_Process | Where-Object {{ "
+            f"$_.CommandLine -like '*--guard*' -and "
+            f"($_.CommandLine -like '*DePatch*' -or $_.CommandLine -like '*main.py*') -and "
+            f"$_.ProcessId -ne {my_pid} -and $_.ProcessId -ne {parent_pid} "
+            f"}} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
+        )
+        try:
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                capture_output=True,
+                timeout=10,
+                creationflags=no_win,
+            )
+            stopped = r.returncode == 0
+        except Exception:
+            pass
+        return stopped
+
+    protected = _posix_protected_pids()
+    try:
+        r = subprocess.run(["pgrep", "-f", "--", "--guard"], capture_output=True, text=True, timeout=5)
+        if r.returncode == 0:
+            for line in (r.stdout or "").splitlines():
+                line = line.strip()
+                if line.isdigit():
+                    pid = int(line)
+                    if pid not in protected:
+                        try:
+                            os.kill(pid, signal.SIGTERM)
+                            stopped = True
+                        except OSError:
+                            pass
+    except Exception:
+        pass
+    return stopped
+
+
 def _stop_running_guard():
-    """Останавливает ранее запущенный фоновый процесс Update Guard по guard.pid."""
+    """Останавливает ранее запущенный фоновый процесс Update Guard по guard.pid и по --guard."""
     pid = _read_guard_pid()
     stopped = False
     if pid and _is_guard_process(pid):
@@ -120,6 +167,8 @@ def _stop_running_guard():
                 stopped = True
         except Exception:
             pass
+    if _stop_legacy_guard_processes():
+        stopped = True
     _clear_guard_pid()
     return stopped
 
@@ -211,13 +260,29 @@ def _build_windows_task_xml(cmd):
 
 
 def run_guard_once(auto_close=False, quiet_errors=False):
-    """Сканирует все цели Antigravity и автоматически восстанавливает патч после обновлений."""
+    """Проверяет ТОЛЬКО защищённые пользователем цели и восстанавливает их после обновлений."""
     targets = discover_all()
+    protected = get_protected_targets()
+    if protected is None:
+        protected = ensure_protected_targets_initialized(targets)
+
+    protected_set = set(protected)
     repatched = []
     errors = []
 
+    if not protected_set:
+        if not quiet_errors:
+            append_guard_log("Проверка Update Guard: нет выбранных целей под защитой.")
+        return {
+            "ok": True,
+            "repatched": [],
+            "errors": [],
+            "protected": [],
+            "checked_at": time.strftime("%H:%M:%S"),
+        }
+
     for item in targets:
-        if not item["found"]:
+        if not item["found"] or item["id"] not in protected_set:
             continue
         if item["status"] == "unpatched":
             res = patch_target(item["id"], auto_close=auto_close)
@@ -231,13 +296,14 @@ def run_guard_once(auto_close=False, quiet_errors=False):
                     append_guard_log(msg)
                 errors.append({"id": item["id"], "name": item["name"], "message": res.get("message", "")})
 
-    if not repatched and not errors:
-        append_guard_log("Проверка Update Guard: все найденные компоненты актуальны и защищены.")
+    if not repatched and not errors and not quiet_errors:
+        append_guard_log("Проверка Update Guard: защищённые компоненты актуальны.")
 
     return {
         "ok": len(errors) == 0,
         "repatched": repatched,
         "errors": errors,
+        "protected": list(protected),
         "checked_at": time.strftime("%H:%M:%S"),
     }
 
@@ -255,7 +321,7 @@ def _stat_fingerprint(paths):
 
 
 def run_guard_loop(interval=None, max_iterations=None):
-    """Лёгкий фоновый сторож: отслеживает изменения через os.stat() без повторного сканирования бинарей."""
+    """Лёгкий фоновый сторож: отслеживает только защищённые цели через os.stat()."""
     if interval is None:
         interval = max(5, int(load_config().get("guard_interval_sec", 15)))
 
@@ -266,22 +332,30 @@ def run_guard_loop(interval=None, max_iterations=None):
     try:
         init_res = run_guard_once(auto_close=False)
         pending_retry = not bool(init_res and init_res.get("ok", True))
-        last_fp = _stat_fingerprint(resolve_watch_paths())
+        cur_protected = get_protected_targets() or []
+        last_fp = _stat_fingerprint(resolve_watch_paths(only_targets=cur_protected)) if cur_protected else {}
         iterations = 0
 
         while max_iterations is None or iterations < max_iterations:
             time.sleep(interval)
             iterations += 1
             try:
-                cur_fp = _stat_fingerprint(resolve_watch_paths())
-                changed = cur_fp != last_fp
-                if changed or pending_retry:
-                    if changed:
+                next_protected = get_protected_targets()
+                if next_protected is None:
+                    next_protected = cur_protected
+                cur_fp = _stat_fingerprint(resolve_watch_paths(only_targets=next_protected)) if next_protected else {}
+                changed = (cur_fp != last_fp) or (next_protected != cur_protected)
+                if next_protected and (changed or pending_retry):
+                    if cur_fp != last_fp:
                         # Даём установщику обновления 2 секунды закончить запись файлов
                         time.sleep(2)
                     res = run_guard_once(auto_close=False, quiet_errors=(pending_retry and not changed))
                     pending_retry = not bool(res and res.get("ok", True))
-                    cur_fp = _stat_fingerprint(resolve_watch_paths())
+                    next_protected = get_protected_targets() or []
+                    cur_fp = _stat_fingerprint(resolve_watch_paths(only_targets=next_protected)) if next_protected else {}
+                elif not next_protected:
+                    pending_retry = False
+                cur_protected = next_protected
                 last_fp = cur_fp
             except KeyboardInterrupt:
                 append_guard_log("DePatch Update Guard остановлен пользователем.")
@@ -356,19 +430,37 @@ def _set_guard_opt_out(opted_out):
     save_config(cfg)
 
 
+def _needs_autostart_upgrade(status):
+    """Проверяет, устарела ли запись автозапуска (например, старый .vbs вместо Планировщика)."""
+    if not status.get("enabled"):
+        return False
+    if os.name == "nt":
+        vbs = _windows_startup_vbs()
+        if is_admin() and vbs and os.path.isfile(vbs):
+            return True
+    return False
+
+
 def ensure_guard_enabled_by_default():
-    """Включает авто-защиту Update Guard по умолчанию, если пользователь не отключал её вручную."""
+    """Включает авто-защиту Update Guard по умолчанию и мигрирует устаревший автозапуск."""
     cfg = load_config()
     if cfg.get("guard_opt_out", False):
         return {"auto_installed": False, "status": get_autostart_status()}
 
+    # Инициализируем protected_targets только уже пропатченными целями (никогда не трогаем unpatched)
+    ensure_protected_targets_initialized()
+
     st = get_autostart_status()
-    if st.get("enabled"):
+    if st.get("enabled") and not _needs_autostart_upgrade(st):
         return {"auto_installed": False, "status": st}
 
+    was_upgrade = bool(st.get("enabled"))
     res = install_autostart()
     if res.get("ok"):
-        append_guard_log("Авто-защита от обновлений включена по умолчанию.")
+        if was_upgrade:
+            append_guard_log("Авто-защита обновлена до актуальной версии Update Guard.")
+        else:
+            append_guard_log("Авто-защита от обновлений включена по умолчанию.")
     return {"auto_installed": bool(res.get("ok")), "result": res, "status": get_autostart_status()}
 
 

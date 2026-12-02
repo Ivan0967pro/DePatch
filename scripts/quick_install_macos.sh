@@ -9,7 +9,13 @@ ASSET="DePatch_macOS"
 URL="https://github.com/${REPO}/releases/latest/download/${ASSET}"
 BIN_DIR="${HOME}/.local/bin"
 TARGET="${BIN_DIR}/depatch"
+TMP_TARGET="${TARGET}.tmp.$$"
 APP_CMD="${HOME}/Applications/DePatch.command"
+
+cleanup() {
+    rm -f "$TMP_TARGET" 2>/dev/null || true
+}
+trap cleanup EXIT
 
 echo ""
 echo "  ==========================================="
@@ -20,9 +26,16 @@ echo ""
 mkdir -p "$BIN_DIR" "${HOME}/Applications"
 
 echo "[*] Скачивание ${ASSET}..."
-curl -fL --progress-bar "$URL" -o "$TARGET"
-chmod +x "$TARGET"
-/usr/bin/xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
+curl -fL --progress-bar "$URL" -o "$TMP_TARGET"
+
+if [ ! -s "$TMP_TARGET" ] || [ "$(wc -c < "$TMP_TARGET")" -lt 1048576 ]; then
+    echo "[!] Скачанный файл повреждён или неполный. Проверьте сеть/VPN." >&2
+    exit 1
+fi
+
+chmod +x "$TMP_TARGET"
+/usr/bin/xattr -dr com.apple.quarantine "$TMP_TARGET" 2>/dev/null || true
+mv -f "$TMP_TARGET" "$TARGET"
 
 cat > "$APP_CMD" <<EOF
 #!/usr/bin/env bash
@@ -34,4 +47,5 @@ chmod +x "$APP_CMD"
 echo "[+] Установлено: ${TARGET}"
 echo "[+] Создан лаунчер: ${APP_CMD} (можно открывать двойным кликом)"
 echo "[*] Запускаю DePatch..."
-exec "$TARGET" "$@"
+nohup "$TARGET" "$@" </dev/null >/dev/null 2>&1 &
+echo "[+] Окно DePatch запущено."

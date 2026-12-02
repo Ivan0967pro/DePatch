@@ -1,4 +1,4 @@
-# DePatch (`v2.1.0`)
+# DePatch (`v2.2.0`)
 
 Нативное десктопное приложение на русском языке для снятия региональных ограничений в **Google Antigravity 2.0**, **Antigravity IDE**, **Antigravity CLI (`agy`)** и расширении **Gemini для VS Code** — без VPN, без смены региона аккаунта и без слёта после обновлений.
 
@@ -42,7 +42,7 @@ curl -fsSL https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/qu
 
 1. Запустите **DePatch** — откроется нативное окно со списком найденных продуктов (на первом месте **Antigravity 2.0**).
 2. Нажмите **«Применить ко всем»** или кнопку **«Пропатчить»** напротив нужного компонента. Если файл занят запущенным процессом, DePatch сам закроет его при включённой галочке *«Закрывать процессы при блокировке файла»*.
-3. **Update Guard включён по умолчанию** — при первом запуске он автоматически добавляется в автозапуск (Планировщик задач Windows без UAC / `systemd --user` на Linux / `LaunchAgent` на macOS) и следит за обновлениями через `os.stat()`. При желании защиту можно отключить одной кнопкой прямо в окне.
+3. **Update Guard включён по умолчанию** — при первом запуске он автоматически добавляется в автозапуск (Планировщик задач Windows без UAC / `systemd --user` на Linux / `LaunchAgent` на macOS) и защищает **только те компоненты, которые вы сами выбрали и пропатчили** (остальные приложения не трогает, а при нажатии «Откатить» снимает компонент с защиты).
 4. Запустите Antigravity — готово.
 
 ---
@@ -136,7 +136,10 @@ python3 -m unittest discover -s tests -v
 
 ---
 
-## Лицензия и атрибуция
+## Участники (Contributors) и лицензия
+
+- **Ivan0967pro** — автор и мейнтейнер **DePatch**
+- **Google Antigravity / Gemini** — разработка, рефакторинг и тестирование (`Co-authored-by`)
+- **AvenCores** (Open AG Patcher) и **QNIX-Dev** ([eligibility-antigravity-patcher](https://github.com/QNIX-Dev/eligibility-antigravity-patcher), MIT) — исходная открытая база
 
 Распространяется под лицензией **GPL-3.0** ([`LICENSE`](LICENSE)).
-Основано на открытых наработках **Open AG Patcher** (AvenCores) и [eligibility-antigravity-patcher](https://github.com/QNIX-Dev/eligibility-antigravity-patcher) (MIT).
