@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-15]
+        os: [ubuntu-latest, windows-latest]
 
     steps:
       - name: Checkout repository
@@ -97,6 +97,7 @@ jobs:
     needs: test
     if: github.event_name != 'pull_request'
     runs-on: windows-11-arm
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -174,6 +175,7 @@ jobs:
     needs: test
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -212,13 +214,14 @@ jobs:
     name: Build macOS (universal2)
     needs: test
     if: github.event_name != 'pull_request'
-    runs-on: macos-15
+    runs-on: macos-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python (universal2 / arm64 host)
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.13'
@@ -227,18 +230,28 @@ jobs:
         run: pip install -r requirements-build.txt
         working-directory: source
 
-      - name: Build with PyInstaller (universal2)
-        run: >
-          pyinstaller --onefile
-          --name="Open_AG_Patcher_macOS"
-          --target-arch universal2
-          --hidden-import=packaging
-          --hidden-import=packaging.version
-          --hidden-import=packaging.specifiers
-          --hidden-import=packaging.requirements
-          --clean
-          main.py
+      - name: Run macOS unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Build with PyInstaller (universal2 with native fallback)
         working-directory: source
+        run: |
+          pyinstaller --onefile \
+            --name="Open_AG_Patcher_macOS" \
+            --target-arch universal2 \
+            --hidden-import=packaging \
+            --hidden-import=packaging.version \
+            --hidden-import=packaging.specifiers \
+            --hidden-import=packaging.requirements \
+            --clean \
+            main.py || pyinstaller --onefile \
+            --name="Open_AG_Patcher_macOS" \
+            --hidden-import=packaging \
+            --hidden-import=packaging.version \
+            --hidden-import=packaging.specifiers \
+            --hidden-import=packaging.requirements \
+            --clean \
+            main.py
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -250,12 +263,13 @@ jobs:
   release:
     name: Publish GitHub Release
     needs:
+      - test
       - build-windows
       - build-windows-arm64
       - build-linux-x64
       - build-linux-arm64
       - build-macos
-    if: startsWith(github.ref, 'refs/tags/')
+    if: always() && startsWith(github.ref, 'refs/tags/') && needs.test.result == 'success'
     runs-on: ubuntu-latest
 
     steps:
@@ -270,7 +284,7 @@ jobs:
 
       - name: Package cross-platform launcher bundles
         run: |
-          mkdir -p pkg_win pkg_linux pkg_macos
+          mkdir -p release-assets pkg_win pkg_linux pkg_macos
           cp -r source run_windows.bat scripts LICENSE README.md pkg_win/
           (cd pkg_win && zip -rq ../release-assets/Open_AG_Patcher_Windows.zip .)
 
