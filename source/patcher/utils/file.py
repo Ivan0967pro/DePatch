@@ -118,14 +118,46 @@ def remove_macos_immutable_flags(path):
     """
     import sys
     if sys.platform != "darwin":
+        return True
+
+    ok_flag = False
+    for args in (
+        ["/usr/bin/chflags", "-R", "nouchg,noschg", path],
+        ["/usr/bin/chflags", "-R", "nouchg", path],
+        ["/usr/bin/chflags", "nouchg", path],
+    ):
+        try:
+            res = subprocess.run(
+                args,
+                check=False, capture_output=True, timeout=30,
+            )
+            if res.returncode == 0:
+                ok_flag = True
+                break
+        except FileNotFoundError:
+            break
+        except Exception:
+            pass
+    return ok_flag
+
+
+def ensure_macos_writable(path):
+    """Снимает immutable-флаги и quarantine с файла и его .app-бандла на macOS."""
+    import sys
+    if sys.platform != "darwin":
         return
+
     try:
-        subprocess.run(
-            ["chflags", "-R", "nouchg", path],
-            check=False, capture_output=True, timeout=30,
-        )
-    except FileNotFoundError:
+        if os.path.isfile(path) or os.path.isdir(path):
+            remove_macos_immutable_flags(path)
+    except Exception:
         pass
+
+    try:
+        app_path = find_app_bundle(path)
+        if app_path and os.path.normcase(app_path) != os.path.normcase(path):
+            remove_macos_immutable_flags(app_path)
+            remove_macos_quarantine(app_path)
     except Exception:
         pass
 
@@ -137,7 +169,7 @@ def remove_macos_quarantine(path):
         return
     try:
         subprocess.run(
-            ["xattr", "-dr", "com.apple.quarantine", path],
+            ["/usr/bin/xattr", "-dr", "com.apple.quarantine", path],
             check=False, capture_output=True, timeout=30,
         )
     except FileNotFoundError:
@@ -170,7 +202,7 @@ def resign_macos_bundle(main_js_path):
     info(f"Re-signing {os.path.basename(app_path)} (ad-hoc)...")
     try:
         subprocess.run(
-            ["codesign", "--force", "--deep", "--sign", "-", app_path],
+            ["/usr/bin/codesign", "--force", "--deep", "--sign", "-", app_path],
             check=True, capture_output=True, text=True, timeout=60,
         )
         ok("Ad-hoc signature applied")
@@ -202,7 +234,7 @@ def resign_macos_binary(path):
     info(f"Re-signing {os.path.basename(real)} (ad-hoc)...")
     try:
         subprocess.run(
-            ["codesign", "--force", "--sign", "-", real],
+            ["/usr/bin/codesign", "--force", "--sign", "-", real],
             check=True, capture_output=True, text=True, timeout=60,
         )
         ok("Ad-hoc signature applied")

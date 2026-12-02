@@ -1,467 +1,173 @@
 <div align="center">
-    <a href="https://www.youtube.com/@avencores/" target="_blank">
-      <img src="https://github.com/user-attachments/assets/338bcd74-e3c3-4700-87ab-7985058bd17e" alt="YouTube" height="40">
-    </a>
-    <a href="https://t.me/avencoresyt" target="_blank">
-      <img src="https://github.com/user-attachments/assets/939f8beb-a49a-48cf-89b9-d610ee5c4b26" alt="Telegram" height="40">
-    </a>
-    <a href="https://vk.ru/avencoresreuploads" target="_blank">
-      <img src="https://github.com/user-attachments/assets/dc109dda-9045-4a06-95a5-3399f0e21dc4" alt="VK" height="40">
-    </a>
-    <a href="https://dzen.ru/avencores" target="_blank">
-      <img src="https://github.com/user-attachments/assets/bd55f5cf-963c-4eb8-9029-7b80c8c11411" alt="Dzen" height="40">
-    </a>
-</div>
 
-# 🔑 Open AG Patcher
-<p align="center">
-  <a href="https://github.com/AvenCores/open-antigravity-patcher"><img src="https://img.shields.io/badge/python-3670A0?style=for-the-badge&logo=python&logoColor=ffdd54" alt="Python"></a>
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue?style=for-the-badge" alt="GPL-3.0 License"></a>
-  <a href="https://github.com/AvenCores/open-antigravity-patcher/releases/latest"><img src="https://img.shields.io/github/v/release/AvenCores/open-antigravity-patcher?style=for-the-badge" alt="Latest release"></a>
-  <a href="https://github.com/AvenCores/open-antigravity-patcher/stargazers"><img src="https://img.shields.io/github/stars/AvenCores/open-antigravity-patcher?style=for-the-badge" alt="GitHub stars"></a>
-  <img src="https://img.shields.io/github/forks/AvenCores/open-antigravity-patcher?style=for-the-badge" alt="GitHub forks">
-  <a href="https://github.com/AvenCores/open-antigravity-patcher/watchers">
-  <img src="https://img.shields.io/github/watchers/AvenCores/open-antigravity-patcher?style=for-the-badge" alt="GitHub Watchers"></a>
-  <a href="https://github.com/AvenCores/open-antigravity-patcher/releases"><img src="https://img.shields.io/github/downloads/AvenCores/open-antigravity-patcher/total?style=for-the-badge" alt="Downloads"></a>
-  <a href="https://github.com/AvenCores/open-antigravity-patcher/pulls"><img src="https://img.shields.io/github/issues-pr/AvenCores/open-antigravity-patcher?style=for-the-badge" alt="GitHub pull requests"></a>
-  <a href="https://github.com/AvenCores/open-antigravity-patcher/issues"><img src="https://img.shields.io/github/issues/AvenCores/open-antigravity-patcher?style=for-the-badge" alt="GitHub issues"></a>
-</p>
+# 🔑 Open AG Patcher (`v1.3.8`)
 
-Опенсорс патчер для Antigravity 2.0, Antigravity IDE и Antigravity CLI: снимает регионные ограничения без VPN и смены региона аккаунта Google. Опенсурс аналог утилиты [Antigravity IDE в России без VPN и смены региона аккаунта Google](https://github.com/confeden/Antigravity).
+**Кроссплатформенный опенсорс-патчер для Antigravity IDE, Antigravity 2.0 (`language_server`), Antigravity CLI (`agy`) и расширения Antigravity для VS Code**
 
-![maxresdefault](https://i.ibb.co/35jrkf8s/Open-AG-Patcher-Windows-x64-405ak-BL5cz.png)
+[![Version](https://img.shields.io/github/v/release/Ivan0967pro/open-antigravity-patcher?style=for-the-badge&color=brightgreen)](https://github.com/Ivan0967pro/open-antigravity-patcher/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/Ivan0967pro/open-antigravity-patcher/total?style=for-the-badge&color=blue)](https://github.com/Ivan0967pro/open-antigravity-patcher/releases)
+[![Python](https://img.shields.io/badge/Python-3.10+-3670A0?style=for-the-badge&logo=python&logoColor=ffdd54)](https://www.python.org/)
+[![OS](https://img.shields.io/badge/OS-Windows%20%7C%20Ubuntu%20%7C%20Linux%20%7C%20macOS-informational?style=for-the-badge)](#-быстрый-запуск-на-всех-системах)
+[![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=for-the-badge)](./LICENSE)
 
-# 🎦 Видео гайд по установке и решению проблем
-
-![maxresdefault](https://i127.fastpic.org/big/2026/0314/98/07b762c3a6a29ff220a66da40e16e698.png?md5=BNMT3ALCT2xXPA_7iuzW2g&expires=1773496800)
-
-<div align="center">
-
-[**Смотреть на YouTube**](https://youtu.be/hMOeXUQHy4I)
-
-[**Смотреть на Dzen**](https://dzen.ru/video/watch/69b43e995330f8608c7b39e3)
-
-[**Смотреть в VK Video**](https://vkvideo.ru/video-234234162_456239068)
-
-[**Смотреть в Telegram**](https://t.me/avencoreschat/456321)
+Снимает региональные ограничения в продуктах Google Antigravity без VPN и без смены региона аккаунта Google.
 
 </div>
 
-## ⚠️ Ошибка HTTP 500 Internal Server Error
-Если при запросе в Antigravity IDE появляется ошибка HTTP 500 Internal Server Error, то ничего не поделать, меняйте аккаунт (желательно на регион, где Antigravity IDE официально работает или куплена платная подписка), платная утилита также её не решала.
+---
 
-**Пример ошибки**
+## 📦 Готовые файлы в Releases (Windows / Ubuntu / Linux / macOS)
+
+Скачайте готовую сборку или пакет запуска для вашей ОС на странице [**Releases**](https://github.com/Ivan0967pro/open-antigravity-patcher/releases/latest):
+
+| Система | Автономный файл (без Python) | Пакет запуска из исходников |
+|---|---|---|
+| **Windows x64** | `Open_AG_Patcher_Windows_x64.exe` | `Open_AG_Patcher_Windows.zip` (`run_windows.bat`) |
+| **Windows ARM64** | `Open_AG_Patcher_Windows_arm64.exe` | `Open_AG_Patcher_Windows.zip` (`run_windows.bat`) |
+| **Ubuntu / Debian (x64)** | `Open_AG_Patcher_Linux_x64` | `Open_AG_Patcher_Ubuntu_Linux.tar.gz` (`run_ubuntu.sh` + `install_ubuntu.sh`) |
+| **Ubuntu / Linux (ARM64)** | `Open_AG_Patcher_Linux_arm64` | `Open_AG_Patcher_Ubuntu_Linux.tar.gz` (`run_linux.sh`) |
+| **macOS (Intel + Apple Silicon)** | `Open_AG_Patcher_macOS` (`universal2`) | `Open_AG_Patcher_macOS.tar.gz` (`run_macos.command`) |
+
+---
+
+## ⚡ Быстрый запуск на всех системах
+
+В корне репозитория находятся готовые лаунчеры — они работают даже на «чистой» системе без `pip` и `packaging` (встроенный парсер версий + корректная работа с PEP 668 в Ubuntu 23.04+/24.04+):
+
+### 🪟 Windows
+```powershell
+.\run_windows.bat
 ```
-Trajectory ID: 2669b09c-1d11-4620-9bfa-6ad1f0e26a88
-Error: HTTP 500 Internal Server Error
-Sherlog: 
-TraceID: 0xd9ada64bcca3260c
-Headers: {"Alt-Svc":["h3=\":443\"; ma=2592000,h3-29=\":443\"; ma=2592000"],"Content-Length":["109"],"Content-Type":["text/event-stream"],"Date":["Sat, 14 Mar 2026 13:51:24 GMT"],"Server":["ESF"],"Server-Timing":["gfet4t7; dur=423"],"Vary":["Origin","X-Origin","Referer"],"X-Cloudaicompanion-Trace-Id":["d9ada64bcca3260c"],"X-Content-Type-Options":["nosniff"],"X-Frame-Options":["SAMEORIGIN"],"X-Xss-Protection":["0"]}
+*(или двойной клик по `run_windows.bat` / `Open_AG_Patcher_Windows_x64.exe`)*
 
-{
-  "error": {
-    "code": 500,
-    "message": "Internal error encountered.",
-    "status": "INTERNAL"
-  }
-}
+### 🐧 Ubuntu / Debian
+Быстрый запуск:
+```bash
+chmod +x run_ubuntu.sh && ./run_ubuntu.sh
 ```
-
-## ⚠️ Ошибка HTTP 400 Bad Request
-Если вы получаете ошибку `HTTP 400 Bad Request` с сообщением `User location is not supported for the API use`, это означает, что Google определил ваше местоположение как неподдерживаемое.
-
-**Важно:** использование VPN, прокси или других способов обхода ограничений может детектироваться Google и приводить к этой ошибке. Google активно борется с методами обхода, и если ваш IP-адрес или другие параметры сессии вызывают подозрение, доступ может быть заблокирован.
-
-**Решение:**
-1. Примените патч (**PATCH → `1`: Antigravity IDE patch**). Патчер настроит корректный обход `isGoogleInternal` на уровне кода.
-2. Если патч уже применен, попробуйте сменить аккаунт Google или использовать другой VPN.
-3. Попробуйте использовать **[Xbox DNS](https://xbox-dns.ru/)**, **[dns.malw.link](https://info.dns.malw.link/)**, **[GeoHide](https://dns.geohide.ru:8443/)** (специальные DNS-серверы для обхода ограничений на ПК или роутере).
-
-**Пример ошибки:**
-```json
-{
-  "error": {
-    "code": 400,
-    "message": "User location is not supported for the API use.",
-    "status": "FAILED_PRECONDITION"
-  }
-}
+Установка в систему (добавляет команду `open-ag-patcher` в `~/.local/bin` и ярлык в меню приложений Ubuntu):
+```bash
+chmod +x scripts/install_ubuntu.sh && ./scripts/install_ubuntu.sh
 ```
 
-## ⚠️ Ошибка лицензии Antigravity CLI (#3501)
-Если в Antigravity CLI (`agy`) появляется ошибка `You do not have a valid license of this product`, это не проблема локального патча и не экран `Eligibility Check`.
-
-Эта ошибка связана с API Google и состоянием аккаунта пользователя: лицензией, доступом или проверкой прав на стороне Google. Патчер меняет только локальные файлы Antigravity/Antigravity CLI и не может выдать аккаунту лицензию или изменить ответ Google API, поэтому с этой ошибкой он не поможет.
-
-**Пример ошибки:**
-```text
-⚠ You do not have a valid license of this product. Please contact your administrator to request a license. If you are
-not an enterprise user and believe you are receiving this message as an error, please try using the latest version and
-logging in again. (#3501)
-Error ID: b2c1d9edcaac4fd5ac5766de06c2253b
-Trajectory ID: d3ee4302-4213-40f9-9ac5-42e83e38a5ce
+### 🐧 Другие Linux (Fedora / Arch / openSUSE)
+```bash
+chmod +x run_linux.sh && ./run_linux.sh
 ```
 
-## 📚 Дополнительная информация по ошибкам
-Для более глубокого понимания типов HTTP-ошибок и способов их диагностики рекомендуем ознакомиться с данным руководством:
-- [5xx Server Errors: The Complete Guide](https://komodor.com/learn/5xx-server-errors-the-complete-guide/) — подробный разбор серверных ошибок.
+### 🍎 macOS (Intel / Apple Silicon)
+```bash
+chmod +x run_macos.command && ./run_macos.command
+```
+*(либо двойной клик по `run_macos.command` в Finder)*
 
-## 🌟 Возможности
-- Автоматический поиск установленного Antigravity 2.0, Antigravity IDE и Antigravity CLI (`agy`) в стандартных путях и реестре Windows.
-- **Проверка обновлений** — автоматическая проверка новых версий при запуске и ручная проверка через меню (TOOLS → `7`).
-- **Патч Antigravity CLI** — снятие экрана «Eligibility Check» и обход проверки eligibility в Go-бинаре `agy`/`agy.exe` на уровне машинного кода по байтовой сигнатуре для архитектур x86-64 и ARM64 (с резервной копией и откатом).
-- **Патч Antigravity Manager (`language_server`)** — снятие проверки авторизации (`hasValidAuth=true`) в скомпилированном бинарнике бэкенда по байтовой сигнатуре для архитектур x86-64 и ARM64 (с резервной копией и откатом).
-- Поддержка Linux: поиск по `/usr/share/antigravity-ide`, определение версии через `dpkg`, `rpm` и `package.json`.
-- Поддержка macOS: поиск `.app`-бандла в `/Applications` и `~/Applications`, ad-hoc переподпись после изменения `main.js`.
-- Создание резервной копии перед изменениями.
-- Применение и откат патча через простое меню.
-- Поддержка путей `resources/app/out/main.js` и `resources/app/main.js`.
-- Цветной вывод и попытка автоматического повышения прав (UAC на Windows, предложение `sudo` на Linux).
-- Проверка минимальной версии Antigravity IDE (>= `2.1.1`) перед применением патча.
-- Определение версии Antigravity IDE через реестр Windows, пакетный менеджер на Linux или `package.json` на macOS.
-- Обнаружение уже применённого патча с предложением применить повторно.
+### Аргументы командной строки
+```bash
+./run_ubuntu.sh --status              # показать найденные цели и статус без открытия меню
+./run_ubuntu.sh --version             # показать версию патчера
+./run_ubuntu.sh --help                # справка по параметрам
+./run_ubuntu.sh --skip-update-check   # пропустить проверку обновлений GitHub при старте
+./run_ubuntu.sh --no-color            # отключить ANSI-цвета
+./run_ubuntu.sh /path/to/target       # передать путь к приложению/бинарнику напрямую
+```
 
-## 🚀 Как использовать
-1. Закройте Antigravity IDE или Antigravity 2.0.
-2. Запустите патчер от имени администратора (скрипт сам запросит повышение прав при необходимости).
-3. В меню выберите нужное действие:
+---
+
+## 🌟 Возможности `v1.3.8`
+
+- **Antigravity IDE** — патч `isGoogleInternal` в `main.js` + очистка compile-кэша (`CachedData` / `Code Cache/js`), резервная копия `.bak` и откат.
+- **Antigravity 2.0 (`language_server`)** — бинарный патч `hasValidAuth=true` по сигнатурам **x86-64** и **ARM64** через `MultiGate` с атомарной заменой на POSIX (`atomic_replace_posix`).
+- **Antigravity CLI (`agy`)** — бинарный патч экрана «Eligibility Check» для **x86-64** и всех **ARM64**-вариантов (`w1`, `w2`, `w4`).
+- **Antigravity VS Code Extension** — патч `extension.js` (`google.google-antigravity-*`) + автоматический патч и восстановление бинаря `~/.gemini/bin/antigravity` (`agy`).
+- **Надёжная работа под Ubuntu / Linux / macOS / Windows:**
+  - **Windows:** автопоиск через реестр / Scoop / AppData, UAC-повышение.
+  - **Ubuntu / Linux:** автопоиск в `/usr/share`, `/usr/lib`, `/opt`, `~/.local/share`, Snap/Flatpak VS Code, резолв симлинков из `PATH`, чтение версий `dpkg`/`rpm` (включая эпохи и суффиксы вроде `1:2.5.5-1ubuntu1`), корректное сохранение прав реального пользователя при `sudo`, безопасное завершение целевых процессов без риска закрыть сам патчер.
+  - **macOS:** автоматическое снятие `uchg`/`com.apple.quarantine` (`ensure_macos_writable`) и ad-hoc переподпись `.app` и бинарей через `/usr/bin/codesign`.
+- **100% обратимость:** автоматические бэкапы (`.bak`, `.agybak`, `.vscodebak`) и восстановление в один клик из меню.
+
+---
+
+## 🚀 Меню программы
+
+1. Закройте Antigravity / VS Code.
+2. Запустите лаунчер или автономный файл для вашей ОС.
+3. Выберите нужный пункт:
 
 | Пункт меню | Описание |
 |---|---|
 | **PATCH** | |
-| `1` Antigravity IDE patch | Применить патч к `main.js` для Antigravity IDE (bypass region lock) |
-| `2` Antigravity 2.0 patch | Применить патч к бинарному файлу `language_server` (Antigravity Manager) |
-| `3` Antigravity CLI (agy) patch | Применить патч к бинарю `agy`/`agy.exe` (unlock agy tool) |
+| `1` Antigravity IDE patch | Патч `main.js` Antigravity IDE (`isGoogleInternal`) |
+| `2` Antigravity 2.0 patch | Бинарный патч `language_server` (`hasValidAuth=true`) |
+| `3` Antigravity CLI (agy) patch | Бинарный патч `agy` / `agy.exe` (x64 + ARM64) |
+| `4` Antigravity VS Code Patch | Патч `extension.js` + бинаря в `~/.gemini/bin` |
 | **RESTORE** | |
-| `4` Antigravity IDE | Восстановить оригинальный `main.js` для Antigravity IDE из бэкапа |
-| `5` Antigravity 2.0 | Восстановить оригинальный `language_server` из бэкапа |
-| `6` Antigravity CLI | Восстановить оригинальный `agy`/`agy.exe` из бэкапа |
+| `5` Antigravity IDE | Восстановить `main.js` из `.bak` |
+| `6` Antigravity 2.0 | Восстановить `language_server` из `.agybak` |
+| `7` Antigravity CLI | Восстановить `agy` из `.agybak` |
+| `8` Antigravity VS Code extension | Восстановить `extension.js` (и бинарь `~/.gemini/bin`) из бэкапа |
 | **TOOLS** | |
-| `7` Check for updates | Проверить наличие новых версий на GitHub |
-| `8` Open GitHub repository | Открыть страницу проекта в браузере |
-| `9` Select custom path | Выбрать путь к папке приложения или файлу вручную |
-| `10` About program | Показать информацию о программе и авторе |
-| **`0` Exit** | Выйти из патчера |
+| `9` Check for updates | Проверить наличие новой версии в GitHub Releases |
+| `10` Open GitHub repository | Открыть репозиторий проекта |
+| `11` Select custom path | Задать путь вручную (IDE / 2.0 / CLI / VS Code JS / VS Code agy) |
+| `12` About program | Информация о программе и атрибуция |
+| **`0` Exit** | Выход |
 
-Запуск из исходников:
-```bash
-python main.py
-```
+---
 
-Запуск с указанием пути (для Antigravity IDE, Antigravity 2.0 или Antigravity CLI):
-```bash
-# Windows
-python main.py "C:\\Users\\<username>\\AppData\\Local\\Programs\\Antigravity IDE"
-python main.py "C:\\Users\\<username>\\AppData\\Local\\Programs\\Antigravity\\resources\\bin\\language_server.exe"
-python main.py "C:\\Users\\<username>\\AppData\\Local\\agy\\bin\\agy.exe"
+## ⚠️ Частые ошибки API
 
-# Linux
-python main.py /usr/share/antigravity-ide
-python main.py /opt/Antigravity/resources/bin/language_server
-python main.py /usr/local/bin/agy
+- **HTTP 500 Internal Server Error** — серверная ошибка Google/аккаунта, локальный патч на неё не влияет (требуется другой аккаунт или подписка).
+- **HTTP 400 Bad Request (`User location is not supported for the API use`)** — Google детектирует IP/регион: проверьте, применён ли патч IDE (`1`), смените аккаунт/VPN или DNS ([Xbox DNS](https://xbox-dns.ru/), [dns.malw.link](https://info.dns.malw.link/), [GeoHide](https://dns.geohide.ru:8443/)).
+- **Antigravity CLI `#3501` (`You do not have a valid license of this product`)** — серверная проверка лицензии аккаунта Google API; локальный патч снимает только клиентский экран eligibility.
 
-# macOS
-python3 main.py /Applications/Antigravity\ IDE.app
-python3 main.py /Applications/Antigravity.app
-python3 main.py /usr/local/bin/agy
-```
-
-Если `main.js` или `language_server` находится рядом со скриптом, путь указывать не нужно — они будут найдены автоматически.
-
-> **macOS:** если `Antigravity IDE.app` лежит в `/Applications`, запись потребует `sudo` (скрипт сам предложит перезапуск). Для установки в `~/Applications` или пользовательскую директорию `sudo` не нужен. После успешного патча `.app` автоматически переподписывается ad-hoc подписью (`codesign --force --deep --sign -`) — без этого Electron с Hardened Runtime не запустится на macOS.
-
-### 🍎 Использование на macOS
-
-Поскольку готовые бинарные сборки для macOS отсутствуют в официальных релизах (доступны только для Windows и Linux), вы можете либо запускать патчер напрямую из исходного кода, либо собрать исполняемый файл самостоятельно.
-
-#### Вариант 1: Запуск из исходного кода (рекомендуется)
-1. Создайте виртуальное окружение, активируйте его и установите необходимые зависимости:
-   ```bash
-   python3 -m venv .venv
-   source .venv/bin/activate
-   pip install -r requirements.txt
-   ```
-2. Полностью закройте Antigravity 2.0 или Antigravity IDE.
-3. Запустите патчер, указав путь к приложению:
-   ```bash
-   # Для Antigravity IDE
-   python3 main.py "/Applications/Antigravity IDE.app"
-   
-   # Для Antigravity 2.0
-   python3 main.py "/Applications/Antigravity.app"
-   ```
-   *Примечание: Если приложение находится в папке `/Applications`, скрипт автоматически запросит повышение прав (`sudo`) для записи.*
-
-#### Вариант 2: Самостоятельная сборка бинарного файла
-Если вам необходим готовый исполняемый файл, вы можете собрать его самостоятельно, следуя инструкции в разделе [🛠️ Сборка](#%EF%B8%8F-сборка).
-
-После успешной сборки запуск скомпилированного файла выполняется через Терминал:
-```bash
-cd dist
-chmod +x Open_AG_Patcher_macOS
-sudo ./Open_AG_Patcher_macOS
-```
-Если macOS блокирует запуск скомпилированного файла, снимите quarantine-атрибут:
-```bash
-xattr -dr com.apple.quarantine Open_AG_Patcher_macOS
-```
-
-#### Что выбрать в меню
-Используйте:
-- **PATCH → `1`** (Antigravity IDE patch) для `Antigravity IDE.app`
-- **PATCH → `2`** (Antigravity 2.0 patch) для `Antigravity.app` (бэкенд language_server)
-- **PATCH → `3`** (Antigravity CLI (agy) patch) для бинаря `agy` (если установлен)
-- **RESTORE → `4`**, `5` или `6` для восстановления из бэкапа
-
-Для `Antigravity.app` патчер обычно сам находит:
-```text
-/Applications/Antigravity.app
-```
-Если автопоиск не нашел приложение, выберите **TOOLS → `9`** (Select custom path) и укажите один из путей:
-```text
-/Applications/Antigravity.app
-/Applications/Antigravity IDE.app
-```
-
-#### Проверить подпись
-После патча `.app` автоматически переподписывается ad-hoc подписью. Проверить это можно следующей командой:
-```bash
-codesign -dv /Applications/Antigravity.app 2>&1 | grep Signature
-```
-Ожидаемый результат:
-```text
-Signature=adhoc
-```
-
-## ❓ Что именно меняется
-
-### Патч для Antigravity IDE
-
-Патчер вносит изменения в `main.js` для обхода проверки `isGoogleInternal`. Изменения обратимы через резервную копию (`main.js.bak`).
-
-### `resetIsTierGCPTos(),this.XXX.isGoogleInternal` → `resetIsTierGCPTos(),true`
-Заменяет проверку флага `isGoogleInternal` после вызова `resetIsTierGCPTos()` в сервисе авторизации на безусловное `true`, активируя внутренний путь доступа Google. После применения патча автоматически очищаются папки кэша VS Code (`CachedData` и `Code Cache/js`), принуждая IDE перекомпилировать пропатченный JS-код.
-
-
-### Патч для Antigravity Manager (language_server)
-
-Antigravity Manager (`language_server` или `language_server.exe`) — бэкенд-служба, запускаемая внутри Antigravity 2.0. По умолчанию она требует валидную проверку авторизации и лицензии на стороне Google.
-
-Патчер вносит изменения непосредственно в скомпилированный бинарный файл `language_server` по байтовой сигнатуре для двух архитектур через класс `MultiGate`:
-- **x86-64** (Intel Mac / Windows / Linux x64): Находит и заменяет проверку `cmp byte ptr [rax + 8], 0` на `mov byte ptr [rax + 8], 1` с последующими `nop` (`\xc6\x40\x08\x01\x90\x90`).
-- **ARM64** (Linux arm64 / Apple Silicon macOS): Находит и заменяет последовательность `ldrb w3, [x0, #8] ; tbz w3, #0, skip` (с учётом одной или двух инструкций подготовки) на `mov w3, #1 ; strb w3, [x0, #8]` (`\x23\x00\x80\x52\x03\x20\x00\x39`).
-
-В результате возвращаемое значение `hasValidAuth` всегда принудительно выставляется в `true`, снимая блокировку.
-Патч обратим через **RESTORE → `5`** восстановлением оригинального бинарника из `.agybak`.
-
-### Патч для Antigravity CLI (agy)
-
-Antigravity CLI — отдельный Go-бинарь (`agy.exe` на Windows, `agy` на Linux/macOS), который показывает косметический экран «Eligibility Check» и формирует ошибку «Account ineligible» по ответу сервера. Поскольку это скомпилированный бинарь (не JS), патчинг выполняется **на уровне машинного кода** по уникальной байтовой сигнатуре под две архитектуры через `MultiGate`: **x86-64** (Windows / Linux x64 / Intel Mac) и **ARM64** (Windows ARM64 / Linux arm64 / Apple Silicon macOS).
-
-Патчер применяет **один гейт** — внешняя проверка перед построением ошибки делает ветку ошибки недостижимой:
-
-#### Gate 1 — экран «Eligibility Check»
-
-##### x86-64
-1. Патчер сканирует бинарник в поисках уникальной сигнатуры проверки гейта:
-   ```asm
-   test rax, rax              ; 48 85 c0            <-- auth-результат == nil?
-   je  eligible               ; 0f 84 xx xx xx xx   <-- если nil → GOOD
-   cmp byte ptr [rax+8], 0   ; 80 78 08 00         <-- проверка флага eligibility
-   jne eligible               ; 0f 85 xx xx xx xx   <-- если флаг != 0 → GOOD
-   call failure_builder       ; e8 xx xx xx xx      <-- BAD: построение ошибки
-   ```
-2. Патчер заменяет `cmp byte ptr [rax+8], 0` на `test rax,rax` + `NOP` (`48 85 c0 90`). Так как `rax` здесь гарантированно не равен нулю, переход `jne` всегда уводит выполнение в ветку «eligible».
-
-##### ARM64
-1. В актуальных нативных arm64-сборках внешняя проверка перед построением ошибки выглядит как:
-   ```asm
-   cbnz x1, error            ; xx xx xx b5     <-- если x1 != 0 → BAD
-   cbz  x0, eligible         ; xx xx xx b4     <-- если x0 == 0 → GOOD
-   ldrb w1, [x0, #8]        ; 01 20 40 39     <-- загрузка флага eligibility
-   tbnz w1, #0, eligible    ; xx xx xx 37     <-- если бит 0 != 0 → GOOD
-   bl   failure_builder      ; xx xx xx 97     <-- BAD: построение ошибки
-   ```
-2. Патчер заменяет загрузку флага `ldrb w1,[x0,#8]` на `mov w1,#1` (`21 00 80 52`), поэтому существующий `tbnz` всегда выбирает ветку «eligible». `MultiGate` автоматически выбирает x64- или arm64-сигнатуру.
-
-#### Общие шаги
-3. Перед записью создаётся резервная копия `agy.exe.agybak` (или `agy.agybak` на POSIX). Если существующий бэкап устарел (приложение автообновилось), он автоматически обновляется — stale-копии не хранятся.
-4. На macOS после модификации бинарь переподписывается ad-hoc (как и в случае с `.app`).
-
-**Безопасность патча:**
-- Если байтовая сигнатура не найдена в бинаре (неизвестная/неподдерживаемая версия), патчер **отказывается патчить** и ничего не меняет — выводится «signature not found (unsupported version?)».
-- Если сигнатура встречается несколько раз (Go может компилировать одну функцию в нескольких экземплярах), патчер применяет фикс ко **всем** вхождениям — они идентичны на уровне машинного кода.
-- Откат выполняется через **RESTORE → `6`** (Antigravity CLI) восстановлением из `.agybak`.
-
-> **Примечание по платформам:** сигнатуры для x86-64 проверены под Windows и Intel macOS, для ARM64 — под Apple Silicon macOS. Discovery ищет бинарь кроссплатформенно (`PATH`, scoop на Windows, `/usr/local/bin`, `/opt/antigravity/bin`, `~/.local/bin` на POSIX). На Linux бинарь `agy` может быть скомпилирован иначе, и сигнатура может не совпасть — в этом случае патч честно сообщит об этом без модификации файла.
-
-## 🔍 Логика поиска файла
-
-Патчер ищет `main.js` в следующем порядке:
-
-1. Аргумент командной строки (путь к директории или напрямую к `main.js`).
-2. Текущая директория (`./main.js`).
-3. Автоматический поиск по стандартным путям:
-   - **Windows:**
-     - `%LOCALAPPDATA%\Programs\Antigravity IDE`
-   - **Linux:**
-     - `/usr/share/antigravity-ide`
-     - `/opt/Antigravity IDE`
-     - `/opt/Antigravity IDE/resources/app/out`
-   - **macOS:**
-     - `/Applications/Antigravity IDE.app/Contents/Resources/app`
-     - `~/Applications/Antigravity IDE.app/Contents/Resources/app`
-4. Реестр Windows (ключ `{AA73B3E3-C6C8-45C8-B1DC-4AE56C751432}_is1` в `HKCU` и `HKLM`: `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\`).
-
-Внутри найденной директории проверяются пути:
-- `resources/app/out/main.js`
-- `resources/app/main.js`
-- `out/main.js` (macOS)
-- `main.js` (если путь указан напрямую)
-
-На macOS скрипт также принимает путь к `.app`-бандлу напрямую — `Contents/Resources/app/out/main.js` ресолвится автоматически.
-
-### Поиск Antigravity CLI (`agy`)
-
-Бинарь `agy` (`agy.exe` на Windows) ищется location-agnostic — по `PATH` и стандартным каталогам, без хардкодных путей/версий:
-
-1. Аргумент командной строки или **TOOLS → `9` → `3`** (путь к файлу `agy`/`agy.exe` или к папке).
-2. `PATH` (`shutil.which("agy")`).
-3. Стандартные каталоги:
-   - **Windows:** `%LOCALAPPDATA%`, `%PROGRAMFILES%`, `%PROGRAMFILES(X86)%`, `%ProgramData%`, `%APPDATA%` (+ подпапки `Programs`), scoop (`%USERPROFILE%\scoop\apps`, `%SCOOP%\apps`). Шаблоны: `agy/bin/agy.exe`, `agy/*/bin/agy.exe` (scoop version-dirs), `agy*/agy.exe`.
-   - **Linux/macOS:** `/usr/local/bin`, `/usr/bin`, `/opt/antigravity/bin`, `/opt/antigravity`, `~/.local/bin`, `~/bin`.
-
-Если найдено несколько копий (например, scoop с несколькими версиями), выбирается самая свежая по mtime.
-
-## 🔎 Определение версии Antigravity IDE
-
-| Платформа | Метод определения версии |
-|---|---|
-| **Windows** | Реестр: `DisplayVersion` из ключа `{AA73B3E3-...}_is1` |
-| **Linux (deb)** | `dpkg-query -W antigravity-ide` |
-| **Linux (rpm)** | `rpm -q --queryformat %{VERSION} antigravity-ide` |
-| **Linux (portable/snap/flatpak)** | `package.json` рядом с `main.js` |
-| **macOS** | `package.json` в `Antigravity IDE.app/Contents/Resources/app/` |
-
-Если версия не определена, патчер предлагает продолжить без проверки. Если версия ниже `2.1.1` — предупреждает и также предлагает выбор.
-
-## 🔒 Проверка уже применённого патча
-
-Перед патчингом скрипт проверяет, не был ли файл уже пропатчен, по двум признакам:
-- отсутствие `if(this.X.isGoogleInternal)` (паттерн заменён на `if(true)`)
-- отсутствие немодифицированных `isGoogleInternal` (comma-based auth check).
-
-## 🛡️ Повышение прав
-
-- **Windows**: автоматический UAC-запрос через `ShellExecuteW` с параметром `runas`. Корректно обрабатывает пути с пробелами.
-- **Linux**: если скрипт запущен не от root, предлагает перезапуститься через `sudo` (`os.execvp`). При отказе продолжает с предупреждением о возможных ошибках записи. При этом runtime workaround пишет в `settings.json` исходного пользователя (`SUDO_USER`/`SUDO_UID`), а не в `/root/.config/...`.
-- **macOS**: использует ту же posix-ветку — `sudo` предлагается, если запущено без root. Для `~/Applications/Antigravity IDE.app` на `sudo` можно ответить «n» (директория уже доступна на запись), для `/Applications/Antigravity IDE.app` — согласиться. Пользовательский `settings.json` при запуске через `sudo` также берётся из home исходного пользователя, а не `root`.
+---
 
 ## 🍎 Особенности macOS
 
-### Переподпись `.app` после патча
-
-Любое изменение файла внутри подписанного `.app`-бандла нарушает code signature. Electron-приложения с включённым Hardened Runtime (Antigravity IDE — одно из них) после этого **не запускаются** на macOS — до того, как Gatekeeper вообще покажет пользователю диалог.
-
-Чтобы `.app` продолжал работать, скрипт после `do_patch` и `do_restore` автоматически выполняет:
-
-```bash
-codesign --force --deep --sign - /path/to/Antigravity\ IDE.app
-xattr -dr com.apple.quarantine /path/to/Antigravity\ IDE.app
-```
-
-`--sign -` — ad-hoc подпись (без Developer ID). Этого достаточно для локального запуска приложения. Notarization не требуется.
-
-Требуется установленный `codesign` — он идёт в составе **Xcode Command Line Tools**:
+После изменения файлов внутри `.app` патчер автоматически снимает immutable-флаги/карантин и выполняет ad-hoc переподпись (`/usr/bin/codesign --force --sign -`).
+Убедитесь, что установлены **Xcode Command Line Tools**:
 ```bash
 xcode-select --install
 ```
-
-### Ошибка "Operation not permitted" при патчинге
-
-Если вы столкнулись с ошибкой `[!] Backup error: [Errno 1] Operation not permitted: '/Applications/Antigravity IDE.app/Contents/Resources/app/out/main.js.bak'`:
-
-1. Добавьте для терминала разрешение на полный доступ к диску: **Системные настройки → Конфиденциальность и безопасность → Полный доступ к диску** (System Settings → Privacy & Security → Full Disk Access).
-2. Снимите карантин с приложения командой:
-   ```bash
-   sudo xattr -rd com.apple.quarantine /path/to/Antigravity\ IDE.app
-   ```
-
-### Если приложение не запускается после патча
-
-1. Убедись, что `codesign` доступен: `which codesign`.
-2. Проверь, что `.app` был переподписан: `codesign -dv /Applications/Antigravity\ IDE.app 2>&1 | grep Authority` — должен быть `Signature=adhoc`.
-3. Если macOS всё равно блокирует: `Системные настройки → Конфиденциальность и безопасность` — внизу будет кнопка «Открыть всё равно».
-
-## ⚙️ Требования
-
-- **Python** 3.x
-- **Зависимости**: `packaging` (для сравнения версий)
-- **ОС**:
-  - **Windows** — полная поддержка автопоиска через реестр и UAC.
-  - **Linux** — автопоиск в `/usr/share/antigravity-ide`, определение версии через `dpkg`/`rpm`/`package.json`, sudo-повышение.
-  - **macOS** — автопоиск в `/Applications/Antigravity IDE.app` и `~/Applications/Antigravity IDE.app`, определение версии через `package.json`, ad-hoc переподпись через `codesign` (Xcode Command Line Tools).
-- **Минимальная версия Antigravity 2.0**: `2.5.0`
-- **Минимальная версия Antigravity IDE**: `2.1.1`
-- **Поддерживаемые версии**: `2.3.0` и выше для Antigravity 2.0, `2.1.1` и выше для IDE
-
-## 🛠️ Сборка
-
-Для сборки исполняемых файлов рекомендуется использовать виртуальное окружение:
-
-1. **Создание и активация виртуального окружения:**
-   * **Windows:**
-     ```bash
-     cd source
-     python -m venv .venv
-     .venv\Scripts\activate
-     ```
-   * **Linux / macOS:**
-     ```bash
-     cd source
-     python3 -m venv .venv
-     source .venv/bin/activate
-     ```
-
-2. **Установка зависимостей:**
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-3. **Сборка через PyInstaller:**
-   * **Windows:**
-     ```bash
-     pyinstaller --onefile --uac-admin --icon=icon.ico --name="Open_AG_Patcher_Windows" --noupx --clean --version-file=version.txt main.py
-     ```
-   * **Linux:**
-     ```bash
-     pyinstaller --onefile --icon=icon.ico --name="Open_AG_Patcher_Linux" --hidden-import=packaging --hidden-import=packaging.version --hidden-import=packaging.specifiers --hidden-import=packaging.requirements main.py
-     ```
-   * **macOS (Universal2):**
-     ```bash
-     pyinstaller --onefile --name="Open_AG_Patcher_macOS" --target-arch universal2 --hidden-import=packaging --hidden-import=packaging.version --hidden-import=packaging.specifiers --hidden-import=packaging.requirements main.py
-     ```
-
-## Структура проекта
-
-- `source/main.py` — основная точка входа в патчер (выполняет проверку прав доступа и запуск CLI).
-- `source/patcher/` — основной исходный код патчера с модульной архитектурой:
-  - `constants.py` — глобальные константы, регулярные выражения, версии.
-  - `cli.py` — консольный интерфейс пользователя, меню и обработка ввода.
-  - `utils/` — системные вспомогательные утилиты (цвета консоли, права администратора, POSIX-права, хэширование файлов).
-  - `ide/` — логика поиска и патчинга непосредственно Antigravity IDE (файлы `main.js`).
-  - `agy/` — логика поиска и байт-сигнатурного патчинга бинаря Antigravity CLI (`agy`/`agy.exe`).
-  - `manager/` — логика поиска и байт-сигнатурного патчинга бинаря Antigravity Manager (`language_server`/`language_server.exe`).
-- `source/requirements.txt` — зависимости для сборки и запуска.
-- `source/build.txt` — примеры команд сборки под разные ОС.
-- `source/icon.ico` — иконка для `exe`/`app`.
-
-# 📜 Лицензия и атрибуция
-
-Проект распространяется под лицензией GPL-3.0. Полный текст лицензии содержится в файле [`LICENSE`](LICENSE).
-
-Часть изменений и решений в данном проекте основана на наработках репозитория [eligibility-antigravity-patcher](https://github.com/QNIX-Dev/eligibility-antigravity-patcher), распространяемого под лицензией MIT. Все интеграции и изменения выполнены с сохранением авторских прав и указанием первоисточника.
+При ошибке `Operation not permitted` выдайте терминалу **Full Disk Access** в Системных настройках и запустите через `sudo ./run_macos.command`.
 
 ---
-# 💰 Поддержать автора
-+ **SBER**: `2202 2050 1464 4675`
+
+## 🛠️ Сборка автономных бинарников
+
+Готовые скрипты создают бинарник и `.sha256` в `source/dist/`:
+
+- **Windows (PowerShell):** `.\scripts\build_windows.ps1`
+- **Ubuntu / Linux (x64 / arm64):** `./scripts/build_linux.sh`
+- **macOS (universal2):** `./scripts/build_macos.sh`
+
+GitHub Actions workflow [`.github/workflows/build-python.yml`](.github/workflows/build-python.yml) при пуше тега `v*` автоматически прогоняет тесты на Ubuntu/Windows/macOS, собирает бинарники под все 5 архитектур и публикует GitHub Release с `SHA256SUMS.txt`.
+
+---
+
+## 🧪 Тесты
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+---
+
+## 📁 Структура проекта
+
+- `run_windows.bat` — запуск на Windows.
+- `run_ubuntu.sh` — запуск на Ubuntu / Debian.
+- `run_linux.sh` — универсальный запуск на Linux.
+- `run_macos.command` — запуск на macOS.
+- `scripts/` — установщик Ubuntu (`install_ubuntu.sh`) и скрипты сборки (`build_windows.ps1`, `build_linux.sh`, `build_macos.sh`).
+- `source/main.py` — точка входа CLI.
+- `source/patcher/` — модули патчера (`constants.py`, `cli.py`, `utils/`, `ide/`, `manager/`, `agy/`, `vscode/`).
+- `tests/` — юнит-тесты (`unittest`).
+
+---
+
+## 📜 Лицензия и атрибуция
+
+Проект распространяется под лицензией **GPL-3.0** ([`LICENSE`](LICENSE)).
+
+Основан на опенсорс-разработках **Open AG Patcher** ([AvenCores](https://t.me/avencoresyt)) и [eligibility-antigravity-patcher](https://github.com/QNIX-Dev/eligibility-antigravity-patcher) (MIT).

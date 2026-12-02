@@ -1,6 +1,8 @@
 import os
 import re
+import sys
 import mmap
+import errno
 import shutil
 import contextlib
 import filecmp
@@ -23,9 +25,11 @@ from patcher.utils.file import (
     fix_posix_permissions,
     resign_macos_bundle,
     resign_macos_binary,
+    ensure_macos_writable,
 )
 from patcher.utils.update import handle_patch_failure
 from patcher.utils.admin import terminate_processes
+from patcher.utils.atomic import atomic_replace_posix, apply_patches_to_data
 
 BAK_EXT = ".agybak"
 
@@ -54,32 +58,40 @@ class Gate:
             raise LookupError("gate signature not found (unsupported version?)")
         return ("unpatched", unpatched_offsets)
 
-
     def resolve(self, data):
         """(kind, [write-offsets], concrete-gate). The concrete gate carries the fix bytes
         and label to apply — so a MultiGate can hand back the arch-matching sub-gate."""
         kind, offsets = self.find(data)
         return kind, offsets, self
 
+    def resolve_all(self, data):
+        return [self.resolve(data)]
+
 
 class MultiGate:
-    """One logical gate whose machine code differs per CPU arch (the Manager's auth check
-    compiles to distinct amd64 vs arm64 instructions), so it declares one Gate signature
-    per arch. A given binary matches exactly one — different archs share no byte pattern —
-    so there's no ambiguity; the first that finds a match wins."""
+    """One logical gate whose machine code differs per CPU arch and per build
+    (the CLI eligibility check compiles to distinct instructions on amd64 vs
+    arm64, and Apple reshaped it again in 1.2.7), so it declares one Gate
+    signature per variant. Architectures never overlap, but one binary CAN
+    match several same-arch gates at once (arm64 1.2.7 has both the inline w2
+    check in the screen function and the w4 check inside the check helper) —
+    every unpatched match must be patched, otherwise the screen survives."""
 
     def __init__(self, *gates, desc=""):
         self.gates = gates
         self.desc = desc
 
-    def resolve(self, data):
+    def resolve_all(self, data):
+        matches = []
         err = None
         for g in self.gates:
             try:
-                return g.resolve(data)
+                matches.append(g.resolve(data))
             except LookupError as e:
                 err = e
-        raise err or LookupError("no gate signature matched")
+        if not matches:
+            raise err or LookupError("no gate signature matched")
+        return matches
 
 
 # ---------------------------------------------------------------------------
@@ -96,22 +108,42 @@ CLI_GATE_X64 = Gate(
     offset=9,
     desc="eligibility screen off (x64)",
 )
-# arm64:
-#   cbnz x1,error ; cbz x0,eligible ; ldrb w1,[x0,#8] ; tbnz w1,#0,eligible
-#   bl failure_builder
-# Loading 1 instead makes tbnz always select eligible.
-# Хвост (bl + stores) варьируется — в паттерн не включается.
+
+# arm64 (w1):
+#   cbnz x1,error ; cbz x0,eligible ; ldrb w1,[x0,#8] ; tbnz w1,#0,eligible ; bl ...
 CLI_GATE_ARM64 = Gate(
-    rb"...\xb5...\xb4\x01\x20\x40\x39...\x37",
-    rb"...\xb5...\xb4\x21\x00\x80\x52...\x37",
+    rb"...\xb5...\xb4\x01\x20\x40\x39[\x01\x21\x41\x61\x81\xa1\xc1\xe1].[\x00-\x07]\x37...[\x94-\x97](?:\xe0\x4b\x00\xf9\xe1\x33\x00\xf9\xe2\x43\x00\xf9|\xe0\x4f\x00\xf9\xe1\x33\x00\xf9\xe2\x47\x00\xf9\xe3\x2f\x00\xf9)",
+    rb"...\xb5...\xb4\x21\x00\x80\x52[\x01\x21\x41\x61\x81\xa1\xc1\xe1].[\x00-\x07]\x37...[\x94-\x97](?:\xe0\x4b\x00\xf9\xe1\x33\x00\xf9\xe2\x43\x00\xf9|\xe0\x4f\x00\xf9\xe1\x33\x00\xf9\xe2\x47\x00\xf9\xe3\x2f\x00\xf9)",
     b"\x21\x00\x80\x52",
     offset=8,
     desc="eligibility screen off (arm64)",
 )
 
+# arm64 (w4):
+#   cbz x0,eligible ; ldrb w4,[x0,#8] ; tbnz w4,#0,eligible ; ldp x4,x5,...
+CLI_GATE_ARM64_W4 = Gate(
+    rb"[\x00\x20\x40\x60\x80\xa0\xc0\xe0]..\xb4\x04\x20\x40\x39[\x04\x24\x44\x64\x84\xa4\xc4\xe4].[\x00-\x07]\x37\x04\x94\x44\xa9",
+    rb"[\x00\x20\x40\x60\x80\xa0\xc0\xe0]..\xb4\x24\x00\x80\x52[\x04\x24\x44\x64\x84\xa4\xc4\xe4].[\x00-\x07]\x37\x04\x94\x44\xa9",
+    b"\x24\x00\x80\x52",
+    offset=4,
+    desc="eligibility screen off (arm64, w4)",
+)
+
+# arm64 (w2):
+#   cbnz x1,error ; cbz x0,eligible ; ldrb w2,[x0,#8] ; tbnz w2,#0,eligible ; bl ...
+CLI_GATE_ARM64_W2 = Gate(
+    rb"[\x01\x21\x41\x61\x81\xa1\xc1\xe1]..\xb5[\x00\x20\x40\x60\x80\xa0\xc0\xe0]..\xb4\x02\x20\x40\x39[\x02\x22\x42\x62\x82\xa2\xc2\xe2].[\x00-\x07]\x37...[\x94-\x97]",
+    rb"[\x01\x21\x41\x61\x81\xa1\xc1\xe1]..\xb5[\x00\x20\x40\x60\x80\xa0\xc0\xe0]..\xb4\x22\x00\x80\x52[\x02\x22\x42\x62\x82\xa2\xc2\xe2].[\x00-\x07]\x37...[\x94-\x97]",
+    b"\x22\x00\x80\x52",
+    offset=8,
+    desc="eligibility screen off (arm64, w2)",
+)
+
 CLI_GATE = MultiGate(
     CLI_GATE_X64,
     CLI_GATE_ARM64,
+    CLI_GATE_ARM64_W2,
+    CLI_GATE_ARM64_W4,
     desc="eligibility screen off",
 )
 
@@ -121,22 +153,34 @@ ALL_GATES = [
 
 
 @contextlib.contextmanager
+def _scan_data(f):
+    """Yields a bytes-like view over open file f (read() on macOS, mmap elsewhere)."""
+    if sys.platform == "darwin":
+        f.seek(0)
+        yield f.read()
+        return
+    if os.fstat(f.fileno()).st_size == 0:
+        yield b""
+        return
+    mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+    try:
+        yield mm
+    finally:
+        mm.close()
+
+
+@contextlib.contextmanager
 def _mapped(path):
-    """Read-only, zero-copy bytes-view (работает с .find(), слайсами, re) для
-    сканирования сигнатур — не грузит мульти-МБ бинарь в ОЗУ целиком."""
+    """Read-only bytes-view для сканирования сигнатур."""
     with open(path, "rb") as f:
-        if os.fstat(f.fileno()).st_size == 0:
-            yield b""
-            return
-        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-        try:
-            yield mm
-        finally:
-            mm.close()
+        with _scan_data(f) as data:
+            yield data
 
 
 def is_locked(path):
-    """True, если файл занят (приложение запущено)."""
+    """True, если файл занят (только на Windows; POSIX использует atomic replace)."""
+    if os.name != "nt":
+        return False
     try:
         with open(path, "r+b"):
             return False
@@ -154,8 +198,8 @@ def get_status(path):
             states = []
             for gate, _ in ALL_GATES:
                 try:
-                    state, off, g = gate.resolve(d)
-                    states.append(state)
+                    for state, _offsets, _g in gate.resolve_all(d):
+                        states.append(state)
                 except LookupError:
                     return ("unknown", None)
             if all(s == "patched" for s in states):
@@ -184,7 +228,25 @@ def _make_backup(path):
         info(f"Backup is stale (app updated) — refreshing {os.path.basename(path)}{BAK_EXT}")
     else:
         info(f"Creating backup -> {os.path.basename(path)}{BAK_EXT}")
-    shutil.copy2(path, bak)
+
+    if sys.platform == "darwin":
+        ensure_macos_writable(path)
+
+    try:
+        shutil.copy2(path, bak)
+    except (PermissionError, OSError) as e:
+        need_retry = (
+            sys.platform == "darwin"
+            and isinstance(e, OSError)
+            and e.errno in (errno.EPERM, errno.EACCES)
+        )
+        if need_retry:
+            warn("Backup blocked by macOS flags, retrying after removing flags...")
+            ensure_macos_writable(path)
+            shutil.copy2(path, bak)
+        else:
+            raise
+
     fix_posix_permissions(bak)
     ok(f"Backup: {os.path.basename(bak)} ({format_bytes(file_size(bak))})")
 
@@ -206,6 +268,8 @@ def _copy_to_user_bin(path):
                 pass
         shutil.copy2(path, dest_path)
         os.chmod(dest_path, 0o755)
+        fix_posix_permissions(dest_dir)
+        fix_posix_permissions(dest_path)
         ok(f"File successfully copied to: {dest_path}")
     except Exception as e:
         warn(f"Could not copy file to {dest_path}: {e}")
@@ -239,22 +303,23 @@ def do_patch_agy(path):
             err("File is locked — close Antigravity CLI first.")
             return
 
-        # Сканируем в mmap, закрываем ДО записи (zero-copy scan)
+        # Сканируем в mmap/bytes, закрываем ДО записи
         patches = []
         try:
             with _mapped(path) as d:
                 all_patched = True
                 for gate_obj, gate_label in ALL_GATES:
                     try:
-                        kind, offsets, g = gate_obj.resolve(d)
+                        matches = gate_obj.resolve_all(d)
                     except LookupError as e:
                         err(f"{gate_label}: {e}")
                         handle_patch_failure()
                         return
-                    if kind == "unpatched":
-                        all_patched = False
-                        for off in offsets:
-                            patches.append((off, g))
+                    for kind, offsets, g in matches:
+                        if kind == "unpatched":
+                            all_patched = False
+                            for off in offsets:
+                                patches.append((off, g))
                 if all_patched:
                     hint("agy already patched (all gates).")
                     if not confirm_with_captcha("Apply patch anyway?"):
@@ -262,9 +327,9 @@ def do_patch_agy(path):
                     # re-patch: перезаписываем все гейты
                     patches = []
                     for gate_obj, _ in ALL_GATES:
-                        kind, offsets, g = gate_obj.resolve(d)
-                        for off in offsets:
-                            patches.append((off, g))
+                        for _kind, offsets, g in gate_obj.resolve_all(d):
+                            for off in offsets:
+                                patches.append((off, g))
         except OSError as e:
             err(f"Read error: {e}")
             return
@@ -272,19 +337,45 @@ def do_patch_agy(path):
         if not patches:
             return
 
-        _make_backup(path)
+        try:
+            _make_backup(path)
+        except (PermissionError, OSError) as e:
+            err(f"Backup error: {e}")
+            if sys.platform == "darwin":
+                hint("macOS blocked writing (Errno 1 Operation not permitted).")
+                hint("Close Antigravity, then re-run the patcher with sudo:")
+                hint("  sudo python main.py   (or sudo ./Open_AG_Patcher)")
+            else:
+                hint("No write access — re-run as admin/root and close agy first.")
+            handle_patch_failure()
+            return
 
         try:
-            with open(path, "r+b") as f:
-                for off, g in patches:
-                    f.seek(off)
-                    f.write(g.fix)
-                f.flush()
-                os.fsync(f.fileno())
+            if os.name == "nt":
+                with open(path, "r+b") as f:
+                    bdata = bytearray(f.read())
+                    bdata = apply_patches_to_data(bdata, patches)
+                    f.seek(0)
+                    f.write(bdata)
+                    f.flush()
+                    os.fsync(f.fileno())
+            else:
+                with open(path, "rb") as f:
+                    bdata = bytearray(f.read())
+                bdata = apply_patches_to_data(bdata, patches)
+                if sys.platform == "darwin":
+                    ensure_macos_writable(path)
+                atomic_replace_posix(path, bytes(bdata))
             write_success = True
             break
         except PermissionError as e:
             if attempt == 0:
+                if sys.platform == "darwin":
+                    warn(f"Write blocked by macOS (flags/owner): {e}")
+                    ensure_macos_writable(path)
+                    import time
+                    time.sleep(0.5)
+                    continue
                 warn(f"Permission denied (file locked): {e}")
                 if confirmed("Would you like to automatically close running agy processes and retry?"):
                     terminate_processes(["agy"])
@@ -292,6 +383,18 @@ def do_patch_agy(path):
                     time.sleep(1.5)
                     continue
             err(f"Write error (Permission denied): {e}")
+            if sys.platform == "darwin":
+                hint("Close Antigravity and re-run with sudo: sudo python main.py")
+            handle_patch_failure()
+            return
+        except OSError as e:
+            if e.errno in (errno.EPERM, errno.EACCES) and attempt == 0 and sys.platform == "darwin":
+                warn(f"Write blocked by macOS (flags/owner): {e}")
+                ensure_macos_writable(path)
+                import time
+                time.sleep(0.5)
+                continue
+            err(f"Write error: {e}")
             handle_patch_failure()
             return
         except Exception as e:
@@ -352,7 +455,12 @@ def do_restore_agy(path):
 
     hash_before = file_hash(path)
     try:
-        shutil.copy2(bak, path)
+        if os.name == "nt":
+            shutil.copy2(bak, path)
+        else:
+            with open(bak, "rb") as f:
+                bak_data = f.read()
+            atomic_replace_posix(path, bak_data, meta_source=bak)
         fix_posix_permissions(path)
     except Exception as e:
         err(f"Restore error: {e}")

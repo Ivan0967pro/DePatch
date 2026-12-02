@@ -1,18 +1,27 @@
 # Environments
 .env/
 .venv/
+.venv-build/
 source/.env/
 source/.venv/
+source/.venv-build/
 
 # Python builds and caches
 source/build/
 source/dist/
 source/__pycache__/
 source/patcher/**/__pycache__/
+tests/__pycache__/
+.pytest_cache/
+*.pyc
 source/*.spec
+*.sha256
 
-# Temporary local app files
+# Temporary local app files & backups
 main.js
+*.bak
+*.agybak
+*.vscodebak
 app/
 app_original.asar
 dist/

@@ -1,0 +1,172 @@
+import os
+import sys
+import types
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SRC_DIR = REPO_ROOT / "source"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from patcher import constants
+from patcher.utils import atomic, console, version as ver_utils
+from patcher.ide import discovery as ide_discovery
+from patcher.ide import patcher as ide_patcher
+from patcher.agy import patcher as agy_patcher
+from patcher.manager import patcher as mgr_patcher
+from patcher.vscode import discovery as vs_discovery
+from patcher.vscode import patcher as vs_patcher
+
+
+class DummyGate:
+    def __init__(self, fix, orig=None):
+        self.fix = fix
+        if orig is not None:
+            self.orig = orig
+
+
+class TestConstantsAndAtomic(unittest.TestCase):
+    def test_versions(self):
+        self.assertEqual(constants.VERSION, "1.3.8")
+        self.assertEqual(constants.MIN_AG_VERSION, "2.5.5")
+        self.assertEqual(constants.MIN_ANTIGRAVITY_VERSION, "2.15.0")
+
+    def test_apply_patches_to_data_ok(self):
+        buf = bytearray(b"0123456789")
+        atomic.apply_patches_to_data(buf, [(2, DummyGate(b"AB")), (6, DummyGate(b"CD", orig=b"67"))])
+        self.assertEqual(bytes(buf), b"01AB45CD89")
+
+    def test_validate_rejects_invalid(self):
+        buf = bytearray(b"012345")
+        with self.assertRaises(ValueError):
+            atomic.validate_patch_params(buf, [(-1, DummyGate(b"A"))])
+        with self.assertRaises(ValueError):
+            atomic.validate_patch_params(buf, [(5, DummyGate(b"AB"))])
+        with self.assertRaises(ValueError):
+            atomic.validate_patch_params(buf, [(0, DummyGate(b"XX", orig=b"99"))])
+        with self.assertRaises(ValueError):
+            atomic.validate_patch_params(buf, [(0, DummyGate(b"XXX", orig=b"01"))])
+
+
+class TestConsoleHelpers(unittest.TestCase):
+    def test_ansi_safe_truncation(self):
+        styled = f"{constants.COLOR_CYAN}abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP{constants.COLOR_RESET}"
+        truncated = console._truncate_visible(styled, 20)
+        self.assertEqual(console._visible_len(truncated), 20)
+        self.assertTrue(truncated.endswith(constants.COLOR_RESET))
+
+
+class TestIdePatcherAndDiscovery(unittest.TestCase):
+    def test_dpkg_version_normalization(self):
+        self.assertEqual(ide_discovery._normalize_version_str("1:2.5.5-1ubuntu1"), "2.5.5")
+        self.assertEqual(ide_discovery._normalize_version_str("2.5.5-1731523200"), "2.5.5")
+        self.assertEqual(ide_discovery._normalize_version_str("v2.15.0~beta1"), "2.15.0")
+        self.assertGreaterEqual(ver_utils.parse_version("2.15.0"), ver_utils.parse_version("2.5.5"))
+        self.assertEqual(ver_utils._SimpleVersion("2.5"), ver_utils._SimpleVersion("2.5.0"))
+        self.assertLess(ver_utils._SimpleVersion("2.5.4"), ver_utils._SimpleVersion("2.5.5"))
+
+    def test_ide_js_patch_and_idempotency(self):
+        sample = "function a(){return resetIsTierGCPTos(),this.authSvc.isGoogleInternal}"
+        self.assertFalse(ide_patcher.is_already_patched(sample))
+        patched, results = ide_patcher.apply_patches(sample)
+        self.assertTrue(results[0]["Applied"])
+        self.assertIn("resetIsTierGCPTos(),true", patched)
+        self.assertTrue(ide_patcher.is_already_patched(patched))
+
+
+class TestBinaryGates(unittest.TestCase):
+    def test_agy_x64_gate(self):
+        sample = b"\x90\x90\x48\x85\xc0\x0f\x84\x11\x22\x33\x44\x80\x78\x08\x00\x0f\x85\x55\x66\x77\x88\x90"
+        matches = agy_patcher.CLI_GATE.resolve_all(sample)
+        self.assertEqual(len(matches), 1)
+        kind, offsets, gate = matches[0]
+        self.assertEqual(kind, "unpatched")
+        self.assertEqual(offsets, [11])
+
+        buf = bytearray(sample)
+        atomic.apply_patches_to_data(buf, [(off, gate) for off in offsets])
+        matches2 = agy_patcher.CLI_GATE.resolve_all(bytes(buf))
+        self.assertEqual(matches2[0][0], "patched")
+
+    def test_agy_arm64_multi_w2_and_w4(self):
+        # Synthetic binary containing both ARM64 W2 and ARM64 W4 checks
+        w2 = b"\x01\x10\x00\xb5\x00\x20\x00\xb4\x02\x20\x40\x39\x02\x01\x00\x37\x00\x00\x00\x94"
+        w4 = b"\x00\x10\x00\xb4\x04\x20\x40\x39\x04\x01\x00\x37\x04\x94\x44\xa9"
+        blob = b"\x00" * 16 + w2 + b"\x00" * 16 + w4 + b"\x00" * 16
+
+        matches = agy_patcher.CLI_GATE.resolve_all(blob)
+        self.assertEqual(len(matches), 2)
+        patches = [(off, g) for _k, offs, g in matches for off in offs]
+
+        buf = bytearray(blob)
+        atomic.apply_patches_to_data(buf, patches)
+        matches2 = agy_patcher.CLI_GATE.resolve_all(bytes(buf))
+        self.assertTrue(all(k == "patched" for k, _, _ in matches2))
+
+    def test_manager_x64_and_arm64_gates(self):
+        x64 = b"\x80\x78\x08\x00\x74\x12\x48\x8b\x44\x24\x18\x48\x89\x44\x60"
+        kind, off, gate = mgr_patcher.MANAGER_GATE.resolve(x64)
+        self.assertEqual((kind, off), ("unpatched", 0))
+        buf = bytearray(x64)
+        atomic.apply_patches_to_data(buf, [(off, gate)])
+        self.assertEqual(mgr_patcher.MANAGER_GATE.resolve(bytes(buf))[0], "patched")
+
+        arm64 = b"\x03\x20\x40\x39\x23\x01\x00\x36\xaa\xbb\xcc\xdd\x03\x10\x06\xa9"
+        kind, off, gate = mgr_patcher.MANAGER_GATE.resolve(arm64)
+        self.assertEqual((kind, off), ("unpatched", 0))
+        buf = bytearray(arm64)
+        atomic.apply_patches_to_data(buf, [(off, gate)])
+        self.assertEqual(mgr_patcher.MANAGER_GATE.resolve(bytes(buf))[0], "patched")
+
+
+class TestVscodePatcherAndDiscovery(unittest.TestCase):
+    def test_vscode_extension_js_patch_and_idempotency(self):
+        sample = (
+            "async function run(){\n"
+            "  outputChannel.appendLine('[INSTALL] Checking Antigravity releases...');\n"
+            "  const isChannelChanged = manifestFetched && lastInstalledUrl !== releaseBaseUrl;\n"
+            "}\n"
+        )
+        self.assertFalse(vs_patcher.is_already_patched(sample))
+        out1, s1 = vs_patcher._apply_part1(sample)
+        out2, s2 = vs_patcher._apply_part2(out1)
+        self.assertEqual((s1, s2), ("applied", "applied"))
+        self.assertTrue(vs_patcher.is_already_patched(out2))
+
+        _, s1b = vs_patcher._apply_part1(out2)
+        _, s2b = vs_patcher._apply_part2(out2)
+        self.assertEqual((s1b, s2b), ("already", "already"))
+
+    def test_resolve_extension_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ext_dir = Path(tmp) / "google.google-antigravity-1.2.3"
+            ext_dir.mkdir()
+            ext_js = ext_dir / "extension.js"
+            ext_js.write_text("console.log('ok');", encoding="utf-8")
+
+            self.assertEqual(vs_discovery.resolve_extension_path(str(ext_js)), str(ext_js))
+            self.assertEqual(vs_discovery.resolve_extension_path(str(ext_dir)), str(ext_js))
+            self.assertEqual(vs_discovery.resolve_extension_path(tmp), str(ext_js))
+
+
+class TestLauncherScriptsLineEndings(unittest.TestCase):
+    def test_posix_scripts_use_lf_only(self):
+        scripts = [
+            REPO_ROOT / "run_ubuntu.sh",
+            REPO_ROOT / "run_linux.sh",
+            REPO_ROOT / "run_macos.command",
+            REPO_ROOT / "scripts" / "install_ubuntu.sh",
+            REPO_ROOT / "scripts" / "build_linux.sh",
+            REPO_ROOT / "scripts" / "build_macos.sh",
+        ]
+        for script in scripts:
+            self.assertTrue(script.is_file(), f"Missing launcher script: {script}")
+            raw = script.read_bytes()
+            self.assertTrue(raw.startswith(b"#!/usr/bin/env bash\n"), f"Bad shebang in {script}")
+            self.assertNotIn(b"\r\n", raw, f"CRLF found in POSIX script: {script}")
+
+
+if __name__ == "__main__":
+    unittest.main()

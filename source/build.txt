@@ -1,8 +1,14 @@
-Windows:
-pyinstaller --onefile --uac-admin --icon=icon.ico --name="Open_AG_Patcher_Windows" --noupx --clean --version-file=version.txt main.py
+Windows (x64 / arm64):
+  pip install -r requirements-build.txt
+  pyinstaller --onefile --uac-admin --icon=icon.ico --name="Open_AG_Patcher_Windows_x64" --noupx --clean --version-file=version.txt main.py
+  (or run ..\scripts\build_windows.ps1)
 
-Linux:
-pyinstaller --onefile --icon=icon.ico --name="Open_AG_Patcher_Linux" --hidden-import=packaging --hidden-import=packaging.version --hidden-import=packaging.specifiers --hidden-import=packaging.requirements main.py
+Linux / Ubuntu (x64 / arm64):
+  pip install -r requirements-build.txt
+  pyinstaller --onefile --icon=icon.ico --name="Open_AG_Patcher_Linux_x64" --hidden-import=packaging --hidden-import=packaging.version --hidden-import=packaging.specifiers --hidden-import=packaging.requirements --clean main.py
+  (or run ../scripts/build_linux.sh)
 
-macOS universal2:
-pyinstaller --onefile --name="Open_AG_Patcher_macOS" --target-arch universal2 --hidden-import=packaging --hidden-import=packaging.version --hidden-import=packaging.specifiers --hidden-import=packaging.requirements main.py
+macOS (universal2):
+  pip install -r requirements-build.txt
+  pyinstaller --onefile --name="Open_AG_Patcher_macOS" --target-arch universal2 --hidden-import=packaging --hidden-import=packaging.version --hidden-import=packaging.specifiers --hidden-import=packaging.requirements --clean main.py
+  (or run ../scripts/build_macos.sh)

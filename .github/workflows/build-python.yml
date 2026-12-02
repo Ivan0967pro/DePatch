@@ -1,20 +1,56 @@
-name: Build Python
+name: Build & Test Open AG Patcher
 
 on:
   workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+      - 'V*'
+  pull_request:
+    branches:
+      - main
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  # ─────────────────────────────────────────────────────────────────────────────
-  # Windows: x64, x86
-  # PyInstaller runs natively; architecture param selects the Python interpreter bitness.
-  # ─────────────────────────────────────────────────────────────────────────────
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install runtime dependencies
+        run: pip install -r source/requirements.txt
+
+      - name: Compile check
+        run: python -m compileall -q source
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Smoke check CLI flags
+        run: |
+          python source/main.py --version
+          python source/main.py --help
+          python source/main.py --status --no-color
+
   build-windows:
     name: Build Windows (${{ matrix.arch }})
+    needs: test
+    if: github.event_name != 'pull_request'
     runs-on: windows-latest
-
     strategy:
       fail-fast: false
       matrix:
@@ -25,16 +61,16 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
       - name: Set up Python (${{ matrix.arch }})
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.x'
+          python-version: '3.13'
           architecture: ${{ matrix.python-arch }}
 
-      - name: Install dependencies
-        run: pip install -r requirements.txt
+      - name: Install build dependencies
+        run: pip install -r requirements-build.txt
         working-directory: source
 
       - name: Build with PyInstaller
@@ -50,32 +86,29 @@ jobs:
         working-directory: source
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: python-windows-${{ matrix.arch }}
           path: source/dist/${{ matrix.output }}
           if-no-files-found: error
 
-  # ─────────────────────────────────────────────────────────────────────────────
-  # Windows ARM64 — native windows-11-arm runner
-  # setup-python@v6 on ARM64 runners does not accept the 'architecture' param,
-  # so this target runs as a dedicated job.
-  # ─────────────────────────────────────────────────────────────────────────────
   build-windows-arm64:
     name: Build Windows (arm64)
+    needs: test
+    if: github.event_name != 'pull_request'
     runs-on: windows-11-arm
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.x'
+          python-version: '3.13'
 
-      - name: Install dependencies
-        run: pip install -r requirements.txt
+      - name: Install build dependencies
+        run: pip install -r requirements-build.txt
         working-directory: source
 
       - name: Build with PyInstaller
@@ -91,30 +124,29 @@ jobs:
         working-directory: source
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: python-windows-arm64
           path: source/dist/Open_AG_Patcher_Windows_arm64.exe
           if-no-files-found: error
 
-  # ─────────────────────────────────────────────────────────────────────────────
-  # Linux x64
-  # ─────────────────────────────────────────────────────────────────────────────
   build-linux-x64:
-    name: Build Linux (x64)
-    runs-on: ubuntu-latest
+    name: Build Linux / Ubuntu (x64)
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.x'
+          python-version: '3.13'
 
-      - name: Install dependencies
-        run: pip install -r requirements.txt
+      - name: Install build dependencies
+        run: pip install -r requirements-build.txt
         working-directory: source
 
       - name: Build with PyInstaller
@@ -131,30 +163,29 @@ jobs:
         working-directory: source
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: python-linux-x64
           path: source/dist/Open_AG_Patcher_Linux_x64
           if-no-files-found: error
 
-  # ─────────────────────────────────────────────────────────────────────────────
-  # Linux ARM64 — native ubuntu-24.04-arm runner
-  # ─────────────────────────────────────────────────────────────────────────────
   build-linux-arm64:
-    name: Build Linux (ARM64)
+    name: Build Linux / Ubuntu (ARM64)
+    needs: test
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04-arm
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.x'
+          python-version: '3.13'
 
-      - name: Install dependencies
-        run: pip install -r requirements.txt
+      - name: Install build dependencies
+        run: pip install -r requirements-build.txt
         working-directory: source
 
       - name: Build with PyInstaller
@@ -171,30 +202,29 @@ jobs:
         working-directory: source
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: python-linux-arm64
           path: source/dist/Open_AG_Patcher_Linux_arm64
           if-no-files-found: error
 
-  # ─────────────────────────────────────────────────────────────────────────────
-  # macOS — universal2 binary (Intel + Apple Silicon in one file)
-  # ─────────────────────────────────────────────────────────────────────────────
   build-macos:
     name: Build macOS (universal2)
+    needs: test
+    if: github.event_name != 'pull_request'
     runs-on: macos-15
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
       - name: Set up Python (universal2 / arm64 host)
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.x'
+          python-version: '3.13'
 
-      - name: Install dependencies
-        run: pip install -r requirements.txt
+      - name: Install build dependencies
+        run: pip install -r requirements-build.txt
         working-directory: source
 
       - name: Build with PyInstaller (universal2)
@@ -211,10 +241,53 @@ jobs:
         working-directory: source
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: python-macos-universal2
           path: source/dist/Open_AG_Patcher_macOS
           if-no-files-found: error
 
+  release:
+    name: Publish GitHub Release
+    needs:
+      - build-windows
+      - build-windows-arm64
+      - build-linux-x64
+      - build-linux-arm64
+      - build-macos
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
 
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Package cross-platform launcher bundles
+        run: |
+          mkdir -p pkg_win pkg_linux pkg_macos
+          cp -r source run_windows.bat scripts LICENSE README.md pkg_win/
+          (cd pkg_win && zip -rq ../release-assets/Open_AG_Patcher_Windows.zip .)
+
+          cp -r source run_ubuntu.sh run_linux.sh scripts LICENSE README.md pkg_linux/
+          chmod +x pkg_linux/run_ubuntu.sh pkg_linux/run_linux.sh pkg_linux/scripts/*.sh
+          tar -czf release-assets/Open_AG_Patcher_Ubuntu_Linux.tar.gz -C pkg_linux .
+
+          cp -r source run_macos.command scripts LICENSE README.md pkg_macos/
+          chmod +x pkg_macos/run_macos.command pkg_macos/scripts/*.sh
+          tar -czf release-assets/Open_AG_Patcher_macOS.tar.gz -C pkg_macos .
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

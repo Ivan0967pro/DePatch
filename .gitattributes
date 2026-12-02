@@ -1,0 +1,22 @@
+* text=auto
+
+# Shell scripts & macOS launchers MUST use LF (breaks bash on Ubuntu/Linux/macOS if CRLF)
+*.sh text eol=lf
+*.command text eol=lf
+
+# Python, YAML, Markdown, JSON
+*.py text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+
+# Windows scripts
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary files
+*.ico binary
+*.png binary
+*.exe binary

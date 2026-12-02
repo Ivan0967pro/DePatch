@@ -1,5 +1,5 @@
+import os
 import json
-import sys
 import urllib.request
 import urllib.error
 import webbrowser
@@ -8,9 +8,10 @@ from patcher.constants import VERSION, COLOR_CYAN, COLOR_GREEN, COLOR_YELLOW, CO
 from patcher.utils.console import color, link, info, ok, warn, err, hint, _frame_border, _frame_row
 
 
-GITHUB_REPO = "AvenCores/open-antigravity-patcher"
-RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
-ISSUES_URL = f"https://github.com/{GITHUB_REPO}/issues"
+GITHUB_REPO = os.environ.get("OPEN_AG_PATCHER_REPO", "Ivan0967pro/open-antigravity-patcher").strip()
+REPO_URL = f"https://github.com/{GITHUB_REPO}"
+RELEASES_URL = f"{REPO_URL}/releases"
+ISSUES_URL = f"{REPO_URL}/issues"
 API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GOIDA_VPN_URL = "https://github.com/AvenCores/goida-vpn-configs"
 
@@ -45,7 +46,6 @@ def print_network_error_banner():
     print()
 
 
-
 def print_update_status_notice():
     """Prints update notice, up-to-date status, or network error warning banner in the main menu."""
     if LAST_UPDATE_RESULT == "network_error":
@@ -61,7 +61,7 @@ def print_update_status_notice():
 
 
 def _parse_version(v):
-    """Parse a version string like '1.2.6' into a tuple of ints."""
+    """Parse a version string like '1.3.8' into a tuple of ints."""
     v = v.strip().lstrip("vV")
     parts = []
     for p in v.split("."):
@@ -89,11 +89,7 @@ def _fetch_latest_release(timeout=5):
 
 
 def check_for_updates(silent=True, timeout=5):
-    """Check for updates. Returns True if an update is available.
-
-    If silent=True, only prints a message if an update is found.
-    If silent=False, always prints the result.
-    """
+    """Check for updates. Returns True if an update is available."""
     global LAST_UPDATE_RESULT
     tag, url = _fetch_latest_release(timeout=timeout)
 
@@ -132,12 +128,7 @@ def open_issues_page():
 
 
 def handle_patch_failure():
-    """Handle patch failure or signature not found.
-
-    Checks for updates:
-    - If an update is available, offers to open the releases page to install it.
-    - If using the latest version (or no update available), offers to create an issue on GitHub.
-    """
+    """Handle patch failure or signature not found."""
     from patcher.cli import confirmed
 
     print()
@@ -159,4 +150,3 @@ def handle_patch_failure():
         if confirmed("Would you like to open GitHub to create an issue?"):
             webbrowser.open(ISSUES_URL)
             ok(f"Opening: {color(ISSUES_URL, COLOR_CYAN)}")
-

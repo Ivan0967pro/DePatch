@@ -4,9 +4,7 @@ import re
 import time
 import shutil
 
-from patcher.constants import (
-    MIN_AG_VERSION,
-)
+from patcher.constants import MIN_AG_VERSION
 from patcher.utils.console import (
     info,
     hint,
@@ -18,15 +16,15 @@ from patcher.utils.console import (
 )
 from patcher.utils.update import handle_patch_failure
 from patcher.utils.admin import terminate_processes
+from patcher.utils.atomic import atomic_replace_posix
 from patcher.utils.file import (
     file_hash,
     file_size,
     format_bytes,
     fix_posix_permissions,
+    get_posix_invoking_user_home,
     resign_macos_bundle,
-    remove_macos_immutable_flags,
-    remove_macos_quarantine,
-    find_app_bundle,
+    ensure_macos_writable,
 )
 from patcher.ide.discovery import (
     check_ag_version,
@@ -40,27 +38,38 @@ IDE_DONE = "resetIsTierGCPTos(),true"
 
 def _ide_cache_dirs():
     """VS Code CachedData / Code Cache dirs to drop after patching main.js, so the IDE
-    recompiles the patched bytes instead of replaying a stale compile cache. The user-data
-    folder is the product nameLong ('Antigravity IDE') under each OS's app-data root."""
-    home = os.path.expanduser("~")
+    recompiles the patched bytes instead of replaying a stale compile cache."""
     if os.name == "nt":
-        bases = [os.path.expandvars(p) for p in
-                 (r"%USERPROFILE%\scoop\persist\antigravity-ide\data\user-data",
-                  r"%APPDATA%\Antigravity IDE")]
+        bases = [
+            os.path.expandvars(p)
+            for p in (
+                r"%USERPROFILE%\scoop\persist\antigravity-ide\data\user-data",
+                r"%APPDATA%\Antigravity IDE",
+            )
+        ]
     elif sys.platform == "darwin":
+        home = get_posix_invoking_user_home() or os.path.expanduser("~")
         bases = [os.path.join(home, "Library", "Application Support", "Antigravity IDE")]
-    else:                                                  # Linux (respect XDG_CONFIG_HOME)
-        cfg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    else:
+        # Linux / Ubuntu: use invoking user's home even when running under sudo
+        home = get_posix_invoking_user_home() or os.path.expanduser("~")
+        xdg_cfg = os.environ.get("XDG_CONFIG_HOME")
+        if os.getuid() == 0 and os.environ.get("SUDO_USER") and xdg_cfg and xdg_cfg.startswith("/root"):
+            xdg_cfg = ""
+        cfg = xdg_cfg or os.path.join(home, ".config")
         bases = [os.path.join(cfg, "Antigravity IDE")]
+
     dirs = []
     for base in bases:
-        dirs += [os.path.join(base, "CachedData"),
-                 os.path.join(base, "Code Cache", "js")]
+        dirs += [
+            os.path.join(base, "CachedData"),
+            os.path.join(base, "Code Cache", "js"),
+        ]
     return dirs
 
 
 def apply_patches(content, ag_version=None):
-    """Применяет патч isGoogleInternal для IDE из manager.py."""
+    """Применяет патч isGoogleInternal для IDE."""
     results = []
     already = is_already_patched(content)
     matches = [m.group(0) for m in IDE_RE.finditer(content)]
@@ -76,7 +85,7 @@ def apply_patches(content, ag_version=None):
 
     results.append({
         "Name": "isGoogleInternal -> true (auth)",
-        "Applied": True if (applied or already) else False,
+        "Applied": bool(applied or already),
         "Detail": detail,
     })
     return new_content, results
@@ -141,14 +150,14 @@ def do_patch(main_js_path, show_search_line=False):
         if not confirmed("Proceed anyway?"):
             return
     elif ver_status == VersionStatus.NOT_FOUND:
-        warn("Could not detect Antigravity IDE version (registry key not found).")
+        source_hint = "registry key" if os.name == "nt" else "package metadata"
+        warn(f"Could not detect Antigravity IDE version ({source_hint} not found).")
         if not confirmed("Proceed without version check?"):
             return
     elif ver_status == VersionStatus.PARSE_ERROR:
         warn(f"Could not parse version string: {ver_str}")
         if not confirmed("Proceed anyway?"):
             return
-    # VersionStatus.OK — продолжаем без вопросов
 
     try:
         with open(main_js_path, "r", encoding="utf-8") as f:
@@ -170,27 +179,25 @@ def do_patch(main_js_path, show_search_line=False):
     if not os.path.exists(backup_path) and not current_is_patched:
         info("Creating backup...")
         if sys.platform == "darwin":
-            app_path = find_app_bundle(main_js_path)
-            if app_path:
-                remove_macos_immutable_flags(app_path)
-                remove_macos_quarantine(app_path)
+            ensure_macos_writable(main_js_path)
         try:
             shutil.copy2(main_js_path, backup_path)
             fix_posix_permissions(backup_path)
-            ok(f"Backup: {os.path.basename(backup_path)} "
-               f"({format_bytes(file_size(backup_path))})")
+            ok(
+                f"Backup: {os.path.basename(backup_path)} "
+                f"({format_bytes(file_size(backup_path))})"
+            )
         except PermissionError as e:
             if sys.platform == "darwin":
-                warn(f"Permission denied, retrying after removing flags...")
-                app_path = find_app_bundle(main_js_path)
-                if app_path:
-                    remove_macos_immutable_flags(app_path)
-                    remove_macos_quarantine(app_path)
+                warn("Permission denied, retrying after removing macOS flags...")
+                ensure_macos_writable(main_js_path)
                 try:
                     shutil.copy2(main_js_path, backup_path)
                     fix_posix_permissions(backup_path)
-                    ok(f"Backup: {os.path.basename(backup_path)} "
-                       f"({format_bytes(file_size(backup_path))})")
+                    ok(
+                        f"Backup: {os.path.basename(backup_path)} "
+                        f"({format_bytes(file_size(backup_path))})"
+                    )
                 except Exception as e2:
                     err(f"Backup error: {e2}")
                     return
@@ -231,19 +238,20 @@ def do_patch(main_js_path, show_search_line=False):
     write_success = False
     for attempt in range(2):
         try:
-            with open(main_js_path, "w", encoding="utf-8") as f:
-                f.write(new_content)
-            fix_posix_permissions(main_js_path)
+            if os.name == "nt":
+                with open(main_js_path, "w", encoding="utf-8", newline="") as f:
+                    f.write(new_content)
+            else:
+                if sys.platform == "darwin":
+                    ensure_macos_writable(main_js_path)
+                atomic_replace_posix(main_js_path, new_content.encode("utf-8"))
             write_success = True
             break
         except PermissionError as e:
             if attempt == 0:
                 if sys.platform == "darwin":
-                    warn(f"Permission denied, retrying after removing flags...")
-                    app_path = find_app_bundle(main_js_path)
-                    if app_path:
-                        remove_macos_immutable_flags(app_path)
-                        remove_macos_quarantine(app_path)
+                    warn("Permission denied, retrying after removing macOS flags...")
+                    ensure_macos_writable(main_js_path)
                     time.sleep(0.5)
                     continue
                 warn(f"Permission denied (file locked): {e}")
@@ -286,7 +294,7 @@ def do_patch(main_js_path, show_search_line=False):
     if hash_before and hash_after:
         panel_rows.append(("Before", f"{hash_before[:8]}...{hash_before[56:]}"))
         panel_rows.append(("After", f"{hash_after[:8]}...{hash_after[56:]}"))
-    panel_rows.append(("Done", time.strftime('%H:%M:%S')))
+    panel_rows.append(("Done", time.strftime("%H:%M:%S")))
     print_panel("PATCH COMPLETE", panel_rows)
     hint("Restart Antigravity IDE and sign in.")
 
@@ -341,35 +349,22 @@ def do_restore(main_js_path, show_search_line=False):
 
     tmp_path = main_js_path + ".tmp"
     try:
-        if sys.platform == "darwin":
-            app_path = find_app_bundle(main_js_path)
-            if app_path:
-                remove_macos_immutable_flags(app_path)
-                remove_macos_quarantine(app_path)
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            f.write(data)
-        os.replace(tmp_path, main_js_path)
-        fix_posix_permissions(main_js_path)
+        if os.name == "nt":
+            with open(tmp_path, "w", encoding="utf-8", newline="") as f:
+                f.write(data)
+            os.replace(tmp_path, main_js_path)
+        else:
+            if sys.platform == "darwin":
+                ensure_macos_writable(main_js_path)
+            atomic_replace_posix(main_js_path, data.encode("utf-8"), meta_source=backup_path)
     except Exception as e:
         if sys.platform == "darwin":
-            warn(f"Restore failed, retrying after removing flags...")
-            app_path = find_app_bundle(main_js_path)
-            if app_path:
-                remove_macos_immutable_flags(app_path)
-                remove_macos_quarantine(app_path)
+            warn("Restore failed, retrying after removing macOS flags...")
+            ensure_macos_writable(main_js_path)
             try:
-                if not os.path.exists(tmp_path):
-                     with open(tmp_path, "w", encoding="utf-8") as f:
-                         f.write(data)
-                os.replace(tmp_path, main_js_path)
-                fix_posix_permissions(main_js_path)
+                atomic_replace_posix(main_js_path, data.encode("utf-8"), meta_source=backup_path)
             except Exception as e2:
                 err(f"Restore error: {e2}")
-                if os.path.exists(tmp_path):
-                    try:
-                        os.remove(tmp_path)
-                    except Exception:
-                        pass
                 return
         else:
             err(f"Restore error: {e}")
@@ -387,5 +382,5 @@ def do_restore(main_js_path, show_search_line=False):
     if hash_before and hash_after and hash_before != hash_after:
         panel_rows.append(("Before", f"{hash_before[:8]}...{hash_before[56:]}"))
         panel_rows.append(("After", f"{hash_after[:8]}...{hash_after[56:]}"))
-    panel_rows.append(("Done", time.strftime('%H:%M:%S')))
+    panel_rows.append(("Done", time.strftime("%H:%M:%S")))
     print_panel("RESTORE COMPLETE", panel_rows)

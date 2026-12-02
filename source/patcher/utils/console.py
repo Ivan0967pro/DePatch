@@ -8,11 +8,18 @@ from patcher.constants import (
 )
 
 USE_COLOR = False
+_ANSI_OSC8_RE = re.compile(r"\x1b\]8;;.*?(?:\x1b\\|\x07)")
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 
 
 def enable_ansi():
+    if os.environ.get("NO_COLOR") is not None or "--no-color" in sys.argv:
+        return False
     if os.name != "nt":
-        return True
+        if not hasattr(sys.stdout, "isatty") or not sys.stdout.isatty():
+            return False
+        term = os.environ.get("TERM", "")
+        return term.lower() != "dumb"
     try:
         kernel32 = ctypes.windll.kernel32
         handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
@@ -31,14 +38,10 @@ def setup_console():
     global USE_COLOR
     if os.name == "nt":
         os.system("chcp 65001 >nul")
-        if hasattr(sys.stdout, "reconfigure"):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
             try:
-                sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-            except Exception:
-                pass
-        if hasattr(sys.stderr, "reconfigure"):
-            try:
-                sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+                stream.reconfigure(encoding="utf-8", errors="replace")
             except Exception:
                 pass
     USE_COLOR = enable_ansi()
@@ -61,7 +64,13 @@ def link(url, text=None, *styles):
 
 
 def clear_screen():
-    os.system("cls" if os.name == "nt" else "clear")
+    if os.name == "nt":
+        os.system("cls")
+    elif USE_COLOR:
+        sys.stdout.write("\x1b[2J\x1b[H")
+        sys.stdout.flush()
+    elif os.environ.get("TERM"):
+        os.system("clear")
 
 
 # Layout constants shared by banner, menu dividers, and summary panels.
@@ -75,11 +84,34 @@ def _visible_len(text):
     """Return visible text length without ANSI escape codes (color/link)."""
     if "\x1b" not in text:
         return len(text)
-    clean = re.sub(r'\x1b\]8;;.*?(?:\x1b\\|\x07)', '', text)
-    clean = re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', clean)
+    clean = _ANSI_OSC8_RE.sub("", text)
+    clean = _ANSI_CSI_RE.sub("", clean)
     return len(clean)
 
 
+def _truncate_visible(text, max_width):
+    """Truncate text to at most max_width visible chars without breaking ANSI sequences."""
+    if _visible_len(text) <= max_width:
+        return text
+    out = []
+    vis = 0
+    i = 0
+    n = len(text)
+    has_ansi = False
+    while i < n and vis < max_width:
+        if text[i] == "\x1b":
+            m = _ANSI_OSC8_RE.match(text, i) or _ANSI_CSI_RE.match(text, i)
+            if m:
+                out.append(m.group(0))
+                i = m.end()
+                has_ansi = True
+                continue
+        out.append(text[i])
+        vis += 1
+        i += 1
+    if has_ansi:
+        out.append(COLOR_RESET)
+    return "".join(out)
 
 
 # Shared frame helpers for the banner and operation summary panels.
@@ -95,13 +127,14 @@ def _frame_row(left, right="", accent=COLOR_CYAN):
     if fill < 1:
         fill = 1
     body = left_str + (" " * fill) + right + " "
-    # Correct to exact visible width in case ANSI escapes skew the padding.
     vis = _visible_len(body)
     if vis < BANNER_INNER_WIDTH:
         body = left_str + (" " * (fill + BANNER_INNER_WIDTH - vis)) + right + " "
     elif vis > BANNER_INNER_WIDTH:
-        while _visible_len(body) > BANNER_INNER_WIDTH:
-            body = body[:-1]
+        body = _truncate_visible(body, BANNER_INNER_WIDTH)
+        pad = BANNER_INNER_WIDTH - _visible_len(body)
+        if pad > 0:
+            body += " " * pad
     return color("║", accent, COLOR_BOLD) + body + color("║", accent, COLOR_BOLD)
 
 
@@ -113,17 +146,15 @@ def print_banner():
     telegram = color("Telegram".ljust(label_col), COLOR_YELLOW) + link("https://t.me/avencoresyt", "t.me/avencoresyt", COLOR_DIM, COLOR_UNDERLINE)
     youtube = color("YouTube".ljust(label_col), COLOR_YELLOW) + link("https://youtube.com/@avencores", "youtube.com/@avencores", COLOR_DIM, COLOR_UNDERLINE)
 
-
     print()
     print(f"  {_frame_border('╔', '═', '╗')}")
     print(f"  {_frame_row(title_left, title_right)}")
-    print(f"  {_frame_row(color('Region bypass for Antigravity', COLOR_CYAN))}")
+    print(f"  {_frame_row(color('Region unlock for Antigravity', COLOR_CYAN))}")
     print(f"  {_frame_row(color('Clean • No keys • No telemetry', COLOR_GREEN))}")
     print(f"  {_frame_border('╟', '─', '╢')}")
     print(f"  {_frame_row(telegram)}")
     print(f"  {_frame_row(youtube)}")
     print(f"  {_frame_border('╚', '═', '╝')}")
-
     print()
 
 
@@ -209,12 +240,7 @@ def _center_line(text, width=MENU_WIDTH):
 
 # ─── Menu UI helpers ──────────────────────────────────────────────────────────
 def print_menu_section(title):
-    """Заголовок секции меню, обведённый тонкой линией.
-
-    Пример:  ── PATCH ────────────────────────────────
-    Ширина всей строки (включая ведущий ─) равна MENU_WIDTH,
-    чтобы правый край совпадал с разделителями и рамкой баннера.
-    """
+    """Заголовок секции меню, обведённый тонкой линией."""
     label = f" {title} "
     visible = len(label)
     dashes = "─" * max(1, MENU_WIDTH - visible - 1)  # -1 под ведущий «─»
@@ -223,13 +249,7 @@ def print_menu_section(title):
 
 
 def print_menu_row(number, label, hint="", accent=COLOR_GREEN):
-    """Строка пункта меню.
-
-    Формат:    [1]  Apply Antigravity IDE patch      Apply / enable bypass
-    number — строка-номер (может быть пустой для разделителей-подсказок).
-    hint — короткое описание справа, рисуется приглушённым цветом.
-    accent — цвет метки номера.
-    """
+    """Строка пункта меню."""
     num_part = color(f"[{number}]", accent, COLOR_BOLD) if number != "" else color("  ", COLOR_GRAY)
     label_part = color(label, COLOR_WHITE)
     left = f"  {num_part}  {label_part}"

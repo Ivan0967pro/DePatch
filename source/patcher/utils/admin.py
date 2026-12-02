@@ -1,6 +1,7 @@
 import os
 import sys
 import ctypes
+import signal
 import subprocess
 
 
@@ -8,7 +9,7 @@ def is_admin():
     try:
         if os.name == "posix":
             return os.getuid() == 0
-        return ctypes.windll.shell32.IsUserAnAdmin()
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
     except Exception:
         return False
 
@@ -35,26 +36,65 @@ def run_as_admin():
         return False
 
 
+def _posix_protected_pids():
+    """Returns PIDs of current process and its direct ancestor chain so we never terminate ourselves."""
+    protected = {os.getpid(), os.getppid()}
+    pid = os.getppid()
+    for _ in range(16):
+        if pid <= 1:
+            break
+        try:
+            res = subprocess.run(
+                ["ps", "-o", "ppid=", "-p", str(pid)],
+                capture_output=True, text=True, timeout=5,
+            )
+            if res.returncode != 0:
+                break
+            parent = int(res.stdout.strip())
+            if parent <= 1 or parent in protected:
+                break
+            protected.add(parent)
+            pid = parent
+        except Exception:
+            break
+    return protected
+
+
 def terminate_processes(names):
-    """Пытается завершить процессы по их именам."""
+    """Пытается безопасно завершить целевые процессы по их именам."""
     success = False
+    protected = _posix_protected_pids() if os.name != "nt" else set()
+
     for name in names:
         try:
             if os.name == "nt":
                 exec_name = name if name.lower().endswith(".exe") else f"{name}.exe"
                 res = subprocess.run(
                     ["taskkill", "/F", "/IM", exec_name],
-                    capture_output=True, text=True, timeout=10
+                    capture_output=True, text=True, timeout=10,
                 )
                 if res.returncode == 0:
                     success = True
             else:
-                res = subprocess.run(
-                    ["pkill", "-f", name],
-                    capture_output=True, text=True, timeout=10
-                )
-                if res.returncode == 0:
-                    success = True
+                # Ищем точное имя процесса (pgrep -x) и только затем по команде,
+                # обязательно исключая собственный процесс патчера и его родителей.
+                pids = set()
+                for flags in (["-x", name], ["-f", f"/{name}(\\s|$)"]):
+                    res = subprocess.run(
+                        ["pgrep", *flags],
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    if res.returncode == 0:
+                        for line in res.stdout.splitlines():
+                            line = line.strip()
+                            if line.isdigit():
+                                pids.add(int(line))
+                for pid in pids - protected:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                        success = True
+                    except OSError:
+                        pass
         except Exception:
             pass
     return success

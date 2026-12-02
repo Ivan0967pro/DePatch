@@ -44,12 +44,20 @@ def _win_candidate_dirs():
 
 
 def _posix_candidate_dirs():
-    """Каталоги поиска бинаря agy на POSIX."""
+    """Каталоги поиска бинаря agy на POSIX (Ubuntu/Linux/macOS)."""
     from patcher.utils.file import get_posix_invoking_user_home
     user_home = get_posix_invoking_user_home()
-    out = ["/usr/local/bin", "/usr/bin", "/opt/antigravity/bin", "/opt/antigravity"]
+    out = [
+        "/usr/local/bin",
+        "/usr/bin",
+        "/opt/antigravity/bin",
+        "/opt/antigravity",
+        "/opt/agy/bin",
+        "/opt/agy",
+        "/snap/bin",
+    ]
     if user_home:
-        out.append(os.path.join(user_home, ".local/bin"))
+        out.append(os.path.join(user_home, ".local", "bin"))
         out.append(os.path.join(user_home, "bin"))
     else:
         out.append(os.path.expanduser("~/.local/bin"))

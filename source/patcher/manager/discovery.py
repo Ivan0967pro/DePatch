@@ -86,9 +86,17 @@ def _posix_candidate_roots():
             out.append(os.path.join(user_home, "Applications"))
         else:
             out.append(os.path.expanduser("~/Applications"))
-    
+    else:
+        # Resolve executable symlinks on Ubuntu/Linux (e.g. /usr/bin/antigravity -> /usr/share/antigravity/...)
+        for cmd in ("antigravity", "antigravity-ide"):
+            w = shutil.which(cmd)
+            if w:
+                real_dir = os.path.dirname(os.path.realpath(w))
+                out.append(real_dir)
+                out.append(os.path.dirname(real_dir))
+
     if user_home:
-        out.append(os.path.join(user_home, ".local/share"))
+        out.append(os.path.join(user_home, ".local", "share"))
     else:
         out.append(os.path.expanduser("~/.local/share"))
     return [p for p in out if p and os.path.isdir(p)]
