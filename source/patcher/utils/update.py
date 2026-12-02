@@ -8,7 +8,8 @@ from patcher.constants import VERSION, COLOR_CYAN, COLOR_GREEN, COLOR_YELLOW, CO
 from patcher.utils.console import color, link, info, ok, warn, err, hint, _frame_border, _frame_row
 
 
-GITHUB_REPO = os.environ.get("OPEN_AG_PATCHER_REPO", "Ivan0967pro/open-antigravity-patcher").strip()
+GITHUB_REPO = os.environ.get("DEPATCH_REPO") or os.environ.get("OPEN_AG_PATCHER_REPO") or "Ivan0967pro/DePatch"
+GITHUB_REPO = GITHUB_REPO.strip()
 REPO_URL = f"https://github.com/{GITHUB_REPO}"
 RELEASES_URL = f"{REPO_URL}/releases"
 ISSUES_URL = f"{REPO_URL}/issues"

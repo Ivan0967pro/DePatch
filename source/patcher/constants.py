@@ -1,4 +1,5 @@
-VERSION = "1.3.8"
+APP_NAME = "DePatch"
+VERSION = "2.0.0"
 MIN_AG_VERSION = "2.5.5"
 MIN_ANTIGRAVITY_VERSION = "2.15.0"
 DOWNLOAD_URL = "https://antigravity.google/download"

@@ -32,8 +32,11 @@ from patcher.ide.discovery import (
     VersionStatus,
 )
 
-IDE_RE = re.compile(r"(resetIsTierGCPTos\(\),)this\.[A-Za-z_$0-9]+\.isGoogleInternal")
+IDE_RE = re.compile(
+    r"(resetIsTierGCPTos\s*\(\s*\)\s*,\s*)(?:this(?:\.[A-Za-z_$0-9]+)+|[A-Za-z_$][A-Za-z_$0-9]*)\.isGoogleInternal"
+)
 IDE_DONE = "resetIsTierGCPTos(),true"
+IDE_DONE_RE = re.compile(r"resetIsTierGCPTos\s*\(\s*\)\s*,\s*true\b")
 
 
 def _ide_cache_dirs():
@@ -92,7 +95,7 @@ def apply_patches(content, ag_version=None):
 
 
 def is_already_patched(content):
-    return IDE_DONE in content and not IDE_RE.search(content)
+    return bool(IDE_DONE_RE.search(content)) and not IDE_RE.search(content)
 
 
 def warn_about_unsafe_backup(main_js_path, installed_version_str=None, current_content=None):

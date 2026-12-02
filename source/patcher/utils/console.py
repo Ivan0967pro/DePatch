@@ -3,7 +3,7 @@ import sys
 import ctypes
 import re
 from patcher.constants import (
-    VERSION, COLOR_RESET, COLOR_CYAN, COLOR_GREEN, COLOR_YELLOW, COLOR_RED,
+    APP_NAME, VERSION, COLOR_RESET, COLOR_CYAN, COLOR_GREEN, COLOR_YELLOW, COLOR_RED,
     COLOR_BOLD, COLOR_DIM, COLOR_GRAY, COLOR_WHITE, COLOR_UNDERLINE,
 )
 
@@ -139,21 +139,19 @@ def _frame_row(left, right="", accent=COLOR_CYAN):
 
 
 def print_banner():
-    title_left = color("Open AG Patcher", COLOR_BOLD)
+    from patcher.utils.update import REPO_URL
+    title_left = color(f"{APP_NAME}  •  Antigravity & Gemini", COLOR_BOLD)
     title_right = color(f"v{VERSION}", COLOR_GREEN, COLOR_BOLD)
-
-    label_col = 12  # ширина колонки подписей (Telegram/YouTube) для ровной сетки
-    telegram = color("Telegram".ljust(label_col), COLOR_YELLOW) + link("https://t.me/avencoresyt", "t.me/avencoresyt", COLOR_DIM, COLOR_UNDERLINE)
-    youtube = color("YouTube".ljust(label_col), COLOR_YELLOW) + link("https://youtube.com/@avencores", "youtube.com/@avencores", COLOR_DIM, COLOR_UNDERLINE)
+    repo_short = REPO_URL.replace("https://", "")
+    repo_line = color("GitHub".ljust(10), COLOR_YELLOW) + link(REPO_URL, repo_short, COLOR_DIM, COLOR_UNDERLINE)
 
     print()
     print(f"  {_frame_border('╔', '═', '╗')}")
     print(f"  {_frame_row(title_left, title_right)}")
-    print(f"  {_frame_row(color('Region unlock for Antigravity', COLOR_CYAN))}")
-    print(f"  {_frame_row(color('Clean • No keys • No telemetry', COLOR_GREEN))}")
+    print(f"  {_frame_row(color('Снятие региональных ограничений Google', COLOR_CYAN))}")
+    print(f"  {_frame_row(color('Web UI • Update Guard • Win / Linux / macOS', COLOR_GREEN))}")
     print(f"  {_frame_border('╟', '─', '╢')}")
-    print(f"  {_frame_row(telegram)}")
-    print(f"  {_frame_row(youtube)}")
+    print(f"  {_frame_row(repo_line)}")
     print(f"  {_frame_border('╚', '═', '╝')}")
     print()
 

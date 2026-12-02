@@ -8,7 +8,7 @@ ROOT_DIR="$(cd -P "$SCRIPT_DIR/.." && pwd)"
 SRC_DIR="$ROOT_DIR/source"
 VENV_DIR="$SRC_DIR/.venv-build"
 TARGET_ARCH="${1:-universal2}"
-OUTPUT_NAME="Open_AG_Patcher_macOS"
+OUTPUT_NAME="DePatch_macOS"
 
 echo "[*] Building ${OUTPUT_NAME} (${TARGET_ARCH}) from ${SRC_DIR} ..."
 

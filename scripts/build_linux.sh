@@ -15,7 +15,7 @@ case "$MACHINE" in
     *) ARCH="$MACHINE" ;;
 esac
 
-OUTPUT_NAME="Open_AG_Patcher_Linux_${ARCH}"
+OUTPUT_NAME="DePatch_Linux_${ARCH}"
 
 echo "[*] Building ${OUTPUT_NAME} from ${SRC_DIR} ..."
 

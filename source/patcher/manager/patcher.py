@@ -102,6 +102,16 @@ MANAGER_GATE_X64 = Gate(
     desc="hasValidAuth=true (x64)",
 )
 
+# Resilient x64 fallback for newer Go compiler builds that emit 32-bit rsp displacement
+# (e.g. mov reg,[rsp+disp32] instead of disp8) while keeping the same unique auth sequence.
+MANAGER_GATE_X64_DISP32 = Gate(
+    rb"\x80\x78\x08\x00\x74.\x48\x8b.\x24....\x48\x89.\x60",
+    rb"\xc6\x40\x08\x01\x90\x90\x48\x8b.\x24....\x48\x89.\x60",
+    b"\xc6\x40\x08\x01\x90\x90",
+    offset=0,
+    desc="hasValidAuth=true (x64, disp32)",
+)
+
 # arm64: force hasValidAuth and remove the token-attachment branch.
 #   ldrb w3,[x0,#8] ; tbz w3,#0,skip  ->  mov w3,#1 ; strb w3,[x0,#8]
 # The branch displacement spans the low byte, so accept every encoding that keeps
@@ -116,7 +126,23 @@ MANAGER_GATE_ARM64 = Gate(
     desc="hasValidAuth=true (arm64)",
 )
 
-MANAGER_GATE = MultiGate(MANAGER_GATE_X64, MANAGER_GATE_ARM64, desc="hasValidAuth=true")
+# Resilient arm64 fallback accepting 1..3 setup instructions before stp x3,x4,[x0,#0x60]
+_ARM64_TOKEN_SETUP_WIDE = rb"(?:....){1,3}\x03\x10\x06\xa9"
+MANAGER_GATE_ARM64_WIDE = Gate(
+    rb"\x03\x20\x40\x39" + _ARM64_TBZ_W3_BIT0 + _ARM64_TOKEN_SETUP_WIDE,
+    rb"\x23\x00\x80\x52\x03\x20\x00\x39" + _ARM64_TOKEN_SETUP_WIDE,
+    b"\x23\x00\x80\x52\x03\x20\x00\x39",
+    offset=0,
+    desc="hasValidAuth=true (arm64, wide)",
+)
+
+MANAGER_GATE = MultiGate(
+    MANAGER_GATE_X64,
+    MANAGER_GATE_X64_DISP32,
+    MANAGER_GATE_ARM64,
+    MANAGER_GATE_ARM64_WIDE,
+    desc="hasValidAuth=true",
+)
 
 
 from patcher.manager.discovery import find_asar_relative_to_manager, read_package_json_from_asar

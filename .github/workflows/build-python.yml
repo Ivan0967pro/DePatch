@@ -1,4 +1,4 @@
-name: Build & Test Open AG Patcher
+name: Build & Test DePatch
 
 on:
   workflow_dispatch:
@@ -57,7 +57,7 @@ jobs:
         include:
           - arch: x64
             python-arch: x64
-            output: Open_AG_Patcher_Windows_x64.exe
+            output: DePatch_Windows_x64.exe
 
     steps:
       - name: Checkout repository
@@ -78,9 +78,13 @@ jobs:
           pyinstaller --onefile
           --uac-admin
           --icon=icon.ico
-          --name="Open_AG_Patcher_Windows_x64"
+          --name="DePatch_Windows_x64"
           --noupx
           --clean
+          --hidden-import=patcher.web.server
+          --hidden-import=patcher.web.ui
+          --hidden-import=patcher.core.engine
+          --hidden-import=patcher.core.guard
           --version-file=version.txt
           main.py
         working-directory: source
@@ -88,7 +92,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: python-windows-${{ matrix.arch }}
+          name: depatch-windows-${{ matrix.arch }}
           path: source/dist/${{ matrix.output }}
           if-no-files-found: error
 
@@ -117,9 +121,13 @@ jobs:
           pyinstaller --onefile
           --uac-admin
           --icon=icon.ico
-          --name="Open_AG_Patcher_Windows_arm64"
+          --name="DePatch_Windows_arm64"
           --noupx
           --clean
+          --hidden-import=patcher.web.server
+          --hidden-import=patcher.web.ui
+          --hidden-import=patcher.core.engine
+          --hidden-import=patcher.core.guard
           --version-file=version.txt
           main.py
         working-directory: source
@@ -127,8 +135,8 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: python-windows-arm64
-          path: source/dist/Open_AG_Patcher_Windows_arm64.exe
+          name: depatch-windows-arm64
+          path: source/dist/DePatch_Windows_arm64.exe
           if-no-files-found: error
 
   build-linux-x64:
@@ -154,11 +162,15 @@ jobs:
         run: >
           pyinstaller --onefile
           --icon=icon.ico
-          --name="Open_AG_Patcher_Linux_x64"
+          --name="DePatch_Linux_x64"
           --hidden-import=packaging
           --hidden-import=packaging.version
           --hidden-import=packaging.specifiers
           --hidden-import=packaging.requirements
+          --hidden-import=patcher.web.server
+          --hidden-import=patcher.web.ui
+          --hidden-import=patcher.core.engine
+          --hidden-import=patcher.core.guard
           --clean
           main.py
         working-directory: source
@@ -166,8 +178,8 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: python-linux-x64
-          path: source/dist/Open_AG_Patcher_Linux_x64
+          name: depatch-linux-x64
+          path: source/dist/DePatch_Linux_x64
           if-no-files-found: error
 
   build-linux-arm64:
@@ -194,11 +206,15 @@ jobs:
         run: >
           pyinstaller --onefile
           --icon=icon.ico
-          --name="Open_AG_Patcher_Linux_arm64"
+          --name="DePatch_Linux_arm64"
           --hidden-import=packaging
           --hidden-import=packaging.version
           --hidden-import=packaging.specifiers
           --hidden-import=packaging.requirements
+          --hidden-import=patcher.web.server
+          --hidden-import=patcher.web.ui
+          --hidden-import=patcher.core.engine
+          --hidden-import=patcher.core.guard
           --clean
           main.py
         working-directory: source
@@ -206,8 +222,8 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: python-linux-arm64
-          path: source/dist/Open_AG_Patcher_Linux_arm64
+          name: depatch-linux-arm64
+          path: source/dist/DePatch_Linux_arm64
           if-no-files-found: error
 
   build-macos:
@@ -237,27 +253,35 @@ jobs:
         working-directory: source
         run: |
           pyinstaller --onefile \
-            --name="Open_AG_Patcher_macOS" \
+            --name="DePatch_macOS" \
             --target-arch universal2 \
             --hidden-import=packaging \
             --hidden-import=packaging.version \
             --hidden-import=packaging.specifiers \
             --hidden-import=packaging.requirements \
+            --hidden-import=patcher.web.server \
+            --hidden-import=patcher.web.ui \
+            --hidden-import=patcher.core.engine \
+            --hidden-import=patcher.core.guard \
             --clean \
             main.py || pyinstaller --onefile \
-            --name="Open_AG_Patcher_macOS" \
+            --name="DePatch_macOS" \
             --hidden-import=packaging \
             --hidden-import=packaging.version \
             --hidden-import=packaging.specifiers \
             --hidden-import=packaging.requirements \
+            --hidden-import=patcher.web.server \
+            --hidden-import=patcher.web.ui \
+            --hidden-import=patcher.core.engine \
+            --hidden-import=patcher.core.guard \
             --clean \
             main.py
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: python-macos-universal2
-          path: source/dist/Open_AG_Patcher_macOS
+          name: depatch-macos-universal2
+          path: source/dist/DePatch_macOS
           if-no-files-found: error
 
   release:
@@ -286,15 +310,15 @@ jobs:
         run: |
           mkdir -p release-assets pkg_win pkg_linux pkg_macos
           cp -r source run_windows.bat scripts LICENSE README.md pkg_win/
-          (cd pkg_win && zip -rq ../release-assets/Open_AG_Patcher_Windows.zip .)
+          (cd pkg_win && zip -rq ../release-assets/DePatch_Windows.zip .)
 
           cp -r source run_ubuntu.sh run_linux.sh scripts LICENSE README.md pkg_linux/
           chmod +x pkg_linux/run_ubuntu.sh pkg_linux/run_linux.sh pkg_linux/scripts/*.sh
-          tar -czf release-assets/Open_AG_Patcher_Ubuntu_Linux.tar.gz -C pkg_linux .
+          tar -czf release-assets/DePatch_Ubuntu_Linux.tar.gz -C pkg_linux .
 
           cp -r source run_macos.command scripts LICENSE README.md pkg_macos/
           chmod +x pkg_macos/run_macos.command pkg_macos/scripts/*.sh
-          tar -czf release-assets/Open_AG_Patcher_macOS.tar.gz -C pkg_macos .
+          tar -czf release-assets/DePatch_macOS.tar.gz -C pkg_macos .
 
       - name: Generate SHA256SUMS.txt
         working-directory: release-assets

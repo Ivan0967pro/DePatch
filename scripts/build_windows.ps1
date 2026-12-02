@@ -15,7 +15,7 @@ if ($Arch -eq "auto") {
     if ($procArch -eq "ARM64") { $Arch = "arm64" } else { $Arch = "x64" }
 }
 
-$OutputName = "Open_AG_Patcher_Windows_$Arch"
+$OutputName = "DePatch_Windows_$Arch"
 
 Write-Host "[*] Building $OutputName.exe from $SrcDir ..."
 

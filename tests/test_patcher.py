@@ -1,8 +1,11 @@
 import os
 import sys
-import types
+import json
+import threading
 import tempfile
 import unittest
+import urllib.request
+import urllib.error
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -18,6 +21,8 @@ from patcher.agy import patcher as agy_patcher
 from patcher.manager import patcher as mgr_patcher
 from patcher.vscode import discovery as vs_discovery
 from patcher.vscode import patcher as vs_patcher
+from patcher.core import engine
+from patcher.web import server as web_server
 
 
 class DummyGate:
@@ -29,7 +34,8 @@ class DummyGate:
 
 class TestConstantsAndAtomic(unittest.TestCase):
     def test_versions(self):
-        self.assertEqual(constants.VERSION, "1.3.8")
+        self.assertEqual(constants.APP_NAME, "DePatch")
+        self.assertEqual(constants.VERSION, "2.0.0")
         self.assertEqual(constants.MIN_AG_VERSION, "2.5.5")
         self.assertEqual(constants.MIN_ANTIGRAVITY_VERSION, "2.15.0")
 
@@ -67,13 +73,17 @@ class TestIdePatcherAndDiscovery(unittest.TestCase):
         self.assertEqual(ver_utils._SimpleVersion("2.5"), ver_utils._SimpleVersion("2.5.0"))
         self.assertLess(ver_utils._SimpleVersion("2.5.4"), ver_utils._SimpleVersion("2.5.5"))
 
-    def test_ide_js_patch_and_idempotency(self):
-        sample = "function a(){return resetIsTierGCPTos(),this.authSvc.isGoogleInternal}"
-        self.assertFalse(ide_patcher.is_already_patched(sample))
-        patched, results = ide_patcher.apply_patches(sample)
-        self.assertTrue(results[0]["Applied"])
-        self.assertIn("resetIsTierGCPTos(),true", patched)
-        self.assertTrue(ide_patcher.is_already_patched(patched))
+    def test_ide_js_patch_and_resilient_patterns(self):
+        samples = [
+            "function a(){return resetIsTierGCPTos(),this.authSvc.isGoogleInternal}",
+            "function b(){return resetIsTierGCPTos(), this.a.b.isGoogleInternal}",
+            "function c(){return resetIsTierGCPTos(),e.isGoogleInternal}",
+        ]
+        for sample in samples:
+            self.assertFalse(ide_patcher.is_already_patched(sample))
+            patched, results = ide_patcher.apply_patches(sample)
+            self.assertTrue(results[0]["Applied"])
+            self.assertTrue(ide_patcher.is_already_patched(patched))
 
 
 class TestBinaryGates(unittest.TestCase):
@@ -91,7 +101,6 @@ class TestBinaryGates(unittest.TestCase):
         self.assertEqual(matches2[0][0], "patched")
 
     def test_agy_arm64_multi_w2_and_w4(self):
-        # Synthetic binary containing both ARM64 W2 and ARM64 W4 checks
         w2 = b"\x01\x10\x00\xb5\x00\x20\x00\xb4\x02\x20\x40\x39\x02\x01\x00\x37\x00\x00\x00\x94"
         w4 = b"\x00\x10\x00\xb4\x04\x20\x40\x39\x04\x01\x00\x37\x04\x94\x44\xa9"
         blob = b"\x00" * 16 + w2 + b"\x00" * 16 + w4 + b"\x00" * 16
@@ -105,11 +114,19 @@ class TestBinaryGates(unittest.TestCase):
         matches2 = agy_patcher.CLI_GATE.resolve_all(bytes(buf))
         self.assertTrue(all(k == "patched" for k, _, _ in matches2))
 
-    def test_manager_x64_and_arm64_gates(self):
+    def test_manager_x64_disp32_and_arm64_gates(self):
         x64 = b"\x80\x78\x08\x00\x74\x12\x48\x8b\x44\x24\x18\x48\x89\x44\x60"
         kind, off, gate = mgr_patcher.MANAGER_GATE.resolve(x64)
         self.assertEqual((kind, off), ("unpatched", 0))
         buf = bytearray(x64)
+        atomic.apply_patches_to_data(buf, [(off, gate)])
+        self.assertEqual(mgr_patcher.MANAGER_GATE.resolve(bytes(buf))[0], "patched")
+
+        # Resilient disp32 variant for newer Go builds
+        x64_d32 = b"\x80\x78\x08\x00\x74\x12\x48\x8b\x84\x24\x90\x00\x00\x00\x48\x89\x44\x60"
+        kind, off, gate = mgr_patcher.MANAGER_GATE.resolve(x64_d32)
+        self.assertEqual((kind, off), ("unpatched", 0))
+        buf = bytearray(x64_d32)
         atomic.apply_patches_to_data(buf, [(off, gate)])
         self.assertEqual(mgr_patcher.MANAGER_GATE.resolve(bytes(buf))[0], "patched")
 
@@ -151,6 +168,46 @@ class TestVscodePatcherAndDiscovery(unittest.TestCase):
             self.assertEqual(vs_discovery.resolve_extension_path(tmp), str(ext_js))
 
 
+class TestEngineAndWebUI(unittest.TestCase):
+    def test_antigravity_2_is_first_in_priority(self):
+        self.assertEqual(engine.TARGET_ORDER[0], "manager")
+        items = engine.discover_all()
+        self.assertEqual(items[0]["id"], "manager")
+        self.assertEqual(items[0]["name"], "Antigravity 2.0")
+        self.assertTrue(items[0]["featured"])
+
+    def test_web_ui_server_html_and_api(self):
+        srv, token, _ev = web_server.create_server("127.0.0.1", 0)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        t.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
+                html = resp.read().decode("utf-8")
+                self.assertEqual(resp.status, 200)
+                self.assertIn("DePatch", html)
+                self.assertIn("Antigravity 2.0", html)
+
+            # Without token -> 403
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=5)
+            self.assertEqual(ctx.exception.code, 403)
+
+            # With token -> 200 JSON with Antigravity 2.0 first
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/state",
+                headers={"X-DePatch-Token": token},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(payload["ok"])
+                self.assertEqual(payload["app"]["name"], "DePatch")
+                self.assertEqual(payload["targets"][0]["id"], "manager")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
 class TestLauncherScriptsLineEndings(unittest.TestCase):
     def test_posix_scripts_use_lf_only(self):
         scripts = [
@@ -160,6 +217,8 @@ class TestLauncherScriptsLineEndings(unittest.TestCase):
             REPO_ROOT / "scripts" / "install_ubuntu.sh",
             REPO_ROOT / "scripts" / "build_linux.sh",
             REPO_ROOT / "scripts" / "build_macos.sh",
+            REPO_ROOT / "scripts" / "quick_install_linux.sh",
+            REPO_ROOT / "scripts" / "quick_install_macos.sh",
         ]
         for script in scripts:
             self.assertTrue(script.is_file(), f"Missing launcher script: {script}")
