@@ -35,6 +35,10 @@ try {
         --name=$OutputName `
         --noupx `
         --clean `
+        --hidden-import=patcher.web.server `
+        --hidden-import=patcher.web.ui `
+        --hidden-import=patcher.core.engine `
+        --hidden-import=patcher.core.guard `
         --version-file=version.txt `
         main.py
 } finally {

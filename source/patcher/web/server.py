@@ -75,14 +75,10 @@ def create_server(host="127.0.0.1", port=0):
     token = secrets.token_urlsafe(24)
     shutdown_event = threading.Event()
     activity_lock = threading.Lock()
-    activity_log = []
 
-    def log_event(text, level="info"):
+    def log_event(text):
         with activity_lock:
-            entry = append_guard_log(text)
-            activity_log.append({"level": level, "text": entry})
-            if len(activity_log) > 120:
-                del activity_log[:-120]
+            append_guard_log(text)
 
     def build_state():
         return {
@@ -147,15 +143,15 @@ def create_server(host="127.0.0.1", port=0):
                 return
             if path == "/api/state":
                 if not self._check_token():
-                    self._send_json(403, {"ok": False, "message": "Forbidden"})
+                    self._send_json(403, {"ok": False, "message": "Доступ запрещён"})
                     return
                 self._send_json(200, {"ok": True, **build_state()})
                 return
-            self._send_json(404, {"ok": False, "message": "Not found"})
+            self._send_json(404, {"ok": False, "message": "Не найдено"})
 
         def do_POST(self):
             if not self._check_token():
-                self._send_json(403, {"ok": False, "message": "Forbidden"})
+                self._send_json(403, {"ok": False, "message": "Доступ запрещён"})
                 return
 
             path = urlparse(self.path).path
@@ -166,21 +162,21 @@ def create_server(host="127.0.0.1", port=0):
                 force = bool(data.get("force", False))
                 auto_close = bool(data.get("auto_close", True))
                 res = patch_target(target_id, force=force, auto_close=auto_close)
-                log_event(f"[PATCH:{target_id}] {res.get('message', '')}", "ok" if res.get("ok") else "err")
+                log_event(f"[ПАТЧ:{target_id}] {res.get('message', '')}")
                 self._send_json(200, {"result": res, **build_state()})
                 return
 
             if path == "/api/restore":
                 target_id = str(data.get("target", ""))
                 res = restore_target(target_id)
-                log_event(f"[RESTORE:{target_id}] {res.get('message', '')}", "ok" if res.get("ok") else "err")
+                log_event(f"[ОТКАТ:{target_id}] {res.get('message', '')}")
                 self._send_json(200, {"result": res, **build_state()})
                 return
 
             if path == "/api/patch-all":
                 auto_close = bool(data.get("auto_close", True))
                 res = patch_all(auto_close=auto_close)
-                log_event(f"[PATCH-ALL] {res.get('message', '')}", "ok" if res.get("ok") else "err")
+                log_event(f"[ПАТЧ ВСЕГО] {res.get('message', '')}")
                 self._send_json(200, {"result": res, **build_state()})
                 return
 
@@ -188,7 +184,7 @@ def create_server(host="127.0.0.1", port=0):
                 target_id = str(data.get("target", ""))
                 raw_path = str(data.get("path", ""))
                 res = set_custom_path(target_id, raw_path)
-                log_event(f"[PATH:{target_id}] {res.get('message', '')}")
+                log_event(f"[ПУТЬ:{target_id}] {res.get('message', '')}")
                 self._send_json(200, {"result": res, **build_state()})
                 return
 
@@ -231,7 +227,7 @@ def create_server(host="127.0.0.1", port=0):
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
                 return
 
-            self._send_json(404, {"ok": False, "message": "Unknown endpoint"})
+            self._send_json(404, {"ok": False, "message": "Неизвестный маршрут"})
 
     server = ThreadingHTTPServer((host, port), DePatchHandler)
     server.daemon_threads = True

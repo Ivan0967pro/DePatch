@@ -28,6 +28,10 @@ cd "$SRC_DIR"
     --hidden-import=packaging.version \
     --hidden-import=packaging.specifiers \
     --hidden-import=packaging.requirements \
+    --hidden-import=patcher.web.server \
+    --hidden-import=patcher.web.ui \
+    --hidden-import=patcher.core.engine \
+    --hidden-import=patcher.core.guard \
     --clean \
     main.py
 

@@ -1,6 +1,6 @@
 <div align="center">
 
-# ⚡ DePatch (`v2.0.0`)
+# ⚡ DePatch (`v2.0.1`)
 
 **Современный инструмент с веб-интерфейсом и авто-защитой от обновлений для Google Antigravity 2.0, Antigravity IDE, Antigravity CLI (`agy`) и Gemini в VS Code**
 
@@ -60,7 +60,7 @@ curl -fsSL https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/qu
 
 - **🌐 Полноценное веб-меню (Web UI)** — современный тёмный интерфейс прямо в браузере (работает локально на `127.0.0.1`, без интернета и телеметрии, с живым журналом операций, выбором путей и откатом в 1 клик).
 - **★ Antigravity 2.0 на первом месте** — автоматический поиск `language_server`, бинарный патч `hasValidAuth=true` с поддержкой `x86-64` и `ARM64`, включая устойчивые сигнатуры под новые сборки Go-компилятора.
-- **🛡️ Авто-защита от обновлений (`Update Guard`)** — фоновый сторож (Windows Startup / Ubuntu `systemd --user` / macOS `LaunchAgent`), который следит за файлами Antigravity и сам мгновенно восстанавливает патч и подпись, если Google обновил приложение.
+- **🛡️ Авто-защита от обновлений (`Update Guard`)** — лёгкий фоновый сторож (Планировщик задач Windows без UAC / Ubuntu `systemd --user` / macOS `LaunchAgent`), который отслеживает файлы через `os.stat()` с нулевой нагрузкой и мгновенно восстанавливает патч и подпись, если Google обновил приложение.
 - **💻 Полное покрытие экосистемы Google Antigravity & Gemini:**
   1. **Antigravity 2.0** (`language_server` — x64 и ARM64)
   2. **Antigravity IDE** (`main.js` — `isGoogleInternal` + автоочистка `CachedData` и `Code Cache/js`)

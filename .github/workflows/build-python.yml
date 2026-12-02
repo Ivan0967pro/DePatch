@@ -327,5 +327,34 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          name: "DePatch ${{ github.ref_name }} — Web UI, Antigravity 2.0 и Update Guard"
           files: release-assets/*
           generate_release_notes: true
+          body: |
+            ## ⚡ DePatch `${{ github.ref_name }}`
+
+            Полностью русскоязычный инструмент с **Web UI**, **CLI** и фоновой авто-защитой **Update Guard** для снятия региональных ограничений в **Google Antigravity 2.0**, **Antigravity IDE**, **Antigravity CLI (`agy`)** и **Gemini в VS Code**.
+
+            ### 🚀 Установка в 1 клик
+            - **Windows (PowerShell):**
+              ```powershell
+              irm https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/quick_install_windows.ps1 | iex
+              ```
+            - **Ubuntu / Debian / Linux:**
+              ```bash
+              curl -fsSL https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/quick_install_linux.sh | bash
+              ```
+            - **macOS (Intel + Apple Silicon):**
+              ```bash
+              curl -fsSL https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/quick_install_macos.sh | bash
+              ```
+
+            ### 📦 Файлы в этом релизе
+            - `DePatch_Windows_x64.exe` / `DePatch_Windows_arm64.exe` — автономные сборки для Windows (Python не требуется)
+            - `DePatch_Linux_x64` / `DePatch_Linux_arm64` — автономные сборки для Ubuntu / Linux
+            - `DePatch_macOS` — сборка для macOS (`universal2`)
+            - `DePatch_Windows.zip`, `DePatch_Ubuntu_Linux.tar.gz`, `DePatch_macOS.tar.gz` — архивы с исходниками и лаунчерами
+            - `SHA256SUMS.txt` — контрольные суммы всех файлов
+
+            ---
+

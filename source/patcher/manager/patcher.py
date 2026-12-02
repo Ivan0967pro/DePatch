@@ -57,9 +57,9 @@ class Gate:
             return ("patched", m.start() + self.offset)
         m = self.sig.search(data)
         if not m:
-            raise LookupError("gate signature not found (unsupported version?)")
+            raise LookupError("сигнатура гейта не найдена (возможно, неподдерживаемая версия)")
         if self.sig.search(data, m.end()):
-            raise LookupError("gate signature is not unique — refusing to guess")
+            raise LookupError("сигнатура гейта не уникальна — прерываем во избежание ошибки")
         return ("unpatched", m.start() + self.offset)
 
     def resolve(self, data):
@@ -218,9 +218,9 @@ def _make_backup(path):
     if os.path.exists(bak):
         if filecmp.cmp(path, bak, shallow=False):
             return
-        info(f"Backup is stale (app updated) — refreshing {os.path.basename(path)}{BAK_EXT}")
+        info(f"Бэкап устарел (приложение обновилось) — обновляем {os.path.basename(path)}{BAK_EXT}")
     else:
-        info(f"Creating backup -> {os.path.basename(path)}{BAK_EXT}")
+        info(f"Создаём бэкап -> {os.path.basename(path)}{BAK_EXT}")
 
     if sys.platform == "darwin":
         ensure_macos_writable(path)
@@ -234,14 +234,14 @@ def _make_backup(path):
             and e.errno in (errno.EPERM, errno.EACCES)
         )
         if need_retry:
-            warn("Backup blocked by macOS flags, retrying after removing flags...")
+            warn("Запись бэкапа заблокирована флагами macOS, повторяем после снятия флагов...")
             ensure_macos_writable(path)
             shutil.copy2(path, bak)
         else:
             raise
 
     fix_posix_permissions(bak)
-    ok(f"Backup: {os.path.basename(bak)} ({format_bytes(file_size(bak))})")
+    ok(f"Бэкап: {os.path.basename(bak)} ({format_bytes(file_size(bak))})")
 
 
 def do_patch_manager(path):
@@ -254,26 +254,26 @@ def do_patch_manager(path):
         return
 
     hash_before = file_hash(path)
-    info(f"Target: {color(path, COLOR_CYAN)}")
-    hint(f"Size: {color(format_bytes(file_size(path)), COLOR_CYAN)}")
+    info(f"Цель: {color(path, COLOR_CYAN)}")
+    hint(f"Размер: {color(format_bytes(file_size(path)), COLOR_CYAN)}")
 
     # Проверка версии Antigravity (считывается из package.json в app.asar)
     asar_path = find_asar_relative_to_manager(path)
     if asar_path:
         ver_status, ver_str = check_antigravity_version(asar_path)
         if ver_status == VersionStatus.TOO_OLD:
-            err(f"Unsupported version: {ver_str}")
-            err(f"Minimum required: {MIN_ANTIGRAVITY_VERSION}")
-            hint("Please update Antigravity and try again.")
-            if not confirmed("Proceed anyway?"):
+            err(f"Неподдерживаемая версия: {ver_str}")
+            err(f"Минимально требуемая: {MIN_ANTIGRAVITY_VERSION}")
+            hint("Обновите Antigravity и попробуйте снова.")
+            if not confirmed("Продолжить всё равно?"):
                 return
         elif ver_status == VersionStatus.NOT_FOUND:
-            warn("Could not detect Antigravity version (package.json not found in ASAR).")
-            if not confirmed("Proceed without version check?"):
+            warn("Не удалось определить версию Antigravity (package.json не найден в ASAR).")
+            if not confirmed("Продолжить без проверки версии?"):
                 return
         elif ver_status == VersionStatus.PARSE_ERROR:
-            warn(f"Could not parse version string: {ver_str}")
-            if not confirmed("Proceed anyway?"):
+            warn(f"Не удалось разобрать строку версии: {ver_str}")
+            if not confirmed("Продолжить всё равно?"):
                 return
     print()
 
@@ -283,13 +283,13 @@ def do_patch_manager(path):
     for attempt in range(2):
         if is_locked(path):
             if attempt == 0:
-                warn("Binary is locked (Antigravity Manager is running).")
-                if confirmed("Would you like to automatically close running Antigravity processes and retry?"):
+                warn("Бинарь занят (Antigravity 2.0 сейчас запущен).")
+                if confirmed("Закрыть запущенные процессы Antigravity автоматически и повторить?"):
                     terminate_processes(["Antigravity", "Antigravity IDE", "antigravity", "antigravity-ide", "language_server"])
                     import time
                     time.sleep(1.5)
                     continue
-            err("File is locked — close the app first.")
+            err("Файл заблокирован — сначала закройте приложение.")
             return
 
         matched_gate = None
@@ -302,24 +302,24 @@ def do_patch_manager(path):
                     handle_patch_failure()
                     return
                 if kind == "patched":
-                    hint("Antigravity Manager already patched.")
-                    if not confirm_with_captcha("Apply patch anyway?"):
+                    hint("Antigravity 2.0 уже пропатчен.")
+                    if not confirm_with_captcha("Применить патч повторно?"):
                         return
         except OSError as e:
-            err(f"Read error: {e}")
+            err(f"Ошибка чтения: {e}")
             return
 
         try:
             _make_backup(path)
         except (PermissionError, OSError) as e:
-            err(f"Backup error: {e}")
+            err(f"Ошибка создания бэкапа: {e}")
             if sys.platform == "darwin":
-                hint("macOS blocked writing inside Antigravity.app (Errno 1 Operation not permitted).")
-                hint("Close Antigravity, then re-run the patcher with sudo:")
-                hint("  sudo python main.py   (or sudo ./Open_AG_Patcher)")
-                hint("If it still fails: ls -lO shows 'uchg' flag -> patcher already tried 'chflags nouchg'.")
+                hint("macOS заблокировала запись внутри Antigravity.app (Errno 1 Operation not permitted).")
+                hint("Закройте Antigravity и перезапустите DePatch через sudo:")
+                hint("  sudo python3 main.py   (или sudo ./DePatch_macOS)")
+                hint("Если ошибка сохраняется: проверьте флаги ls -lO (DePatch уже пробовал 'chflags nouchg').")
             else:
-                hint("No write access — re-run as admin/root and close Antigravity first.")
+                hint("Нет прав на запись — запустите от имени администратора/root и закройте Antigravity.")
             handle_patch_failure()
             return
 
@@ -344,34 +344,34 @@ def do_patch_manager(path):
         except PermissionError as e:
             if attempt == 0:
                 if sys.platform == "darwin":
-                    warn(f"Write blocked by macOS (flags/owner): {e}")
+                    warn(f"Запись заблокирована macOS (флаги/владелец): {e}")
                     ensure_macos_writable(path)
                     import time
                     time.sleep(0.5)
                     continue
-                warn(f"Permission denied (file locked): {e}")
-                if confirmed("Would you like to automatically close running processes and retry?"):
+                warn(f"Нет доступа на запись (файл занят): {e}")
+                if confirmed("Закрыть запущенные процессы Antigravity автоматически и повторить?"):
                     terminate_processes(["Antigravity", "Antigravity IDE", "antigravity", "antigravity-ide", "language_server"])
                     import time
                     time.sleep(1.5)
                     continue
-            err(f"Write error (Permission denied): {e}")
+            err(f"Ошибка записи (нет доступа): {e}")
             if sys.platform == "darwin":
-                hint("Close Antigravity and re-run with sudo: sudo python main.py")
+                hint("Закройте Antigravity и запустите с sudo: sudo ./DePatch_macOS")
             handle_patch_failure()
             return
         except OSError as e:
             if e.errno in (errno.EPERM, errno.EACCES) and attempt == 0 and sys.platform == "darwin":
-                warn(f"Write blocked by macOS (flags/owner): {e}")
+                warn(f"Запись заблокирована macOS (флаги/владелец): {e}")
                 ensure_macos_writable(path)
                 import time
                 time.sleep(0.5)
                 continue
-            err(f"Write error: {e}")
+            err(f"Ошибка записи: {e}")
             handle_patch_failure()
             return
         except Exception as e:
-            err(f"Write error: {e}")
+            err(f"Ошибка записи: {e}")
             handle_patch_failure()
             return
 
@@ -383,44 +383,44 @@ def do_patch_manager(path):
     resign_macos_bundle(path)
     resign_macos_binary(path)
     print()
-    step("Patch manager binary", True, matched_gate.desc)
+    step("Патч бинаря Antigravity 2.0", True, matched_gate.desc)
     print()
     panel_rows = [
-        ("Target", os.path.basename(path)),
-        ("Gate", f"{matched_gate.desc} @ 0x{off:x}"),
+        ("Цель", os.path.basename(path)),
+        ("Сигнатура", f"{matched_gate.desc} @ 0x{off:x}"),
     ]
     if hash_before and hash_after:
-        panel_rows.append(("Before", f"{hash_before[:8]}...{hash_before[56:]}"))
-        panel_rows.append(("After", f"{hash_after[:8]}...{hash_after[56:]}"))
-    print_panel("PATCH COMPLETE", panel_rows)
-    hint("Restart Antigravity/Antigravity IDE for the changes to take effect.")
+        panel_rows.append(("До", f"{hash_before[:8]}...{hash_before[56:]}"))
+        panel_rows.append(("После", f"{hash_after[:8]}...{hash_after[56:]}"))
+    print_panel("ПАТЧ ЗАВЕРШЁН", panel_rows)
+    hint("Перезапустите Antigravity 2.0, чтобы изменения вступили в силу.")
 
 
 def do_restore_manager(path):
     from patcher.cli import confirmed
 
     if not os.path.isfile(path):
-        err(f"Target is not a file: {path}")
+        err(f"Цель не является файлом: {path}")
         return
 
     bak = path + BAK_EXT
     if not os.path.exists(bak):
-        warn(f"No backup for {os.path.basename(path)} (nothing to restore).")
+        warn(f"Нет бэкапа для {os.path.basename(path)} (восстанавливать нечего).")
         return
 
     status, _ = get_status(path)
     if status != "patched":
-        warn("Manager is not patched — skipping restore (backup may be a different build).")
-        if not confirmed("Restore from backup anyway?"):
-            hint("Restore cancelled.")
+        warn("Antigravity 2.0 не пропатчен — откат пропущен (бэкап может быть от другой сборки).")
+        if not confirmed("Восстановить из бэкапа всё равно?"):
+            hint("Восстановление отменено.")
             return
 
     if is_locked(path):
-        err("Binary is locked — close the app first.")
+        err("Бинарь занят — сначала закройте приложение.")
         return
 
-    if not confirmed("Restore Manager from backup?"):
-        hint("Restore cancelled.")
+    if not confirmed("Восстановить Antigravity 2.0 из бэкапа?"):
+        hint("Восстановление отменено.")
         return
 
     hash_before = file_hash(path)
@@ -433,15 +433,15 @@ def do_restore_manager(path):
             atomic_replace_posix(path, bak_data, meta_source=bak)
         fix_posix_permissions(path)
     except Exception as e:
-        err(f"Restore error: {e}")
+        err(f"Ошибка восстановления: {e}")
         return
 
     hash_after = file_hash(path)
     resign_macos_bundle(path)
     resign_macos_binary(path)
     print()
-    panel_rows = [("Target", os.path.basename(path))]
+    panel_rows = [("Цель", os.path.basename(path))]
     if hash_before and hash_after and hash_before != hash_after:
-        panel_rows.append(("Before", f"{hash_before[:8]}...{hash_before[56:]}"))
-        panel_rows.append(("After", f"{hash_after[:8]}...{hash_after[56:]}"))
-    print_panel("RESTORE COMPLETE", panel_rows)
+        panel_rows.append(("До", f"{hash_before[:8]}...{hash_before[56:]}"))
+        panel_rows.append(("После", f"{hash_after[:8]}...{hash_after[56:]}"))
+    print_panel("ОТКАТ ЗАВЕРШЁН", panel_rows)

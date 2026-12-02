@@ -80,14 +80,14 @@ def apply_patches(content, ag_version=None):
     applied = new_content != content
 
     if applied:
-        detail = f"replaced {len(matches)} occurrences"
+        detail = f"заменено вхождений: {len(matches)}"
     elif already:
-        detail = "already patched"
+        detail = "уже пропатчен"
     else:
-        detail = "pattern not found"
+        detail = "паттерн не найден"
 
     results.append({
-        "Name": "isGoogleInternal -> true (auth)",
+        "Name": "isGoogleInternal -> true (авторизация)",
         "Applied": bool(applied or already),
         "Detail": detail,
     })
@@ -113,24 +113,24 @@ def warn_about_unsafe_backup(main_js_path, installed_version_str=None, current_c
                 backup_content = f.read()
             if len(backup_content.strip()) <= 512:
                 warnings.append(
-                    f"backup size is only {format_bytes(backup_size)} and it looks almost empty"
+                    f"размер бэкапа всего {format_bytes(backup_size)} — файл выглядит почти пустым"
                 )
         except Exception as e:
-            warn(f"Backup check error: {e}")
+            warn(f"Ошибка проверки бэкапа: {e}")
             return False, False
     elif backup_size < 4096 or (current_size > 0 and backup_size < current_size // 10):
         warnings.append(
-            f"backup is much smaller than expected "
-            f"({format_bytes(backup_size)} vs {format_bytes(current_size)})"
+            f"бэкап намного меньше ожидаемого "
+            f"({format_bytes(backup_size)} против {format_bytes(current_size)})"
         )
 
     if not warnings:
         return True, False
 
     for warning in warnings:
-        warn(f"Backup warning: {warning}")
-    warn("Restoring this backup may break Antigravity IDE.")
-    warn(f"Backup kept: {os.path.basename(backup_path)}")
+        warn(f"Предупреждение о бэкапе: {warning}")
+    warn("Восстановление такого бэкапа может повредить Antigravity IDE.")
+    warn(f"Бэкап сохранён: {os.path.basename(backup_path)}")
     return True, True
 
 
@@ -147,77 +147,77 @@ def do_patch(main_js_path, show_search_line=False):
     parsed_version = parse_version_safe(ver_str)
 
     if ver_status == VersionStatus.TOO_OLD:
-        err(f"Unsupported version: {ver_str}")
-        err(f"Minimum required: {MIN_AG_VERSION}")
-        hint("Please update Antigravity IDE and try again.")
-        if not confirmed("Proceed anyway?"):
+        err(f"Неподдерживаемая версия: {ver_str}")
+        err(f"Минимально требуемая: {MIN_AG_VERSION}")
+        hint("Обновите Antigravity IDE и попробуйте снова.")
+        if not confirmed("Продолжить всё равно?"):
             return
     elif ver_status == VersionStatus.NOT_FOUND:
-        source_hint = "registry key" if os.name == "nt" else "package metadata"
-        warn(f"Could not detect Antigravity IDE version ({source_hint} not found).")
-        if not confirmed("Proceed without version check?"):
+        source_hint = "ключ реестра" if os.name == "nt" else "метаданные пакета"
+        warn(f"Не удалось определить версию Antigravity IDE ({source_hint} не найден).")
+        if not confirmed("Продолжить без проверки версии?"):
             return
     elif ver_status == VersionStatus.PARSE_ERROR:
-        warn(f"Could not parse version string: {ver_str}")
-        if not confirmed("Proceed anyway?"):
+        warn(f"Не удалось разобрать строку версии: {ver_str}")
+        if not confirmed("Продолжить всё равно?"):
             return
 
     try:
         with open(main_js_path, "r", encoding="utf-8") as f:
             content = f.read()
     except Exception as e:
-        err(f"Read error: {e}")
+        err(f"Ошибка чтения: {e}")
         return
 
     current_is_patched = is_already_patched(content)
 
     if current_is_patched:
-        hint("File appears already patched.")
-        if not confirm_with_captcha("Apply main.js patches anyway?"):
+        hint("Файл уже выглядит пропатченным.")
+        if not confirm_with_captcha("Применить патч к main.js повторно?"):
             return
 
     # --- БЭКАП ---
     backup_path = main_js_path + ".bak"
 
     if not os.path.exists(backup_path) and not current_is_patched:
-        info("Creating backup...")
+        info("Создаём бэкап...")
         if sys.platform == "darwin":
             ensure_macos_writable(main_js_path)
         try:
             shutil.copy2(main_js_path, backup_path)
             fix_posix_permissions(backup_path)
             ok(
-                f"Backup: {os.path.basename(backup_path)} "
+                f"Бэкап: {os.path.basename(backup_path)} "
                 f"({format_bytes(file_size(backup_path))})"
             )
         except PermissionError as e:
             if sys.platform == "darwin":
-                warn("Permission denied, retrying after removing macOS flags...")
+                warn("Нет доступа, повторяем после снятия флагов macOS...")
                 ensure_macos_writable(main_js_path)
                 try:
                     shutil.copy2(main_js_path, backup_path)
                     fix_posix_permissions(backup_path)
                     ok(
-                        f"Backup: {os.path.basename(backup_path)} "
+                        f"Бэкап: {os.path.basename(backup_path)} "
                         f"({format_bytes(file_size(backup_path))})"
                     )
                 except Exception as e2:
-                    err(f"Backup error: {e2}")
+                    err(f"Ошибка создания бэкапа: {e2}")
                     return
             else:
-                err(f"Backup error: {e}")
+                err(f"Ошибка создания бэкапа: {e}")
                 return
         except Exception as e:
-            err(f"Backup error: {e}")
+            err(f"Ошибка создания бэкапа: {e}")
             return
     elif os.path.exists(backup_path):
-        hint("Backup already exists — skipping")
+        hint("Бэкап уже существует — пропускаем")
     elif current_is_patched:
-        warn("main.js is already patched — no backup needed")
+        warn("main.js уже пропатчен — бэкап не требуется")
 
     hash_before = file_hash(main_js_path)
 
-    info("Applying patches...")
+    info("Применяем патчи...")
     print()
 
     new_content, results = apply_patches(content, ag_version=parsed_version)
@@ -230,11 +230,11 @@ def do_patch(main_js_path, show_search_line=False):
     print()
 
     if new_content == content and current_is_patched:
-        ok("File is already patched — no changes needed.")
+        ok("Файл уже пропатчен — изменений не требуется.")
         return
 
     if applied == 0:
-        err("No patches applied.")
+        err("Патчи не применены.")
         handle_patch_failure()
         return
 
@@ -253,20 +253,20 @@ def do_patch(main_js_path, show_search_line=False):
         except PermissionError as e:
             if attempt == 0:
                 if sys.platform == "darwin":
-                    warn("Permission denied, retrying after removing macOS flags...")
+                    warn("Нет доступа, повторяем после снятия флагов macOS...")
                     ensure_macos_writable(main_js_path)
                     time.sleep(0.5)
                     continue
-                warn(f"Permission denied (file locked): {e}")
-                if confirmed("Would you like to automatically close running Antigravity processes and retry?"):
+                warn(f"Нет доступа на запись (файл занят): {e}")
+                if confirmed("Закрыть запущенные процессы Antigravity автоматически и повторить?"):
                     terminate_processes(["Antigravity", "Antigravity IDE", "antigravity", "antigravity-ide"])
                     time.sleep(1.5)
                     continue
-            err(f"Write error (Permission denied): {e}")
+            err(f"Ошибка записи (нет доступа): {e}")
             handle_patch_failure()
             return
         except Exception as e:
-            err(f"Write error: {e}")
+            err(f"Ошибка записи: {e}")
             handle_patch_failure()
             return
 
@@ -275,7 +275,7 @@ def do_patch(main_js_path, show_search_line=False):
         return
 
     # Очистка кэша скомпилированных JS файлов VS Code (CachedData / Code Cache)
-    info("Clearing IDE compile caches...")
+    info("Очищаем кэш компиляции IDE...")
     for c in _ide_cache_dirs():
         try:
             if os.path.isdir(c):
@@ -287,19 +287,19 @@ def do_patch(main_js_path, show_search_line=False):
     resign_macos_bundle(main_js_path)
 
     panel_rows = [
-        ("Target", os.path.basename(main_js_path)),
-        ("Patches", f"{applied}/{len(results)} applied"),
+        ("Цель", os.path.basename(main_js_path)),
+        ("Патчи", f"{applied}/{len(results)} применено"),
     ]
     if os.path.exists(backup_path):
         panel_rows.append(
-            ("Backup", f"{os.path.basename(backup_path)} ({format_bytes(file_size(backup_path))})")
+            ("Бэкап", f"{os.path.basename(backup_path)} ({format_bytes(file_size(backup_path))})")
         )
     if hash_before and hash_after:
-        panel_rows.append(("Before", f"{hash_before[:8]}...{hash_before[56:]}"))
-        panel_rows.append(("After", f"{hash_after[:8]}...{hash_after[56:]}"))
-    panel_rows.append(("Done", time.strftime("%H:%M:%S")))
-    print_panel("PATCH COMPLETE", panel_rows)
-    hint("Restart Antigravity IDE and sign in.")
+        panel_rows.append(("До", f"{hash_before[:8]}...{hash_before[56:]}"))
+        panel_rows.append(("После", f"{hash_after[:8]}...{hash_after[56:]}"))
+    panel_rows.append(("Время", time.strftime("%H:%M:%S")))
+    print_panel("ПАТЧ ЗАВЕРШЁН", panel_rows)
+    hint("Перезапустите Antigravity IDE и войдите в аккаунт.")
 
 
 def do_restore(main_js_path, show_search_line=False):
@@ -321,31 +321,31 @@ def do_restore(main_js_path, show_search_line=False):
     backup_path = main_js_path + ".bak"
 
     if not os.path.exists(backup_path):
-        err(f"Backup file not found: {backup_path}")
+        err(f"Файл бэкапа не найден: {backup_path}")
         return
     try:
         with open(backup_path, "r", encoding="utf-8") as f:
             data = f.read()
     except Exception as e:
-        err(f"Could not read backup: {e}")
+        err(f"Не удалось прочитать бэкап: {e}")
         return
 
     backup_size = file_size(backup_path)
     if backup_size <= 2048:
-        err("Backup looks too small — may be corrupted!")
-        if not confirmed("Restore anyway?"):
-            hint("Restore cancelled.")
+        err("Бэкап слишком мал — возможно, файл повреждён!")
+        if not confirmed("Восстановить всё равно?"):
+            hint("Восстановление отменено.")
             return
 
     if is_already_patched(data):
-        warn("Backup itself appears to be patched!")
-        if not confirmed("Restore this patched backup?"):
-            hint("Restore cancelled.")
+        warn("Сам бэкап уже выглядит пропатченным!")
+        if not confirmed("Восстановить этот пропатченный бэкап?"):
+            hint("Восстановление отменено.")
             return
 
-    restore_question = "Restore this backup anyway?" if backup_has_warnings else "Restore backup?"
+    restore_question = "Восстановить этот бэкап всё равно?" if backup_has_warnings else "Восстановить файл из бэкапа?"
     if not confirmed(restore_question):
-        hint("Restore cancelled.")
+        hint("Восстановление отменено.")
         return
 
     hash_before = file_hash(main_js_path)
@@ -362,15 +362,15 @@ def do_restore(main_js_path, show_search_line=False):
             atomic_replace_posix(main_js_path, data.encode("utf-8"), meta_source=backup_path)
     except Exception as e:
         if sys.platform == "darwin":
-            warn("Restore failed, retrying after removing macOS flags...")
+            warn("Восстановление не удалось, повторяем после снятия флагов macOS...")
             ensure_macos_writable(main_js_path)
             try:
                 atomic_replace_posix(main_js_path, data.encode("utf-8"), meta_source=backup_path)
             except Exception as e2:
-                err(f"Restore error: {e2}")
+                err(f"Ошибка восстановления: {e2}")
                 return
         else:
-            err(f"Restore error: {e}")
+            err(f"Ошибка восстановления: {e}")
             if os.path.exists(tmp_path):
                 try:
                     os.remove(tmp_path)
@@ -381,9 +381,9 @@ def do_restore(main_js_path, show_search_line=False):
     hash_after = file_hash(main_js_path)
     resign_macos_bundle(main_js_path)
 
-    panel_rows = [("Target", os.path.basename(main_js_path))]
+    panel_rows = [("Цель", os.path.basename(main_js_path))]
     if hash_before and hash_after and hash_before != hash_after:
-        panel_rows.append(("Before", f"{hash_before[:8]}...{hash_before[56:]}"))
-        panel_rows.append(("After", f"{hash_after[:8]}...{hash_after[56:]}"))
-    panel_rows.append(("Done", time.strftime("%H:%M:%S")))
-    print_panel("RESTORE COMPLETE", panel_rows)
+        panel_rows.append(("До", f"{hash_before[:8]}...{hash_before[56:]}"))
+        panel_rows.append(("После", f"{hash_after[:8]}...{hash_after[56:]}"))
+    panel_rows.append(("Время", time.strftime("%H:%M:%S")))
+    print_panel("ОТКАТ ЗАВЕРШЁН", panel_rows)

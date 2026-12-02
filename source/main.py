@@ -10,7 +10,7 @@ from patcher.utils.update import ISSUES_URL
 def _print_help():
     script_name = os.path.basename(sys.argv[0]) or "main.py"
     cmd = script_name if getattr(sys, "frozen", False) else f"python3 {script_name}"
-    print(f"{APP_NAME} v{VERSION} — Google Antigravity & Gemini Unlock")
+    print(f"{APP_NAME} v{VERSION} — снятие региональных ограничений Google Antigravity и Gemini")
     print()
     print("Использование:")
     print(f"  {cmd} [параметры] [путь_к_цели]")

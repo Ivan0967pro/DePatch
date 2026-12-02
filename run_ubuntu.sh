@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Open AG Patcher launcher for Ubuntu / Debian (handles PEP 668 cleanly)
+# DePatch — лаунчер для Ubuntu / Debian (корректно обходит PEP 668)
 
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 while [ -L "$SCRIPT_PATH" ]; do
@@ -14,13 +14,13 @@ SRC_DIR="$ROOT_DIR/source"
 VENV_DIR="$SRC_DIR/.venv"
 
 if [ ! -f "$SRC_DIR/main.py" ]; then
-    echo "[!] Error: $SRC_DIR/main.py not found." >&2
+    echo "[!] Ошибка: файл $SRC_DIR/main.py не найден." >&2
     exit 1
 fi
 
 if ! command -v python3 >/dev/null 2>&1; then
-    echo "[!] python3 is not installed." >&2
-    echo "[i] Install it on Ubuntu/Debian with:" >&2
+    echo "[!] python3 не установлен." >&2
+    echo "[i] Установите его в Ubuntu/Debian командой:" >&2
     echo "    sudo apt update && sudo apt install -y python3 python3-venv python3-packaging" >&2
     exit 1
 fi

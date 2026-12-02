@@ -55,7 +55,7 @@ class Gate:
             return ("patched", patched_offsets)
         unpatched_offsets = [m.start() + self.offset for m in self.sig.finditer(data)]
         if not unpatched_offsets:
-            raise LookupError("gate signature not found (unsupported version?)")
+            raise LookupError("сигнатура гейта не найдена (возможно, неподдерживаемая версия)")
         return ("unpatched", unpatched_offsets)
 
     def resolve(self, data):
@@ -225,9 +225,9 @@ def _make_backup(path):
     if os.path.exists(bak):
         if filecmp.cmp(path, bak, shallow=False):
             return  # бэкап уже соответствует этому билду
-        info(f"Backup is stale (app updated) — refreshing {os.path.basename(path)}{BAK_EXT}")
+        info(f"Бэкап устарел (приложение обновилось) — обновляем {os.path.basename(path)}{BAK_EXT}")
     else:
-        info(f"Creating backup -> {os.path.basename(path)}{BAK_EXT}")
+        info(f"Создаём бэкап -> {os.path.basename(path)}{BAK_EXT}")
 
     if sys.platform == "darwin":
         ensure_macos_writable(path)
@@ -241,14 +241,14 @@ def _make_backup(path):
             and e.errno in (errno.EPERM, errno.EACCES)
         )
         if need_retry:
-            warn("Backup blocked by macOS flags, retrying after removing flags...")
+            warn("Запись бэкапа заблокирована флагами macOS, повторяем после снятия флагов...")
             ensure_macos_writable(path)
             shutil.copy2(path, bak)
         else:
             raise
 
     fix_posix_permissions(bak)
-    ok(f"Backup: {os.path.basename(bak)} ({format_bytes(file_size(bak))})")
+    ok(f"Бэкап: {os.path.basename(bak)} ({format_bytes(file_size(bak))})")
 
 
 def _copy_to_user_bin(path):
@@ -258,7 +258,7 @@ def _copy_to_user_bin(path):
     dest_path = os.path.join(dest_dir, "agy")
     if os.path.abspath(path) == os.path.abspath(dest_path):
         return
-    info(f"Storing file in user system folder -> {dest_path}")
+    info(f"Копируем файл в пользовательскую папку -> {dest_path}")
     try:
         os.makedirs(dest_dir, exist_ok=True)
         if os.path.exists(dest_path):
@@ -270,9 +270,9 @@ def _copy_to_user_bin(path):
         os.chmod(dest_path, 0o755)
         fix_posix_permissions(dest_dir)
         fix_posix_permissions(dest_path)
-        ok(f"File successfully copied to: {dest_path}")
+        ok(f"Файл успешно скопирован: {dest_path}")
     except Exception as e:
-        warn(f"Could not copy file to {dest_path}: {e}")
+        warn(f"Не удалось скопировать файл в {dest_path}: {e}")
 
 
 def do_patch_agy(path):
@@ -285,8 +285,8 @@ def do_patch_agy(path):
         return
 
     hash_before = file_hash(path)
-    info(f"Target: {color(path, COLOR_CYAN)}")
-    hint(f"Size: {color(format_bytes(file_size(path)), COLOR_CYAN)}")
+    info(f"Цель: {color(path, COLOR_CYAN)}")
+    hint(f"Размер: {color(format_bytes(file_size(path)), COLOR_CYAN)}")
     print()
 
     write_success = False
@@ -294,13 +294,13 @@ def do_patch_agy(path):
     for attempt in range(2):
         if is_locked(path):
             if attempt == 0:
-                warn("Binary is locked (Antigravity CLI is running).")
-                if confirmed("Would you like to automatically close running agy processes and retry?"):
+                warn("Бинарь занят (Antigravity CLI сейчас запущен).")
+                if confirmed("Закрыть запущенные процессы agy автоматически и повторить?"):
                     terminate_processes(["agy"])
                     import time
                     time.sleep(1.5)
                     continue
-            err("File is locked — close Antigravity CLI first.")
+            err("Файл заблокирован — сначала закройте Antigravity CLI.")
             return
 
         # Сканируем в mmap/bytes, закрываем ДО записи
@@ -321,8 +321,8 @@ def do_patch_agy(path):
                             for off in offsets:
                                 patches.append((off, g))
                 if all_patched:
-                    hint("agy already patched (all gates).")
-                    if not confirm_with_captcha("Apply patch anyway?"):
+                    hint("agy уже пропатчен (все сигнатуры применены).")
+                    if not confirm_with_captcha("Применить патч повторно?"):
                         return
                     # re-patch: перезаписываем все гейты
                     patches = []
@@ -331,7 +331,7 @@ def do_patch_agy(path):
                             for off in offsets:
                                 patches.append((off, g))
         except OSError as e:
-            err(f"Read error: {e}")
+            err(f"Ошибка чтения: {e}")
             return
 
         if not patches:
@@ -340,13 +340,13 @@ def do_patch_agy(path):
         try:
             _make_backup(path)
         except (PermissionError, OSError) as e:
-            err(f"Backup error: {e}")
+            err(f"Ошибка создания бэкапа: {e}")
             if sys.platform == "darwin":
-                hint("macOS blocked writing (Errno 1 Operation not permitted).")
-                hint("Close Antigravity, then re-run the patcher with sudo:")
-                hint("  sudo python main.py   (or sudo ./Open_AG_Patcher)")
+                hint("macOS заблокировала запись (Errno 1 Operation not permitted).")
+                hint("Закройте Antigravity и перезапустите DePatch через sudo:")
+                hint("  sudo python3 main.py   (или sudo ./DePatch_macOS)")
             else:
-                hint("No write access — re-run as admin/root and close agy first.")
+                hint("Нет прав на запись — запустите от имени администратора/root и закройте agy.")
             handle_patch_failure()
             return
 
@@ -371,34 +371,34 @@ def do_patch_agy(path):
         except PermissionError as e:
             if attempt == 0:
                 if sys.platform == "darwin":
-                    warn(f"Write blocked by macOS (flags/owner): {e}")
+                    warn(f"Запись заблокирована macOS (флаги/владелец): {e}")
                     ensure_macos_writable(path)
                     import time
                     time.sleep(0.5)
                     continue
-                warn(f"Permission denied (file locked): {e}")
-                if confirmed("Would you like to automatically close running agy processes and retry?"):
+                warn(f"Нет доступа на запись (файл занят): {e}")
+                if confirmed("Закрыть запущенные процессы agy автоматически и повторить?"):
                     terminate_processes(["agy"])
                     import time
                     time.sleep(1.5)
                     continue
-            err(f"Write error (Permission denied): {e}")
+            err(f"Ошибка записи (нет доступа): {e}")
             if sys.platform == "darwin":
-                hint("Close Antigravity and re-run with sudo: sudo python main.py")
+                hint("Закройте Antigravity и запустите с sudo: sudo ./DePatch_macOS")
             handle_patch_failure()
             return
         except OSError as e:
             if e.errno in (errno.EPERM, errno.EACCES) and attempt == 0 and sys.platform == "darwin":
-                warn(f"Write blocked by macOS (flags/owner): {e}")
+                warn(f"Запись заблокирована macOS (флаги/владелец): {e}")
                 ensure_macos_writable(path)
                 import time
                 time.sleep(0.5)
                 continue
-            err(f"Write error: {e}")
+            err(f"Ошибка записи: {e}")
             handle_patch_failure()
             return
         except Exception as e:
-            err(f"Write error: {e}")
+            err(f"Ошибка записи: {e}")
             handle_patch_failure()
             return
 
@@ -412,45 +412,45 @@ def do_patch_agy(path):
     if os.name == "posix":
         _copy_to_user_bin(path)
     print()
-    step("Patch agy binary", True, f"{len(patches)} gate(s)")
+    step("Патч бинаря agy", True, f"сигнатур: {len(patches)}")
     print()
     panel_rows = [
-        ("Target", os.path.basename(path)),
+        ("Цель", os.path.basename(path)),
     ]
     for off, g in patches:
-        panel_rows.append(("Gate", f"{g.desc} @ 0x{off:x}"))
+        panel_rows.append(("Сигнатура", f"{g.desc} @ 0x{off:x}"))
     if hash_before and hash_after:
-        panel_rows.append(("Before", f"{hash_before[:8]}...{hash_before[56:]}"))
-        panel_rows.append(("After", f"{hash_after[:8]}...{hash_after[56:]}"))
-    print_panel("PATCH COMPLETE", panel_rows)
-    hint("Restart Antigravity CLI for the change to take effect.")
+        panel_rows.append(("До", f"{hash_before[:8]}...{hash_before[56:]}"))
+        panel_rows.append(("После", f"{hash_after[:8]}...{hash_after[56:]}"))
+    print_panel("ПАТЧ ЗАВЕРШЁН", panel_rows)
+    hint("Перезапустите Antigravity CLI, чтобы изменения вступили в силу.")
 
 
 def do_restore_agy(path):
     from patcher.cli import confirmed
 
     if not os.path.isfile(path):
-        err(f"Target is not a file: {path}")
+        err(f"Цель не является файлом: {path}")
         return
 
     bak = path + BAK_EXT
     if not os.path.exists(bak):
-        warn(f"No backup for {os.path.basename(path)} (nothing to restore).")
+        warn(f"Нет бэкапа для {os.path.basename(path)} (восстанавливать нечего).")
         return
 
     status, _ = get_status(path)
     if status != "patched":
-        warn("agy is not patched — skipping restore (backup may be a different build).")
-        if not confirmed("Restore from backup anyway?"):
-            hint("Restore cancelled.")
+        warn("agy не пропатчен — откат пропущен (бэкап может быть от другой сборки).")
+        if not confirmed("Восстановить из бэкапа всё равно?"):
+            hint("Восстановление отменено.")
             return
 
     if is_locked(path):
-        err("Binary is locked — close Antigravity CLI first.")
+        err("Бинарь занят — сначала закройте Antigravity CLI.")
         return
 
-    if not confirmed("Restore agy from backup?"):
-        hint("Restore cancelled.")
+    if not confirmed("Восстановить agy из бэкапа?"):
+        hint("Восстановление отменено.")
         return
 
     hash_before = file_hash(path)
@@ -463,7 +463,7 @@ def do_restore_agy(path):
             atomic_replace_posix(path, bak_data, meta_source=bak)
         fix_posix_permissions(path)
     except Exception as e:
-        err(f"Restore error: {e}")
+        err(f"Ошибка восстановления: {e}")
         return
 
     hash_after = file_hash(path)
@@ -472,8 +472,8 @@ def do_restore_agy(path):
     if os.name == "posix":
         _copy_to_user_bin(path)
     print()
-    panel_rows = [("Target", os.path.basename(path))]
+    panel_rows = [("Цель", os.path.basename(path))]
     if hash_before and hash_after and hash_before != hash_after:
-        panel_rows.append(("Before", f"{hash_before[:8]}...{hash_before[56:]}"))
-        panel_rows.append(("After", f"{hash_after[:8]}...{hash_after[56:]}"))
-    print_panel("RESTORE COMPLETE", panel_rows)
+        panel_rows.append(("До", f"{hash_before[:8]}...{hash_before[56:]}"))
+        panel_rows.append(("После", f"{hash_after[:8]}...{hash_after[56:]}"))
+    print_panel("ОТКАТ ЗАВЕРШЁН", panel_rows)

@@ -38,12 +38,12 @@ from patcher.utils.update import (
     check_for_updates,
     print_update_status_notice,
 )
-from patcher.ide.discovery import find_install_root, find_main_js, get_ag_version, resolve_target_path
-from patcher.ide.patcher import is_already_patched, do_patch, do_restore
-from patcher.agy.discovery import find_agy_binary, resolve_agy_path
-from patcher.agy.patcher import is_already_patched as is_agy_patched, do_patch_agy, do_restore_agy
-from patcher.manager.discovery import find_manager_binary, resolve_manager_path, get_antigravity_version
-from patcher.manager.patcher import is_already_patched as is_mgr_patched, do_patch_manager, do_restore_manager
+from patcher.ide.discovery import find_main_js, resolve_target_path
+from patcher.ide.patcher import do_patch, do_restore
+from patcher.agy.discovery import resolve_agy_path
+from patcher.agy.patcher import do_patch_agy, do_restore_agy
+from patcher.manager.discovery import resolve_manager_path
+from patcher.manager.patcher import do_patch_manager, do_restore_manager
 from patcher.vscode.discovery import (
     find_extension_js,
     resolve_extension_path,
@@ -51,7 +51,6 @@ from patcher.vscode.discovery import (
     describe_gemini_binary_path,
 )
 from patcher.vscode.patcher import (
-    is_already_patched as is_vscode_patched,
     do_patch_vscode,
     do_restore_vscode,
 )
@@ -126,7 +125,7 @@ def _read_console_line(prompt):
 
 def prompt_yn(question):
     question = question.rstrip()
-    prompt = f"  [?] {question} ({color('y', COLOR_GREEN)}/{color('n', COLOR_RED)}): "
+    prompt = f"  [?] {question} ({color('д', COLOR_GREEN)}/{color('н', COLOR_RED)}): "
     return _read_console_line(prompt).strip().lower()
 
 
@@ -176,6 +175,8 @@ def _status_ru(status):
         return "пропатчен", COLOR_GREEN
     if status == "unpatched":
         return "требуется патч", COLOR_YELLOW
+    if status == "locked":
+        return "файл занят", COLOR_YELLOW
     if status == "not_found":
         return "не найден", COLOR_DIM
     return "неизвестно", COLOR_RED

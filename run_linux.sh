@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Universal Linux launcher for Open AG Patcher (Ubuntu, Debian, Fedora, Arch, openSUSE)
+# Универсальный лаунчер DePatch для Linux (Ubuntu, Debian, Fedora, Arch, openSUSE)
 
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 while [ -L "$SCRIPT_PATH" ]; do
@@ -14,7 +14,7 @@ SRC_DIR="$ROOT_DIR/source"
 VENV_DIR="$SRC_DIR/.venv"
 
 print_distro_hint() {
-    echo "[i] Install Python 3 + packaging/venv for your distribution:" >&2
+    echo "[i] Установите Python 3 и модуль packaging/venv для вашего дистрибутива:" >&2
     if command -v apt-get >/dev/null 2>&1; then
         echo "    sudo apt update && sudo apt install -y python3 python3-venv python3-packaging" >&2
     elif command -v dnf >/dev/null 2>&1; then
@@ -24,17 +24,17 @@ print_distro_hint() {
     elif command -v zypper >/dev/null 2>&1; then
         echo "    sudo zypper install -y python3 python3-packaging" >&2
     else
-        echo "    Install python3 and the 'packaging' Python module." >&2
+        echo "    Установите python3 и модуль Python 'packaging'." >&2
     fi
 }
 
 if [ ! -f "$SRC_DIR/main.py" ]; then
-    echo "[!] Error: $SRC_DIR/main.py not found." >&2
+    echo "[!] Ошибка: файл $SRC_DIR/main.py не найден." >&2
     exit 1
 fi
 
 if ! command -v python3 >/dev/null 2>&1; then
-    echo "[!] python3 is not installed." >&2
+    echo "[!] python3 не установлен." >&2
     print_distro_hint
     exit 1
 fi

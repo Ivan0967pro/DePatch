@@ -14,15 +14,16 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from patcher import constants
-from patcher.utils import atomic, console, version as ver_utils
+from patcher.utils import atomic, console, update as update_utils, version as ver_utils
 from patcher.ide import discovery as ide_discovery
 from patcher.ide import patcher as ide_patcher
 from patcher.agy import patcher as agy_patcher
 from patcher.manager import patcher as mgr_patcher
 from patcher.vscode import discovery as vs_discovery
 from patcher.vscode import patcher as vs_patcher
-from patcher.core import engine
+from patcher.core import engine, guard
 from patcher.web import server as web_server
+from unittest import mock
 
 
 class DummyGate:
@@ -35,7 +36,7 @@ class DummyGate:
 class TestConstantsAndAtomic(unittest.TestCase):
     def test_versions(self):
         self.assertEqual(constants.APP_NAME, "DePatch")
-        self.assertEqual(constants.VERSION, "2.0.0")
+        self.assertEqual(constants.VERSION, "2.0.1")
         self.assertEqual(constants.MIN_AG_VERSION, "2.5.5")
         self.assertEqual(constants.MIN_ANTIGRAVITY_VERSION, "2.15.0")
 
@@ -191,7 +192,10 @@ class TestEngineAndWebUI(unittest.TestCase):
             # Without token -> 403
             with self.assertRaises(urllib.error.HTTPError) as ctx:
                 urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=5)
-            self.assertEqual(ctx.exception.code, 403)
+            try:
+                self.assertEqual(ctx.exception.code, 403)
+            finally:
+                ctx.exception.close()
 
             # With token -> 200 JSON with Antigravity 2.0 first
             req = urllib.request.Request(
@@ -225,6 +229,40 @@ class TestLauncherScriptsLineEndings(unittest.TestCase):
             raw = script.read_bytes()
             self.assertTrue(raw.startswith(b"#!/usr/bin/env bash\n"), f"Bad shebang in {script}")
             self.assertNotIn(b"\r\n", raw, f"CRLF found in POSIX script: {script}")
+
+
+class TestUpdateGuardAndLocalization(unittest.TestCase):
+    def test_windows_task_xml_elevated_and_no_timeout(self):
+        xml = guard._build_windows_task_xml([r"C:\Program Files\DePatch\DePatch.exe", "--guard"])
+        self.assertIn("<RunLevel>HighestAvailable</RunLevel>", xml)
+        self.assertIn("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", xml)
+        self.assertIn("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>", xml)
+        self.assertIn("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>", xml)
+        self.assertIn("<Command>C:\\Program Files\\DePatch\\DePatch.exe</Command>", xml)
+        self.assertIn("<Arguments>--guard</Arguments>", xml)
+
+    def test_guard_loop_uses_stat_without_rescanning_unchanged_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = Path(tmp) / "target.bin"
+            sample.write_bytes(b"abc123")
+            with (
+                mock.patch.object(guard, "resolve_watch_paths", return_value=[str(sample)]),
+                mock.patch.object(guard, "run_guard_once") as mock_once,
+                mock.patch.object(guard, "append_guard_log"),
+                mock.patch.object(guard, "_write_guard_pid"),
+                mock.patch.object(guard, "_clear_guard_pid"),
+                mock.patch.object(guard.time, "sleep"),
+            ):
+                guard.run_guard_loop(interval=1, max_iterations=3)
+                # Должен отработать только один стартовый прогон, без повторного скана при неизменных файлах
+                self.assertEqual(mock_once.call_count, 1)
+
+    def test_update_module_uses_depatch_branding(self):
+        src = (SRC_DIR / "patcher" / "utils" / "update.py").read_text(encoding="utf-8")
+        self.assertIn("DePatch/{VERSION}", src)
+        self.assertNotIn("OpenAGPatcher", src)
+        self.assertNotIn("Open Antigravity Patcher", src)
+        self.assertEqual(update_utils._parse_version("v2.0.1"), (2, 0, 1))
 
 
 if __name__ == "__main__":

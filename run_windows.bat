@@ -8,7 +8,7 @@ set "VENV_DIR=%SRC_DIR%\.venv"
 set "VENV_PY=%VENV_DIR%\Scripts\python.exe"
 
 if not exist "%SRC_DIR%\main.py" (
-    echo [!] Error: source\main.py not found next to this script.
+    echo [!] Ошибка: файл source\main.py не найден рядом со скриптом.
     pause
     exit /b 1
 )
@@ -34,9 +34,9 @@ if not defined SYS_PY (
     )
 )
 if not defined SYS_PY (
-    echo [!] Python 3 was not found in PATH.
-    echo [i] Download Python 3 from https://www.python.org/downloads/
-    echo     and check "Add python.exe to PATH" during installation.
+    echo [!] Python 3 не найден в PATH.
+    echo [i] Скачайте Python 3 с https://www.python.org/downloads/
+    echo     и отметьте галочку "Add python.exe to PATH" при установке.
     pause
     exit /b 1
 )
@@ -49,7 +49,7 @@ goto :done
 :done
 if not "%RC%"=="0" (
     echo.
-    echo [!] Open AG Patcher exited with code %RC%.
+    echo [!] DePatch завершился с кодом %RC%.
     pause
 )
 exit /b %RC%

@@ -31,15 +31,15 @@ def confirm_with_captcha(message):
     # patcher modules, while cli.py imports those same modules.
     from patcher.cli import _read_console_line
 
-    warn("Warning: this file appears to be already patched.")
-    warn("Re-patching is most likely unnecessary and may cause issues.")
-    warn("If you are sure, solve the CAPTCHA below to proceed.")
-    hint("Leave the answer empty and press Enter to return to the main menu.")
+    warn("Внимание: этот файл, похоже, уже пропатчен.")
+    warn("Повторное применение обычно не требуется и может привести к ошибкам.")
+    warn("Если вы уверены, решите пример ниже для продолжения.")
+    hint("Оставьте ответ пустым и нажмите Enter, чтобы вернуться в главное меню.")
 
     while True:
         question, expected = generate_math_captcha()
         print(f"  [?] {message}")
-        prompt = f"        {question} ({color('answer', COLOR_CYAN)}): "
+        prompt = f"        {question} ({color('ответ', COLOR_CYAN)}): "
 
         try:
             raw = _read_console_line(prompt).strip()
@@ -52,4 +52,4 @@ def confirm_with_captcha(message):
         if raw == expected:
             return True
 
-        warn("Incorrect answer. Try again with a new CAPTCHA.")
+        warn("Неверный ответ. Попробуйте решить новый пример.")

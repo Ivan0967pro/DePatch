@@ -1,14 +1,19 @@
 import os
 import sys
 import time
+import signal
+import tempfile
 import subprocess
+from xml.sax.saxutils import escape as _xml_escape
 
 from patcher.core.engine import (
     get_state_dir,
     discover_all,
+    resolve_watch_paths,
     patch_target,
     load_config,
 )
+from patcher.utils.admin import is_admin
 from patcher.utils.file import fix_posix_permissions, get_posix_invoking_user_home
 
 WINDOWS_TASK_NAME = "DePatchUpdateGuard"
@@ -18,6 +23,104 @@ MACOS_LABEL = "com.ivan0967pro.depatch.guard"
 
 def _log_path():
     return os.path.join(get_state_dir(), "guard.log")
+
+
+def _pid_path():
+    return os.path.join(get_state_dir(), "guard.pid")
+
+
+def _write_guard_pid(pid=None):
+    p = _pid_path()
+    try:
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid() if pid is None else pid))
+        fix_posix_permissions(p)
+    except OSError:
+        pass
+
+
+def _read_guard_pid():
+    p = _pid_path()
+    if not os.path.isfile(p):
+        return None
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            raw = f.read().strip()
+        return int(raw) if raw.isdigit() else None
+    except OSError:
+        return None
+
+
+def _clear_guard_pid(expected_pid=None):
+    p = _pid_path()
+    if not os.path.isfile(p):
+        return
+    if expected_pid is not None:
+        cur = _read_guard_pid()
+        if cur is not None and cur != expected_pid:
+            return
+    try:
+        os.remove(p)
+    except OSError:
+        pass
+
+
+def _is_guard_process(pid):
+    """Проверяет, что указанный PID принадлежит именно процессу DePatch/Python Update Guard."""
+    if not pid or pid <= 1 or pid == os.getpid():
+        return False
+    if os.name == "nt":
+        try:
+            r = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=8,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            )
+            out = (r.stdout or "").lower()
+            return str(pid) in out and ("depatch" in out or "python" in out)
+        except Exception:
+            return False
+
+    proc_cmd = f"/proc/{pid}/cmdline"
+    if os.path.isfile(proc_cmd):
+        try:
+            with open(proc_cmd, "rb") as f:
+                raw = f.read().decode("utf-8", errors="ignore")
+            return "--guard" in raw
+        except OSError:
+            return False
+
+    try:
+        r = subprocess.run(["ps", "-p", str(pid), "-o", "args="], capture_output=True, text=True, timeout=5)
+        return r.returncode == 0 and "--guard" in (r.stdout or "")
+    except Exception:
+        return False
+
+
+def _stop_running_guard():
+    """Останавливает ранее запущенный фоновый процесс Update Guard по guard.pid."""
+    pid = _read_guard_pid()
+    stopped = False
+    if pid and _is_guard_process(pid):
+        try:
+            if os.name == "nt":
+                r = subprocess.run(
+                    ["taskkill", "/F", "/PID", str(pid)],
+                    capture_output=True,
+                    timeout=8,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                )
+                stopped = r.returncode == 0
+            else:
+                os.kill(pid, signal.SIGTERM)
+                stopped = True
+        except Exception:
+            pass
+    _clear_guard_pid()
+    return stopped
 
 
 def append_guard_log(message):
@@ -51,7 +154,7 @@ def read_guard_logs(limit=60):
 
 
 def _guard_launch_command():
-    """Returns argv list to run DePatch in silent --guard background mode."""
+    """Возвращает argv-список для тихого запуска DePatch в фоне (--guard)."""
     if getattr(sys, "frozen", False):
         return [os.path.abspath(sys.executable), "--guard"]
     main_py = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "main.py"))
@@ -63,8 +166,51 @@ def _guard_launch_command():
     return [py, main_py, "--guard"]
 
 
+def _build_windows_task_xml(cmd):
+    """Формирует XML-задачу Планировщика Windows с запуском HighestAvailable без UAC-запросов."""
+    exe = _xml_escape(cmd[0])
+    args_list = [f'"{a}"' if (" " in a or "\t" in a) else a for a in cmd[1:]]
+    args = _xml_escape(" ".join(args_list))
+    return (
+        '<?xml version="1.0" encoding="UTF-16"?>\r\n'
+        '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\r\n'
+        '  <RegistrationInfo>\r\n'
+        '    <Description>DePatch Update Guard — авто-защита от обновлений Google Antigravity</Description>\r\n'
+        '  </RegistrationInfo>\r\n'
+        '  <Triggers>\r\n'
+        '    <LogonTrigger>\r\n'
+        '      <Enabled>true</Enabled>\r\n'
+        '    </LogonTrigger>\r\n'
+        '  </Triggers>\r\n'
+        '  <Principals>\r\n'
+        '    <Principal id="Author">\r\n'
+        '      <LogonType>InteractiveToken</LogonType>\r\n'
+        '      <RunLevel>HighestAvailable</RunLevel>\r\n'
+        '    </Principal>\r\n'
+        '  </Principals>\r\n'
+        '  <Settings>\r\n'
+        '    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n'
+        '    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n'
+        '    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n'
+        '    <AllowHardTerminate>true</AllowHardTerminate>\r\n'
+        '    <StartWhenAvailable>true</StartWhenAvailable>\r\n'
+        '    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n'
+        '    <Enabled>true</Enabled>\r\n'
+        '    <Hidden>true</Hidden>\r\n'
+        '    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n'
+        '  </Settings>\r\n'
+        '  <Actions Context="Author">\r\n'
+        '    <Exec>\r\n'
+        f'      <Command>{exe}</Command>\r\n'
+        f'      <Arguments>{args}</Arguments>\r\n'
+        '    </Exec>\r\n'
+        '  </Actions>\r\n'
+        '</Task>\r\n'
+    )
+
+
 def run_guard_once(auto_close=False):
-    """Scans all Antigravity targets and automatically re-patches any target reset by an update."""
+    """Сканирует все цели Antigravity и автоматически восстанавливает патч после обновлений."""
     targets = discover_all()
     repatched = []
     errors = []
@@ -106,42 +252,40 @@ def _stat_fingerprint(paths):
     return fp
 
 
-def run_guard_loop(interval=None):
-    """Low-overhead background watcher that survives Antigravity updates automatically."""
+def run_guard_loop(interval=None, max_iterations=None):
+    """Лёгкий фоновый сторож: отслеживает изменения через os.stat() без повторного сканирования бинарей."""
     if interval is None:
         interval = max(5, int(load_config().get("guard_interval_sec", 15)))
 
-    append_guard_log(f"DePatch Update Guard запущен (интервал проверки: {interval} сек).")
-    run_guard_once(auto_close=False)
+    my_pid = os.getpid()
+    _write_guard_pid(my_pid)
+    append_guard_log(f"DePatch Update Guard запущен (PID {my_pid}, интервал проверки: {interval} сек).")
 
-    last_fp = {}
-    while True:
-        try:
-            targets = discover_all()
-            watch_paths = []
-            for t in targets:
-                if t.get("path"):
-                    watch_paths.append(t["path"])
-                extra = t.get("extra") or {}
-                if extra.get("agy_path"):
-                    watch_paths.append(extra["agy_path"])
+    try:
+        run_guard_once(auto_close=False)
+        last_fp = _stat_fingerprint(resolve_watch_paths())
+        iterations = 0
 
-            cur_fp = _stat_fingerprint(watch_paths)
-            needs_check = (last_fp and cur_fp != last_fp) or any(
-                t["found"] and t["status"] == "unpatched" for t in targets
-            )
-            if needs_check:
-                # Даём установщику обновления 2 секунды закончить запись файлов
-                time.sleep(2)
-                run_guard_once(auto_close=False)
-                cur_fp = _stat_fingerprint(watch_paths)
-            last_fp = cur_fp
-        except KeyboardInterrupt:
-            append_guard_log("DePatch Update Guard остановлен пользователем.")
-            break
-        except Exception as e:
-            append_guard_log(f"Ошибка в цикле Update Guard: {e}")
-        time.sleep(interval)
+        while max_iterations is None or iterations < max_iterations:
+            time.sleep(interval)
+            iterations += 1
+            try:
+                cur_fp = _stat_fingerprint(resolve_watch_paths())
+                if cur_fp != last_fp:
+                    # Даём установщику обновления 2 секунды закончить запись файлов
+                    time.sleep(2)
+                    run_guard_once(auto_close=False)
+                    cur_fp = _stat_fingerprint(resolve_watch_paths())
+                last_fp = cur_fp
+            except KeyboardInterrupt:
+                append_guard_log("DePatch Update Guard остановлен пользователем.")
+                break
+            except Exception as e:
+                append_guard_log(f"Ошибка в цикле Update Guard: {e}")
+    except KeyboardInterrupt:
+        append_guard_log("DePatch Update Guard остановлен пользователем.")
+    finally:
+        _clear_guard_pid(expected_pid=my_pid)
 
 
 def _real_home():
@@ -162,7 +306,7 @@ def _windows_startup_vbs():
 
 
 def get_autostart_status():
-    """Checks whether Update Guard autostart is enabled on the current OS."""
+    """Проверяет, включена ли авто-защита Update Guard в текущей ОС."""
     if os.name == "nt":
         vbs = _windows_startup_vbs()
         has_vbs = bool(vbs and os.path.isfile(vbs))
@@ -170,13 +314,19 @@ def get_autostart_status():
         try:
             r = subprocess.run(
                 ["schtasks", "/Query", "/TN", WINDOWS_TASK_NAME],
-                capture_output=True, text=True, timeout=8,
+                capture_output=True,
+                timeout=8,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
             )
             has_task = r.returncode == 0
         except Exception:
             pass
         enabled = has_task or has_vbs
-        method = "Windows Task Scheduler" if has_task else ("Папка автозагрузки Windows" if has_vbs else "не настроено")
+        method = (
+            "Планировщик задач Windows (без UAC)"
+            if has_task
+            else ("Папка автозагрузки Windows" if has_vbs else "не настроено")
+        )
         return {"enabled": enabled, "platform": "windows", "method": method}
 
     home = _real_home()
@@ -195,28 +345,79 @@ def get_autostart_status():
 
 
 def install_autostart():
-    """Installs background Update Guard autostart for Windows, Ubuntu/Linux, or macOS."""
+    """Включает фоновую авто-защиту Update Guard для Windows, Ubuntu/Linux или macOS."""
     cmd = _guard_launch_command()
 
     if os.name == "nt":
+        _stop_running_guard()
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+        # Если есть права администратора (включая --uac-admin exe) — ставим задачу в Планировщик Windows
+        # с RunLevel=HighestAvailable, чтобы сторож тихо стартовал при входе без запросов UAC.
+        if is_admin():
+            tmp_xml = ""
+            try:
+                xml_body = _build_windows_task_xml(cmd)
+                fd, tmp_xml = tempfile.mkstemp(prefix="depatch_task_", suffix=".xml")
+                with os.fdopen(fd, "w", encoding="utf-16") as f:
+                    f.write(xml_body)
+                r = subprocess.run(
+                    ["schtasks", "/Create", "/F", "/TN", WINDOWS_TASK_NAME, "/XML", tmp_xml],
+                    capture_output=True,
+                    timeout=12,
+                    creationflags=no_win,
+                )
+                if r.returncode == 0:
+                    vbs = _windows_startup_vbs()
+                    if vbs and os.path.isfile(vbs):
+                        try:
+                            os.remove(vbs)
+                        except OSError:
+                            pass
+                    run_r = subprocess.run(
+                        ["schtasks", "/Run", "/TN", WINDOWS_TASK_NAME],
+                        capture_output=True,
+                        timeout=8,
+                        creationflags=no_win,
+                    )
+                    if run_r.returncode != 0:
+                        subprocess.Popen(
+                            cmd,
+                            creationflags=no_win,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                    append_guard_log("Установлена авто-защита от обновлений (Планировщик задач Windows).")
+                    return {
+                        "ok": True,
+                        "message": "Авто-защита включена (Планировщик задач Windows, тихий запуск без UAC).",
+                    }
+            except Exception:
+                pass
+            finally:
+                if tmp_xml and os.path.isfile(tmp_xml):
+                    try:
+                        os.remove(tmp_xml)
+                    except OSError:
+                        pass
+
+        # Запасной вариант без прав администратора: папка автозагрузки (.vbs)
         quoted = " ".join(f'"{c}"' for c in cmd)
         vbs = _windows_startup_vbs()
         try:
             os.makedirs(os.path.dirname(vbs), exist_ok=True)
-            # Silent VBS launcher runs DePatch --guard with zero console window
             vbs_cmd = quoted.replace('"', '""')
             vbs_body = f'CreateObject("WScript.Shell").Run "{vbs_cmd}", 0, False\r\n'
             with open(vbs, "w", encoding="utf-8") as f:
                 f.write(vbs_body)
-            # Start guard immediately in background
             subprocess.Popen(
                 cmd,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                creationflags=no_win,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            append_guard_log("Установлена авто-защита от обновлений (Windows Startup).")
-            return {"ok": True, "message": "Авто-защита включена (Windows Startup) и запущена в фоне."}
+            append_guard_log("Установлена авто-защита от обновлений (папка автозагрузки Windows).")
+            return {"ok": True, "message": "Авто-защита включена (автозагрузка Windows) и запущена в фоне."}
         except Exception as e:
             return {"ok": False, "message": f"Не удалось установить авто-защиту: {e}"}
 
@@ -226,7 +427,7 @@ def install_autostart():
         plist = os.path.join(agents_dir, f"{MACOS_LABEL}.plist")
         try:
             os.makedirs(agents_dir, exist_ok=True)
-            args_xml = "\n".join(f"        <string>{a}</string>" for a in cmd)
+            args_xml = "\n".join(f"        <string>{_xml_escape(a)}</string>" for a in cmd)
             plist_body = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -255,6 +456,7 @@ def install_autostart():
             return {"ok": False, "message": f"Не удалось создать LaunchAgent: {e}"}
 
     # Ubuntu / Linux: systemd --user + XDG autostart fallback
+    _stop_running_guard()
     exec_str = " ".join(f'"{c}"' for c in cmd)
     systemd_dir = os.path.join(home, ".config", "systemd", "user")
     unit_path = os.path.join(systemd_dir, LINUX_SERVICE_NAME)
@@ -311,8 +513,9 @@ def install_autostart():
 
 
 def uninstall_autostart():
-    """Removes Update Guard autostart from Windows, Ubuntu/Linux, or macOS."""
+    """Отключает авто-защиту Update Guard и останавливает фоновый процесс."""
     if os.name == "nt":
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         vbs = _windows_startup_vbs()
         if vbs and os.path.isfile(vbs):
             try:
@@ -320,11 +523,23 @@ def uninstall_autostart():
             except OSError:
                 pass
         try:
-            subprocess.run(["schtasks", "/Delete", "/TN", WINDOWS_TASK_NAME, "/F"], capture_output=True, timeout=8)
+            subprocess.run(
+                ["schtasks", "/End", "/TN", WINDOWS_TASK_NAME],
+                capture_output=True,
+                timeout=8,
+                creationflags=no_win,
+            )
+            subprocess.run(
+                ["schtasks", "/Delete", "/TN", WINDOWS_TASK_NAME, "/F"],
+                capture_output=True,
+                timeout=8,
+                creationflags=no_win,
+            )
         except Exception:
             pass
-        append_guard_log("Авто-защита от обновлений отключена (Windows).")
-        return {"ok": True, "message": "Авто-защита отключена."}
+        _stop_running_guard()
+        append_guard_log("Авто-защита от обновлений отключена и остановлена (Windows).")
+        return {"ok": True, "message": "Авто-защита отключена и фоновый процесс остановлен."}
 
     home = _real_home()
     if sys.platform == "darwin":
@@ -335,8 +550,9 @@ def uninstall_autostart():
                 os.remove(plist)
             except Exception:
                 pass
+        _stop_running_guard()
         append_guard_log("Авто-защита от обновлений отключена (macOS).")
-        return {"ok": True, "message": "Авто-защита отключена."}
+        return {"ok": True, "message": "Авто-защита отключена и фоновый процесс остановлен."}
 
     unit_path = os.path.join(home, ".config", "systemd", "user", LINUX_SERVICE_NAME)
     desktop_path = os.path.join(home, ".config", "autostart", "depatch-guard.desktop")
@@ -350,5 +566,6 @@ def uninstall_autostart():
                 os.remove(p)
             except OSError:
                 pass
+    _stop_running_guard()
     append_guard_log("Авто-защита от обновлений отключена (Ubuntu/Linux).")
-    return {"ok": True, "message": "Авто-защита отключена."}
+    return {"ok": True, "message": "Авто-защита отключена и фоновый процесс остановлен."}

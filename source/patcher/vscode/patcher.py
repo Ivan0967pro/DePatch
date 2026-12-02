@@ -86,33 +86,33 @@ def _make_backup(path):
     if os.path.exists(bak):
         if filecmp.cmp(path, bak, shallow=False):
             return
-        info(f"Backup is stale (extension updated) — refreshing {os.path.basename(path)}{BAK_EXT}")
+        info(f"Бэкап устарел (расширение обновилось) — обновляем {os.path.basename(path)}{BAK_EXT}")
     else:
-        info(f"Creating backup -> {os.path.basename(path)}{BAK_EXT}")
+        info(f"Создаём бэкап -> {os.path.basename(path)}{BAK_EXT}")
 
     shutil.copy2(path, bak)
     fix_posix_permissions(bak)
-    ok(f"Backup: {os.path.basename(bak)} ({format_bytes(file_size(bak))})")
+    ok(f"Бэкап: {os.path.basename(bak)} ({format_bytes(file_size(bak))})")
 
 
 def do_patch_vscode(extension_js_path):
     from patcher.cli import confirmed
 
     if not extension_js_path or not os.path.isfile(extension_js_path):
-        err("Antigravity VS Code extension.js not found.")
-        hint("Install the 'Google Antigravity' extension in VS Code and run it once.")
+        err("Файл extension.js расширения Antigravity для VS Code не найден.")
+        hint("Установите расширение 'Google Antigravity' в VS Code и запустите его один раз.")
         return False
 
     path = extension_js_path
-    info(f"Target: {color(path, COLOR_CYAN)}")
-    hint(f"Size: {color(format_bytes(file_size(path)), COLOR_CYAN)}")
+    info(f"Цель: {color(path, COLOR_CYAN)}")
+    hint(f"Размер: {color(format_bytes(file_size(path)), COLOR_CYAN)}")
     print()
 
     try:
         with open(path, "r", encoding="utf-8") as f:
             content = f.read()
     except Exception as e:
-        err(f"Read error: {e}")
+        err(f"Ошибка чтения: {e}")
         handle_patch_failure()
         return False
 
@@ -122,13 +122,13 @@ def do_patch_vscode(extension_js_path):
     statuses = [s1, s2]
 
     if all(s == "not-found" for s in statuses):
-        err("Patch patterns not found in extension.js (unsupported extension version?).")
+        err("Паттерны не найдены в extension.js (возможно, неподдерживаемая версия расширения).")
         handle_patch_failure()
         return False
 
     if all(s in ("already", "not-found") for s in statuses) and already:
-        hint("extension.js already patched (both parts).")
-        if not confirmed("Apply patch anyway?"):
+        hint("extension.js уже пропатчен (обе части).")
+        if not confirmed("Применить патч повторно?"):
             return True
         bak = path + BAK_EXT
         if os.path.isfile(bak):
@@ -136,7 +136,7 @@ def do_patch_vscode(extension_js_path):
                 with open(bak, "r", encoding="utf-8") as f:
                     new_content = f.read()
             except Exception as e:
-                err(f"Backup read error: {e}")
+                err(f"Ошибка чтения бэкапа: {e}")
                 return False
             new_content, s1 = _apply_part1(new_content)
             new_content, s2 = _apply_part2(new_content)
@@ -147,8 +147,8 @@ def do_patch_vscode(extension_js_path):
         try:
             _make_backup(path)
         except Exception as e:
-            err(f"Backup error: {e}")
-            hint("Close VS Code windows and retry. If installed as root, re-run with sudo.")
+            err(f"Ошибка создания бэкапа: {e}")
+            hint("Закройте окна VS Code и повторите. При установке от root запустите с sudo.")
             handle_patch_failure()
             return False
 
@@ -156,46 +156,46 @@ def do_patch_vscode(extension_js_path):
             with open(path, "w", encoding="utf-8", newline="") as f:
                 f.write(new_content)
         except PermissionError as e:
-            err(f"Write error (file locked?): {e}")
-            hint("Close VS Code windows and retry.")
+            err(f"Ошибка записи (файл занят?): {e}")
+            hint("Закройте окна VS Code и повторите.")
             handle_patch_failure()
             return False
         except Exception as e:
-            err(f"Write error: {e}")
+            err(f"Ошибка записи: {e}")
             handle_patch_failure()
             return False
 
     applied_parts = sum(1 for s in statuses if s in ("applied", "already"))
     print()
     step(
-        "Patch Antigravity VS Code extension",
+        "Патч расширения Antigravity для VS Code",
         bool(changed or already),
-        f"{applied_parts}/2 part(s)",
+        f"{applied_parts}/2 части",
     )
     print()
 
     part1_labels = {
-        "applied": "injected skip-download guard",
-        "already": "already patched",
-        "not-found": "pattern not found",
+        "applied": "защита от перезагрузки бинаря добавлена",
+        "already": "уже пропатчен",
+        "not-found": "паттерн не найден",
     }
     part2_labels = {
         "applied": "isChannelChanged -> false",
-        "already": "already patched",
-        "not-found": "pattern not found",
+        "already": "уже пропатчен",
+        "not-found": "паттерн не найден",
     }
     panel_rows = [
-        ("Target", os.path.basename(os.path.dirname(path))),
-        ("File", os.path.basename(path)),
-        ("Part 1", part1_labels[s1]),
-        ("Part 2", part2_labels[s2]),
+        ("Цель", os.path.basename(os.path.dirname(path))),
+        ("Файл", os.path.basename(path)),
+        ("Часть 1", part1_labels[s1]),
+        ("Часть 2", part2_labels[s2]),
     ]
     hash_after = file_hash(path)
-    panel_rows.append(("Hash", f"{hash_after[:8]}...{hash_after[56:]}" if hash_after else "n/a"))
-    print_panel("PATCH COMPLETE" if (changed or already) else "PATCH SKIPPED", panel_rows)
+    panel_rows.append(("Хэш", f"{hash_after[:8]}...{hash_after[56:]}" if hash_after else "н/д"))
+    print_panel("ПАТЧ ЗАВЕРШЁН" if (changed or already) else "ПАТЧ ПРОПУЩЕН", panel_rows)
 
     if changed:
-        hint("Reload VS Code window (Developer: Reload Window) for the change to take effect.")
+        hint("Перезагрузите окно VS Code (Developer: Reload Window), чтобы изменения вступили в силу.")
     return True
 
 
@@ -203,30 +203,30 @@ def do_restore_vscode(extension_js_path):
     from patcher.cli import confirmed
 
     if not extension_js_path or not os.path.isfile(extension_js_path):
-        err("Antigravity VS Code extension.js not found.")
+        err("Файл extension.js расширения Antigravity для VS Code не найден.")
         return
 
     path = extension_js_path
     bak = path + BAK_EXT
     if not os.path.exists(bak):
-        warn(f"No backup for {os.path.basename(path)} (nothing to restore).")
+        warn(f"Нет бэкапа для {os.path.basename(path)} (восстанавливать нечего).")
         return
 
     try:
         with open(path, "r", encoding="utf-8") as f:
             content = f.read()
     except Exception as e:
-        err(f"Read error: {e}")
+        err(f"Ошибка чтения: {e}")
         return
 
     if not is_already_patched(content):
-        warn("extension.js is not patched — skipping restore (backup may be a different build).")
-        if not confirmed("Restore from backup anyway?"):
-            hint("Restore cancelled.")
+        warn("extension.js не пропатчен — откат пропущен (бэкап может быть от другой сборки).")
+        if not confirmed("Восстановить из бэкапа всё равно?"):
+            hint("Восстановление отменено.")
             return
 
-    if not confirmed("Restore Antigravity VS Code extension.js from backup?"):
-        hint("Restore cancelled.")
+    if not confirmed("Восстановить extension.js расширения VS Code из бэкапа?"):
+        hint("Восстановление отменено.")
         return
 
     hash_before = file_hash(path)
@@ -234,21 +234,21 @@ def do_restore_vscode(extension_js_path):
         shutil.copy2(bak, path)
         fix_posix_permissions(path)
     except PermissionError as e:
-        err(f"Restore error (file locked?): {e}")
-        hint("Close VS Code windows and retry.")
+        err(f"Ошибка восстановления (файл занят?): {e}")
+        hint("Закройте окна VS Code и повторите.")
         return
     except Exception as e:
-        err(f"Restore error: {e}")
+        err(f"Ошибка восстановления: {e}")
         return
 
     hash_after = file_hash(path)
     print()
-    panel_rows = [("Target", os.path.basename(path))]
+    panel_rows = [("Цель", os.path.basename(path))]
     if hash_before and hash_after and hash_before != hash_after:
-        panel_rows.append(("Before", f"{hash_before[:8]}...{hash_before[56:]}"))
-        panel_rows.append(("After", f"{hash_after[:8]}...{hash_after[56:]}"))
-    print_panel("RESTORE COMPLETE", panel_rows)
-    hint("Reload VS Code window (Developer: Reload Window) for the change to take effect.")
+        panel_rows.append(("До", f"{hash_before[:8]}...{hash_before[56:]}"))
+        panel_rows.append(("После", f"{hash_after[:8]}...{hash_after[56:]}"))
+    print_panel("ОТКАТ ЗАВЕРШЁН", panel_rows)
+    hint("Перезагрузите окно VS Code (Developer: Reload Window), чтобы изменения вступили в силу.")
 
     from patcher.vscode.discovery import find_gemini_antigravity_binary
     from patcher.agy.patcher import do_restore_agy
@@ -256,7 +256,7 @@ def do_restore_vscode(extension_js_path):
     gemini_bin = find_gemini_antigravity_binary()
     if gemini_bin and os.path.exists(gemini_bin + ".agybak"):
         print()
-        info(f"Found patched binary backup: {color(gemini_bin, COLOR_CYAN)}")
+        info(f"Найден бэкап бинаря: {color(gemini_bin, COLOR_CYAN)}")
         do_restore_agy(gemini_bin)
     elif gemini_bin:
-        hint(f"Binary {os.path.basename(gemini_bin)} in ~/.gemini/bin has no backup — nothing to restore.")
+        hint(f"Для бинаря {os.path.basename(gemini_bin)} в ~/.gemini/bin бэкап не найден — восстанавливать нечего.")

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# macOS double-clickable launcher for Open AG Patcher
+# Лаунчер DePatch для macOS (запускается двойным кликом)
 
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 while [ -L "$SCRIPT_PATH" ]; do
@@ -16,7 +16,7 @@ VENV_DIR="$SRC_DIR/.venv"
 cd "$ROOT_DIR"
 
 if [ ! -f "$SRC_DIR/main.py" ]; then
-    echo "[!] Error: $SRC_DIR/main.py not found." >&2
+    echo "[!] Ошибка: файл $SRC_DIR/main.py не найден." >&2
     exit 1
 fi
 
@@ -29,8 +29,8 @@ for cand in /opt/homebrew/bin/python3 /usr/local/bin/python3 "$(command -v pytho
 done
 
 if [ -z "$PYTHON_BIN" ]; then
-    echo "[!] python3 was not found." >&2
-    echo "[i] Install Python 3 via Homebrew (brew install python) or https://www.python.org/downloads/" >&2
+    echo "[!] python3 не найден." >&2
+    echo "[i] Установите Python 3 через Homebrew (brew install python) или с https://www.python.org/downloads/" >&2
     exit 1
 fi
 

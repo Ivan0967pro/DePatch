@@ -71,7 +71,9 @@ def terminate_processes(names):
                 exec_name = name if name.lower().endswith(".exe") else f"{name}.exe"
                 res = subprocess.run(
                     ["taskkill", "/F", "/IM", exec_name],
-                    capture_output=True, text=True, timeout=10,
+                    capture_output=True,
+                    timeout=10,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
                 )
                 if res.returncode == 0:
                     success = True

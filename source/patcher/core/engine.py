@@ -187,6 +187,18 @@ def _resolve_target_paths(overrides=None):
     }
 
 
+def resolve_watch_paths(overrides=None):
+    """Быстро возвращает список путей целевых файлов без чтения и сканирования их содержимого."""
+    paths = _resolve_target_paths(overrides=overrides)
+    seen = set()
+    result = []
+    for p in paths.values():
+        if p and p not in seen and os.path.isfile(p):
+            seen.add(p)
+            result.append(p)
+    return result
+
+
 def discover_all(overrides=None):
     """Detects all Antigravity / Gemini targets in priority order (Antigravity 2.0 first)."""
     paths = _resolve_target_paths(overrides=overrides)
@@ -274,7 +286,7 @@ def discover_all(overrides=None):
         "size_bytes": agy_size,
         "size_human": format_bytes(agy_size) if agy_size else "—",
         "has_backup": bool(agy_found and os.path.isfile(agy_path + AGY_BAK_EXT)),
-        "gate": "eligibility screen off",
+        "gate": "снятие экрана eligibility",
     })
 
     # 4. Antigravity VS Code Extension + ~/.gemini/bin binary
@@ -321,7 +333,7 @@ def discover_all(overrides=None):
         "size_bytes": vs_size,
         "size_human": format_bytes(vs_size) if vs_size else "—",
         "has_backup": bool(vs_found and os.path.isfile(vs_path + VSCODE_BAK_EXT)),
-        "gate": "extension.js + gemini bin",
+        "gate": "extension.js + бинарь ~/.gemini/bin",
         "extra": {
             "js_status": vs_js_status,
             "agy_path": vs_agy,
@@ -466,7 +478,7 @@ def _patch_ide_core(path, force=False, auto_close=False):
             "changed": False,
             "status": "patched",
             "message": "Antigravity IDE уже пропатчен.",
-            "details": ["isGoogleInternal -> true (already patched)"],
+            "details": ["isGoogleInternal -> true (уже пропатчен)"],
         }
 
     new_content, results = apply_ide_patches(content)
@@ -619,7 +631,7 @@ def _patch_agy_core(path, force=False, auto_close=False, copy_user_bin=True):
         "ok": True,
         "changed": True,
         "status": "patched",
-        "message": f"Бинарь {os.path.basename(path)} успешно пропатчен ({len(patches)} gate).",
+        "message": f"Бинарь {os.path.basename(path)} успешно пропатчен (сигнатур: {len(patches)}).",
         "details": [f"{g.desc} @ 0x{off:x}" for off, g in patches],
         "hash_before": hash_before,
         "hash_after": hash_after,
@@ -642,7 +654,6 @@ def _patch_vscode_core(js_path, agy_path, force=False, auto_close=False):
     except Exception as e:
         return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка чтения extension.js: {e}"}
 
-    already = is_vscode_patched(content)
     new_content, s1 = _vs_apply_part1(content)
     new_content, s2 = _vs_apply_part2(new_content)
     if s1 == "not-found" and s2 == "not-found":
@@ -656,7 +667,11 @@ def _patch_vscode_core(js_path, agy_path, force=False, auto_close=False):
         except Exception as e:
             return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка записи extension.js: {e}"}
 
-    details = [f"extension.js Part 1: {s1}", f"extension.js Part 2: {s2}"]
+    st_ru = {"applied": "применён", "already": "уже применён", "not-found": "не найден"}
+    details = [
+        f"extension.js Часть 1: {st_ru.get(s1, s1)}",
+        f"extension.js Часть 2: {st_ru.get(s2, s2)}",
+    ]
     agy_changed = False
     if agy_path and os.path.isfile(agy_path):
         agy_res = _patch_agy_core(agy_path, force=force, auto_close=auto_close, copy_user_bin=False)

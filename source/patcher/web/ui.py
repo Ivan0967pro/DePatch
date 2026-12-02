@@ -805,9 +805,17 @@ async function checkUpdates() {{
   }}
 }}
 
+const TARGET_TITLES = {{
+  manager: "Antigravity 2.0",
+  ide: "Antigravity IDE",
+  agy: "Antigravity CLI (agy)",
+  vscode: "VS Code расширение",
+  vscode_agy: "VS Code бинарь (~/.gemini/bin)",
+}};
+
 function openPathModal(targetId, currentPath) {{
   MODAL_TARGET = targetId;
-  document.getElementById("modalTitle").textContent = "Путь для цели: " + targetId;
+  document.getElementById("modalTitle").textContent = "Путь для: " + (TARGET_TITLES[targetId] || targetId);
   document.getElementById("modalInput").value = currentPath || "";
   document.getElementById("pathModal").classList.add("open");
   setTimeout(() => document.getElementById("modalInput").focus(), 50);
