@@ -172,7 +172,8 @@ jobs:
           fi
 
       - name: Install build dependencies
-        run: "$BUILD_PY" -m pip install -r requirements-build.txt
+        run: |
+          "$BUILD_PY" -m pip install -r requirements-build.txt
         working-directory: source
 
       - name: Build with PyInstaller
@@ -229,7 +230,8 @@ jobs:
           fi
 
       - name: Install build dependencies
-        run: "$BUILD_PY" -m pip install -r requirements-build.txt
+        run: |
+          "$BUILD_PY" -m pip install -r requirements-build.txt
         working-directory: source
 
       - name: Build with PyInstaller
