@@ -85,17 +85,27 @@ try {
     Move-Item -Path $TmpPath -Destination $ExePath -Force
     Unblock-File -Path $ExePath -ErrorAction SilentlyContinue
 
+    # Синхронизируем старую копию в LocalAppData\DePatch, если она осталась от прошлых версий
+    $LegacyExe = Join-Path (Join-Path $env:LOCALAPPDATA "DePatch") $Asset
+    if ((Test-Path $LegacyExe) -and ($LegacyExe -ne $ExePath)) {
+        try {
+            Copy-Item -Path $ExePath -Destination $LegacyExe -Force -ErrorAction Stop
+            Unblock-File -Path $LegacyExe -ErrorAction SilentlyContinue
+        } catch {}
+    }
+
     if ($LatestTag) {
         [System.IO.File]::WriteAllText($TagFile, $LatestTag, [System.Text.UTF8Encoding]::new($false))
     }
 
-    # Создаём или обновляем ярлык на рабочем столе
+    # Создаём или обновляем ярлык на рабочем столе (включая иконку)
     try {
         $WshShell = New-Object -ComObject WScript.Shell
         $Desktop = [Environment]::GetFolderPath("Desktop")
         $Shortcut = $WshShell.CreateShortcut((Join-Path $Desktop "DePatch.lnk"))
         $Shortcut.TargetPath = $ExePath
         $Shortcut.WorkingDirectory = $DownloadsDir
+        $Shortcut.IconLocation = "$ExePath,0"
         $Shortcut.Description = "DePatch — Google Antigravity"
         $Shortcut.Save()
         Write-Host "[+] Ярлык на рабочем столе обновлён: DePatch.lnk" -ForegroundColor Green

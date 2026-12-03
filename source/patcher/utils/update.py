@@ -310,18 +310,171 @@ def cleanup_stale_update_files(exe_path=None):
     return removed
 
 
+def _known_windows_install_copies(asset_name, exclude_path=""):
+    """Возвращает существующие копии бинарника DePatch в стандартных папках Windows (Загрузки, LocalAppData)."""
+    if os.name != "nt" or not asset_name:
+        return []
+    candidates = []
+    # Реальная папка "Загрузки" (учитывает перенос пользователем)
+    dl_dir = ""
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+        ) as k:
+            val, _ = winreg.QueryValueEx(k, "{374DE290-123F-4565-9164-39C4925E467B}")
+            if val:
+                dl_dir = os.path.expandvars(str(val))
+    except Exception:
+        pass
+    if not dl_dir:
+        dl_dir = os.path.join(os.path.expanduser("~"), "Downloads")
+    candidates.append(os.path.join(dl_dir, asset_name))
+
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        candidates.append(os.path.join(local_app, "DePatch", asset_name))
+
+    excl_norm = os.path.normcase(os.path.abspath(exclude_path)) if exclude_path else ""
+    out = []
+    seen = set()
+    for p in candidates:
+        ap = os.path.abspath(p)
+        key = os.path.normcase(ap)
+        if key == excl_norm or key in seen:
+            continue
+        seen.add(key)
+        if os.path.isfile(ap):
+            out.append(ap)
+    return out
+
+
+def sync_desktop_shortcuts(exe_path=None, create_if_missing=False, sync_copies=True):
+    """Обновляет ярлыки (Рабочий стол / меню Пуск / .desktop) и синхронизирует старые копии DePatch."""
+    if exe_path is None:
+        if not getattr(sys, "frozen", False):
+            return {"ok": False, "updated_shortcuts": 0, "synced_copies": 0}
+        exe_path = os.path.abspath(sys.executable)
+    if not exe_path or not os.path.isfile(exe_path):
+        return {"ok": False, "updated_shortcuts": 0, "synced_copies": 0}
+
+    updated_shortcuts = 0
+    synced_copies = 0
+
+    if os.name == "nt":
+        asset_name = os.path.basename(exe_path)
+        if sync_copies:
+            cur_mtime = os.path.getmtime(exe_path)
+            cur_size = os.path.getsize(exe_path)
+            for copy_path in _known_windows_install_copies(asset_name, exclude_path=exe_path):
+                try:
+                    # Синхронизируем только более старые или отличающиеся копии
+                    if os.path.getsize(copy_path) != cur_size or os.path.getmtime(copy_path) < cur_mtime:
+                        shutil.copy2(exe_path, copy_path)
+                        synced_copies += 1
+                except OSError:
+                    pass
+
+        ps = (
+            "$ErrorActionPreference = 'SilentlyContinue'\n"
+            "$exe = $env:DEPATCH_LNK_EXE\n"
+            "$createMissing = ($env:DEPATCH_LNK_CREATE -eq '1')\n"
+            "$wd = Split-Path -Parent $exe\n"
+            "$wsh = New-Object -ComObject WScript.Shell\n"
+            "$desktop = [Environment]::GetFolderPath('Desktop')\n"
+            "$startMenu = Join-Path ([Environment]::GetFolderPath('Programs')) 'DePatch.lnk'\n"
+            "$deskLnk = Join-Path $desktop 'DePatch.lnk'\n"
+            "$targets = @()\n"
+            "if ($createMissing -or (Test-Path -LiteralPath $deskLnk)) { $targets += $deskLnk }\n"
+            "if (Test-Path -LiteralPath $startMenu) { $targets += $startMenu }\n"
+            "$cnt = 0\n"
+            "foreach ($lnk in $targets) {\n"
+            "  try {\n"
+            "    $sc = $wsh.CreateShortcut($lnk)\n"
+            "    $sc.TargetPath = $exe\n"
+            "    $sc.WorkingDirectory = $wd\n"
+            "    $sc.IconLocation = \"$exe,0\"\n"
+            "    $sc.Description = 'DePatch — Google Antigravity'\n"
+            "    $sc.Save()\n"
+            "    $cnt++\n"
+            "  } catch {}\n"
+            "}\n"
+            "if ($cnt -gt 0) {\n"
+            "  try {\n"
+            "    Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class ShNotify { [DllImport(\"shell32.dll\")] public static extern void SHChangeNotify(int e, uint f, IntPtr a, IntPtr b); }' -ErrorAction SilentlyContinue\n"
+            "    [ShNotify]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)\n"
+            "  } catch {}\n"
+            "}\n"
+            "Write-Output $cnt\n"
+        )
+        encoded = base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
+        env = os.environ.copy()
+        env["DEPATCH_LNK_EXE"] = exe_path
+        env["DEPATCH_LNK_CREATE"] = "1" if create_if_missing else "0"
+        try:
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            )
+            if r.returncode == 0 and (r.stdout or "").strip().isdigit():
+                updated_shortcuts = int(r.stdout.strip())
+        except Exception:
+            pass
+        return {"ok": True, "updated_shortcuts": updated_shortcuts, "synced_copies": synced_copies}
+
+    # Linux: обновляем существующие .desktop ярлыки, если они есть
+    if os.name == "posix" and sys.platform != "darwin":
+        home = os.path.expanduser("~")
+        desktop_files = [
+            os.path.join(home, ".local", "share", "applications", "depatch.desktop"),
+            os.path.join(home, "Desktop", "DePatch.desktop"),
+        ]
+        for df in desktop_files:
+            if not os.path.isfile(df):
+                continue
+            try:
+                with open(df, "r", encoding="utf-8", errors="replace") as f:
+                    lines = f.readlines()
+                out_lines = [f'Exec="{exe_path}"\n' if ln.startswith("Exec=") else ln for ln in lines]
+                with open(df, "w", encoding="utf-8") as f:
+                    f.writelines(out_lines)
+                updated_shortcuts += 1
+            except OSError:
+                pass
+    return {"ok": True, "updated_shortcuts": updated_shortcuts, "synced_copies": synced_copies}
+
+
 def _spawn_windows_self_replace(src_path, dst_path):
-    """Запускает скрытый фоновый PowerShell-процесс для безопасной замены .exe после выхода текущего PID."""
+    """Запускает скрытый PowerShell-процесс для замены .exe, синхронизации копий/ярлыков и гарантированного перезапуска."""
     pids = [str(os.getpid())]
     ppid = os.getppid()
     if ppid and ppid > 4 and ppid != os.getpid():
         pids.append(str(ppid))
 
+    asset_name = os.path.basename(dst_path)
+    sync_copies = _known_windows_install_copies(asset_name, exclude_path=dst_path)
+
+    log_path = ""
+    try:
+        from patcher.core.engine import get_state_dir
+        log_path = os.path.join(get_state_dir(), "update_apply.log")
+    except Exception:
+        log_path = os.path.join(tempfile.gettempdir(), "depatch_update_apply.log")
+
     ps_script = (
         "$ErrorActionPreference = 'SilentlyContinue'\n"
         "$src = $env:DEPATCH_UPD_SRC\n"
         "$dst = $env:DEPATCH_UPD_DST\n"
+        "$log = $env:DEPATCH_UPD_LOG\n"
+        "$syncList = @($env:DEPATCH_UPD_SYNC -split '\\|' | Where-Object { $_.Trim() })\n"
         "$pids = @($env:DEPATCH_UPD_PIDS -split ',' | Where-Object { $_ -match '^\\d+$' } | ForEach-Object { [int]$_ })\n"
+        "function Write-UpdLog($m) { if ($log) { try { Add-Content -LiteralPath $log -Value \"[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $m\" -Encoding UTF8 } catch {} } }\n"
+        "Write-UpdLog \"Start self-replace: $src -> $dst (wait pids: $($pids -join ','))\"\n"
         "$deadline = (Get-Date).AddSeconds(20)\n"
         "while ((Get-Date) -lt $deadline) {\n"
         "  $alive = $false\n"
@@ -329,24 +482,69 @@ def _spawn_windows_self_replace(src_path, dst_path):
         "    if (Get-Process -Id $p -ErrorAction SilentlyContinue) { $alive = $true }\n"
         "  }\n"
         "  if (-not $alive) { break }\n"
-        "  Start-Sleep -Milliseconds 250\n"
+        "  Start-Sleep -Milliseconds 200\n"
         "}\n"
-        "Get-Process | Where-Object { $_.Path -eq $dst } | Stop-Process -Force -ErrorAction SilentlyContinue\n"
+        "$allTargets = @($dst) + $syncList\n"
+        "Get-Process | Where-Object { $allTargets -contains $_.Path } | Stop-Process -Force -ErrorAction SilentlyContinue\n"
         "Start-Sleep -Milliseconds 250\n"
         "$moved = $false\n"
-        "for ($i = 0; $i -lt 30; $i++) {\n"
+        "for ($i = 0; $i -lt 35; $i++) {\n"
         "  try {\n"
         "    Move-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop\n"
         "    $moved = $true\n"
         "    break\n"
         "  } catch {\n"
-        "    Start-Sleep -Milliseconds 300\n"
+        "    # Запасной NTFS-перенос старого файла в сторону\n"
+        "    try {\n"
+        "      $oldTmp = \"$dst.update_old.$i\"\n"
+        "      Move-Item -LiteralPath $dst -Destination $oldTmp -Force -ErrorAction Stop\n"
+        "      Move-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop\n"
+        "      Remove-Item -LiteralPath $oldTmp -Force -ErrorAction SilentlyContinue\n"
+        "      $moved = $true\n"
+        "      break\n"
+        "    } catch {\n"
+        "      Start-Sleep -Milliseconds 300\n"
+        "    }\n"
         "  }\n"
         "}\n"
         "if ($moved) {\n"
+        "  Write-UpdLog 'Binary replaced successfully.'\n"
         "  Unblock-File -LiteralPath $dst -ErrorAction SilentlyContinue\n"
+        "  foreach ($cp in $syncList) {\n"
+        "    try {\n"
+        "      Copy-Item -LiteralPath $dst -Destination $cp -Force -ErrorAction Stop\n"
+        "      Unblock-File -LiteralPath $cp -ErrorAction SilentlyContinue\n"
+        "      Write-UpdLog \"Synced copy: $cp\"\n"
+        "    } catch { Write-UpdLog \"Skip sync $cp : $_\" }\n"
+        "  }\n"
         "  $wd = Split-Path -Parent $dst\n"
-        "  Start-Process -FilePath $dst -WorkingDirectory $wd\n"
+        "  try {\n"
+        "    $wsh = New-Object -ComObject WScript.Shell\n"
+        "    $deskLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'DePatch.lnk'\n"
+        "    $startLnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'DePatch.lnk'\n"
+        "    $lnks = @($deskLnk)\n"
+        "    if (Test-Path -LiteralPath $startLnk) { $lnks += $startLnk }\n"
+        "    foreach ($lnk in $lnks) {\n"
+        "      $sc = $wsh.CreateShortcut($lnk)\n"
+        "      $sc.TargetPath = $dst\n"
+        "      $sc.WorkingDirectory = $wd\n"
+        "      $sc.IconLocation = \"$dst,0\"\n"
+        "      $sc.Description = 'DePatch — Google Antigravity'\n"
+        "      $sc.Save()\n"
+        "    }\n"
+        "    Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class ShNotify { [DllImport(\"shell32.dll\")] public static extern void SHChangeNotify(int e, uint f, IntPtr a, IntPtr b); }' -ErrorAction SilentlyContinue\n"
+        "    [ShNotify]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)\n"
+        "    Write-UpdLog 'Desktop shortcut and icon cache refreshed.'\n"
+        "  } catch { Write-UpdLog \"Shortcut update warning: $_\" }\n"
+        "  try {\n"
+        "    Start-Process -FilePath $dst -WorkingDirectory $wd -ErrorAction Stop\n"
+        "    Write-UpdLog \"Relaunched: $dst\"\n"
+        "  } catch {\n"
+        "    Write-UpdLog \"Start-Process failed: $_\"\n"
+        "    try { Start-Process -FilePath 'explorer.exe' -ArgumentList \"`\"$dst`\"\" } catch {}\n"
+        "  }\n"
+        "} else {\n"
+        "  Write-UpdLog 'ERROR: failed to replace binary after retries.'\n"
         "}\n"
     )
     encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
@@ -354,19 +552,21 @@ def _spawn_windows_self_replace(src_path, dst_path):
     env["DEPATCH_UPD_SRC"] = src_path
     env["DEPATCH_UPD_DST"] = dst_path
     env["DEPATCH_UPD_PIDS"] = ",".join(pids)
+    env["DEPATCH_UPD_SYNC"] = "|".join(sync_copies)
+    env["DEPATCH_UPD_LOG"] = log_path
 
+    # ВАЖНО: НЕ использовать DETACHED_PROCESS с powershell.exe — он молча завершает PowerShell 5.1 без выполнения!
     flags = (
         getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-        | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
     )
     subprocess.Popen(
         ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
         env=env,
         creationflags=flags,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        close_fds=True,
     )
 
 
@@ -553,6 +753,7 @@ def perform_self_update(release_info=None, on_progress=None, on_status=None):
                 os.replace(tmp_path, target_exe)
                 if sys.platform == "darwin":
                     subprocess.run(["xattr", "-d", "com.apple.quarantine", target_exe], capture_output=True, timeout=5)
+                sync_desktop_shortcuts(target_exe, create_if_missing=False, sync_copies=False)
                 subprocess.Popen(
                     [target_exe],
                     cwd=os.path.dirname(target_exe),

@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+## [2.6.1] - 2026-12-03
+
+### Fixed
+- **Исправлен перезапуск окна после самообновления на Windows:** убран несовместимый флаг `DETACHED_PROCESS` при запуске PowerShell 5.1 (из-за которого скрипт замены завершался без выполнения, оставляя `.update_new`), добавлен запасной NTFS-перенос и быстрый выход через `_exit_for_restart()`.
+- **Синхронизация ярлыков, иконок и старых копий при обновлении:** после самообновления и при старте обновляются ярлыки `DePatch.lnk` на рабочем столе и в меню «Пуск» (с `IconLocation` и `SHChangeNotify` для обновления иконки в Проводнике) и синхронизируются существующие копии в `Downloads` / `AppData\Local\DePatch`.
+
 ## [2.6.0] - 2026-12-03
 
 ### Added
@@ -137,7 +143,8 @@
 ### Added
 - Кроссплатформенные лаунчеры (`run_windows.bat`, `run_ubuntu.sh`, `run_linux.sh`, `run_macos.command`), набор юнит-тестов и GitHub Actions CI/CD для Windows, Linux и macOS.
 
-[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v2.6.0...HEAD
+[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v2.6.1...HEAD
+[2.6.1]: https://github.com/Ivan0967pro/DePatch/compare/v2.6.0...v2.6.1
 [2.6.0]: https://github.com/Ivan0967pro/DePatch/compare/v2.5.2...v2.6.0
 [2.5.2]: https://github.com/Ivan0967pro/DePatch/compare/v2.5.1...v2.5.2
 [2.5.1]: https://github.com/Ivan0967pro/DePatch/compare/v2.5.0...v2.5.1

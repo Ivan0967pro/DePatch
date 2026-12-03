@@ -33,7 +33,7 @@ class DummyGate:
 class TestConstantsAndAtomic(unittest.TestCase):
     def test_versions(self):
         self.assertEqual(constants.APP_NAME, "DePatch")
-        self.assertEqual(constants.VERSION, "2.6.0")
+        self.assertEqual(constants.VERSION, "2.6.1")
         self.assertEqual(constants.MIN_AG_VERSION, "2.5.5")
         self.assertEqual(constants.MIN_ANTIGRAVITY_VERSION, "2.15.0")
 
@@ -1096,6 +1096,47 @@ class TestV250Features(unittest.TestCase):
                     self.assertFalse(res_rb["ok"])
                     self.assertTrue(res_rb["rolled_back"])
                     mock_rb.assert_called_once_with(fake_adapters)
+
+    def test_v261_windows_self_replace_no_detached_flag_and_copy_sync(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "DePatch_Windows_x64.exe.update_new"
+            dst = Path(tmp) / "DePatch_Windows_x64.exe"
+            old_copy = Path(tmp) / "legacy_copy.exe"
+            src.write_bytes(b"NEW_VER_261")
+            dst.write_bytes(b"OLD_VER_260")
+            old_copy.write_bytes(b"OLD_COPY")
+
+            captured = {}
+
+            def _fake_popen(cmd, **kw):
+                captured["cmd"] = cmd
+                captured["flags"] = kw.get("creationflags", 0)
+                captured["env"] = kw.get("env", {})
+                return mock.MagicMock()
+
+            with (
+                mock.patch.object(update_utils, "_known_windows_install_copies", return_value=[str(old_copy)]),
+                mock.patch.object(update_utils.subprocess, "Popen", side_effect=_fake_popen),
+            ):
+                update_utils._spawn_windows_self_replace(str(src), str(dst))
+
+            # DETACHED_PROCESS (0x00000008) MUST NOT be set for PowerShell 5.1!
+            self.assertEqual(captured["flags"] & 0x00000008, 0)
+            self.assertNotEqual(captured["flags"] & 0x08000000, 0)
+            self.assertEqual(captured["env"]["DEPATCH_UPD_SRC"], str(src))
+            self.assertEqual(captured["env"]["DEPATCH_UPD_DST"], str(dst))
+            self.assertEqual(captured["env"]["DEPATCH_UPD_SYNC"], str(old_copy))
+
+            if os.name == "nt":
+                # Verify sync_desktop_shortcuts updates stale copies cleanly
+                with (
+                    mock.patch.object(update_utils, "_known_windows_install_copies", return_value=[str(old_copy)]),
+                    mock.patch.object(update_utils.subprocess, "run", return_value=mock.MagicMock(returncode=0, stdout="1")),
+                ):
+                    res = update_utils.sync_desktop_shortcuts(str(src), create_if_missing=False, sync_copies=True)
+                    self.assertTrue(res["ok"])
+                    self.assertEqual(res["synced_copies"], 1)
+                    self.assertEqual(old_copy.read_bytes(), b"NEW_VER_261")
 
 
 if __name__ == "__main__":

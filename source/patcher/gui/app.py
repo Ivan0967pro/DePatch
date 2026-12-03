@@ -15,6 +15,7 @@ from patcher.utils.update import (
     get_last_release_info,
     perform_self_update,
     cleanup_stale_update_files,
+    sync_desktop_shortcuts,
 )
 from patcher.core.engine import (
     discover_all,
@@ -849,6 +850,8 @@ def run_gui(skip_update_check=False, _test_hook=None):
         def _startup_init(self):
             def _work():
                 cleanup_stale_update_files()
+                if getattr(sys, "frozen", False):
+                    sync_desktop_shortcuts(create_if_missing=False, sync_copies=True)
                 guard_init = ensure_guard_enabled_by_default()
                 st = self._collect_state()
                 st["guard_auto_installed"] = guard_init.get("auto_installed", False)
@@ -1642,6 +1645,17 @@ def run_gui(skip_update_check=False, _test_hook=None):
                 self._watch_stop.set()
             self.root.destroy()
 
+        def _exit_for_restart(self):
+            self._stop_busy_anim()
+            if self._watch_stop is not None:
+                self._watch_stop.set()
+            try:
+                self.root.quit()
+                self.root.destroy()
+            except Exception:
+                pass
+            os._exit(0)
+
         def _on_self_update(self):
             if self._busy or self._updating_self:
                 return
@@ -1685,7 +1699,7 @@ def run_gui(skip_update_check=False, _test_hook=None):
                     msg = res.get("message", "Обновление установлено — перезапуск...")
                     self._upd_label.configure(text=msg)
                     self._set_status(msg, THEME["ok"])
-                    self.root.after(350, self._on_close)
+                    self.root.after(200, self._exit_for_restart)
                     return
 
                 self._updating_self = False
