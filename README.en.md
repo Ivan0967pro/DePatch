@@ -1,4 +1,4 @@
-# DePatch (`v2.3.1`)
+# DePatch (`v2.4.0`)
 
 [Русский](README.md) | **English**
 
@@ -53,7 +53,7 @@ Saves `DePatch_macOS` to **Downloads**, clears quarantine attributes, links `~/.
   3. **Antigravity CLI (`agy`)** — x64 & ARM64 (`w1`, `w2`, `w4`)
   4. **VS Code Extension** (`google.google-antigravity-*` + `~/.gemini/bin/antigravity`, including Snap and Flatpak paths)
 - **Safe & Reversible:** Creates `.agybak` / `.bak` / `.vscodebak` backups before modifying any file; uses targeted offset writes on Windows (<2 ms) and symlink-safe `atomic_replace_posix` + ad-hoc `codesign` on POSIX/macOS.
-- **Built-in Network Diagnostics & Smart Launch/Auth Logs:** Checks DNS and TCP:443 reachability, tracks Antigravity 2.0 & IDE startup/sign-in stages in real time (`--watch-launch` / GUI button), and exports a privacy-scrubbed diagnostic report (tokens, emails, and OS usernames automatically redacted) to `~/.depatch/reports/` and the clipboard (`--diagnose` or automatically when an error occurs).
+- **Built-in Network Diagnostics, Anonymous Device Profile & Smart Launch/Auth/Chat Logs:** Checks DNS and TCP:443 reachability, parses Antigravity 2.0 `language_server.log` (auth success, region/eligibility rejections, CloudCode API, conversation/chat readiness) and IDE logs in real time (`--watch-launch`), preserves cross-restart monitor history in `session_trace.log`, includes an anonymous technical device profile (OS, model, CPU, RAM — zero serials, HWIDs, hostnames, or personal data), and provides GUI buttons for **Watch Launch**, **Copy Report**, **Save Log...**, and **Clear Logs** (`--diagnose`, `--clear-logs`).
 
 ---
 

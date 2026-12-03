@@ -49,6 +49,7 @@ def _print_help():
     print("  --status                 Показать найденные цели, статус и Update Guard")
     print("  --diagnose               Умная диагностика входа Antigravity (отчёт в файл и буфер)")
     print("  --watch-launch           Отслеживать запуск/вход Antigravity в реальном времени")
+    print("  --clear-logs             Очистить локальный журнал и хронологию монитора")
     print("  --guard                  Запустить фоновый Update Guard (защита от обновлений)")
     print("  --guard-once             Однократно проверить и восстановить доступ после обновлений")
     print("  --no-color               Отключить ANSI-цвета в консоли")
@@ -141,6 +142,15 @@ def main(argv=None):
         setup_console()
         from patcher.cli import run_watch_launch
         return run_watch_launch()
+
+    if "--clear-logs" in argv:
+        _attach_windows_console(allocate_if_missing=False)
+        setup_console()
+        from patcher.core.diagnostics import clear_diagnostic_logs
+        from patcher.utils.console import ok
+        res = clear_diagnostic_logs(remove_reports=False)
+        ok(res["message"])
+        return 0
 
     if "--patch-all" in argv:
         _attach_windows_console(allocate_if_missing=False)

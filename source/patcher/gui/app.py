@@ -33,6 +33,7 @@ from patcher.core.guard import (
     append_guard_log,
 )
 from patcher.core.diagnostics import (
+    clear_diagnostic_logs,
     copy_to_clipboard,
     export_diagnostic_report,
     watch_antigravity_session,
@@ -598,6 +599,12 @@ def run_gui(skip_update_check=False):
             log_btns = tk.Frame(log_head, bg=THEME["bg"])
             log_btns.pack(side="right")
 
+            self._btn_clear_logs = FlatButton(
+                log_btns, "Очистить", command=self._on_clear_logs, variant="secondary", padx=8, pady=2
+            )
+            self._btn_clear_logs.pack(side="right", padx=(6, 0))
+            self._all_buttons.append(self._btn_clear_logs)
+
             self._btn_save_report = FlatButton(
                 log_btns, "Сохранить лог...", command=self._on_save_report_as, variant="secondary", padx=9, pady=2
             )
@@ -778,12 +785,12 @@ def run_gui(skip_update_check=False):
                 for ln in logs:
                     tag = None
                     low = ln.lower()
-                    if any(w in low for w in ("ошибка", "не удалось", "нет доступа", "заблокирован", "сбой")):
+                    if any(w in low for w in ("ошибка", "не удалось", "нет доступа", "заблокирован", "сбой", "отказ по региону")):
                         tag = "err"
+                    elif any(w in low for w in ("вход успешен", "чат загружен", "чат активен", "список моделей получен", "успешно", "восстановлен", "актуальны", "включена", "установлена", "в порядке", "очищен")):
+                        tag = "ok"
                     elif any(w in low for w in ("предупреждени", "монитор", "диагностик")):
                         tag = "warn"
-                    elif any(w in low for w in ("успешно", "восстановлен", "актуальны", "включена", "установлена", "в порядке")):
-                        tag = "ok"
                     if tag:
                         self._log_text.insert("end", ln + "\n", (tag,))
                     else:
@@ -1171,6 +1178,18 @@ def run_gui(skip_update_check=False):
                 self._set_status(f"Умный лог сохранён: {os.path.basename(dest)}{extra}.", THEME["ok"])
 
             self._run_async("Сохранение умного диагностического лога...", _work, _done)
+
+        def _on_clear_logs(self):
+            def _work():
+                res = clear_diagnostic_logs(remove_reports=False)
+                return res, self._collect_state()
+
+            def _done(payload):
+                res, st = payload
+                self._render_state(st)
+                self._set_status(res.get("message", "Журнал очищен."), THEME["ok"])
+
+            self._run_async("Очистка журнала...", _work, _done)
 
         def _on_toggle_watch(self):
             if self._watch_active:

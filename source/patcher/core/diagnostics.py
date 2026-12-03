@@ -1,7 +1,8 @@
-"""Умная диагностика, отслеживание этапов запуска/входа Antigravity и экспорт отчётов."""
+"""Умная диагностика, анонимный профиль устройства, отслеживание этапов входа Antigravity и экспорт отчётов."""
 
 import ctypes
 import glob
+import locale
 import os
 import platform
 import re
@@ -9,13 +10,12 @@ import subprocess
 import sys
 import time
 
-from patcher.constants import APP_NAME, VERSION
+from patcher.constants import VERSION
 from patcher.core.engine import (
     check_network_diagnostics,
     discover_all,
     get_protected_targets,
     get_state_dir,
-    load_config,
 )
 from patcher.core.guard import (
     append_guard_log,
@@ -29,16 +29,36 @@ from patcher.utils.file import fix_posix_permissions, get_posix_invoking_user_ho
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
 _SECRET_KV_RE = re.compile(
-    r"(?i)((?:bearer\s+|ya29\.|AIza|#t=|[?&](?:token|access_token|refresh_token|id_token|code|key|auth)=|"
-    r"(?:access_token|refresh_token|id_token|authorization|cookie|x-goog-api-key)\s*[:=]\s*[\"']?))"
+    r"(?i)((?:bearer\s+|ya29\.|AIza|#t=|"
+    r"[?&](?:token|access_token|refresh_token|id_token|code|key|auth)=|"
+    r"(?<![a-z0-9_])(?:access_token|refresh_token|id_token|authorization|cookie|x-goog-api-key|api_key)\s*[:=]\s*[\"']?))"
     r"[A-Za-z0-9._\-/+=]{6,}"
 )
-_CONV_ID_RE = re.compile(r"(?i)(conversationId=)[0-9a-f-]{8,}")
+_CONV_ID_RE = re.compile(r"(?i)((?:conversationId|cascade_id)[=:])[0-9a-f-]{8,}")
 _WIN_USER_RE = re.compile(r"(?i)([A-Z]:\\Users\\)([^\\/\s\"']+)")
 _MAC_USER_RE = re.compile(r"(/Users/)([^/\s\"']+)")
 _LINUX_USER_RE = re.compile(r"(/home/)([^/\s\"']+)")
 
 _ALLOWED_PATH_PLACEHOLDERS = {"user", "name", "username", "example", "public", "default", "<user>"}
+
+_GLOG_LINE_RE = re.compile(
+    r"^(?:ERROR:\s*logging before (?:google|flag)\.Init:\s*)?"
+    r"([IWEF])(\d{4})\s+(\d{2}:\d{2}:\d{2})(?:\.\d+)?\s+\d+\s+([^\]]+)\]\s*(.*)$"
+)
+
+_OEM_PLACEHOLDERS = {
+    "",
+    "to be filled by o.e.m.",
+    "default string",
+    "system product name",
+    "system manufacturer",
+    "not specified",
+    "not applicable",
+    "none",
+    "unknown",
+    "o.e.m.",
+    "oem",
+}
 
 
 def sanitize_text(text):
@@ -76,6 +96,301 @@ def get_reports_dir():
     os.makedirs(d, exist_ok=True)
     fix_posix_permissions(d)
     return d
+
+
+def _session_trace_path():
+    return os.path.join(get_state_dir(), "session_trace.log")
+
+
+def append_session_trace(message):
+    """Записывает очищенную от приватных данных строку в хронологию живого монитора."""
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{ts}] {sanitize_text(message)}\n"
+    p = _session_trace_path()
+    try:
+        if os.path.isfile(p) and os.path.getsize(p) > 256 * 1024:
+            with open(p, "r", encoding="utf-8", errors="replace") as f:
+                tail = f.readlines()[-200:]
+            with open(p, "w", encoding="utf-8", newline="\n") as f:
+                f.writelines(tail)
+        with open(p, "a", encoding="utf-8", newline="\n") as f:
+            f.write(line)
+        fix_posix_permissions(p)
+    except OSError:
+        pass
+    return line.strip()
+
+
+def read_session_trace(limit=60):
+    p = _session_trace_path()
+    if not os.path.isfile(p):
+        return []
+    try:
+        with open(p, "r", encoding="utf-8", errors="replace") as f:
+            lines = [ln.rstrip("\r\n") for ln in f.readlines()]
+        return lines[-limit:]
+    except OSError:
+        return []
+
+
+def clear_diagnostic_logs(remove_reports=False):
+    """Очищает локальный журнал DePatch (guard.log) и хронологию монитора (session_trace.log)."""
+    state_dir = get_state_dir()
+    guard_log = os.path.join(state_dir, "guard.log")
+    trace_log = _session_trace_path()
+    cleared = []
+
+    for path in (guard_log, trace_log):
+        try:
+            if os.path.isfile(path):
+                with open(path, "w", encoding="utf-8", newline="\n") as f:
+                    f.write("")
+                fix_posix_permissions(path)
+                cleared.append(os.path.basename(path))
+        except OSError:
+            pass
+
+    removed_reports = 0
+    if remove_reports:
+        rdir = get_reports_dir()
+        for fpath in glob.glob(os.path.join(rdir, "depatch_report_*.txt")):
+            try:
+                os.remove(fpath)
+                removed_reports += 1
+            except OSError:
+                pass
+
+    append_guard_log("Журнал DePatch очищен пользователем.")
+    return {
+        "ok": True,
+        "cleared": cleared,
+        "removed_reports": removed_reports,
+        "message": "Журнал DePatch и хронология монитора очищены.",
+    }
+
+
+def _clean_hw_str(value):
+    s = re.sub(r"\s+", " ", str(value or "")).strip()
+    if s.lower() in _OEM_PLACEHOLDERS:
+        return ""
+    return s
+
+
+def _detect_ag2_bundle_type(targets):
+    for t in targets or []:
+        if t.get("id") == "manager" and t.get("found") and t.get("path"):
+            res_dir = os.path.dirname(os.path.dirname(t["path"]))
+            unpacked_pkg = os.path.join(res_dir, "app", "package.json")
+            asar_file = os.path.join(res_dir, "app.asar")
+            if os.path.isfile(unpacked_pkg):
+                return "распакованный app/package.json (Rudex / custom)"
+            if os.path.isfile(asar_file):
+                return "стандартный app.asar"
+    return "не определено"
+
+
+def collect_device_profile(targets=None):
+    """Собирает строго анонимный технический профиль устройства для open-source диагностики.
+
+    НЕ собирает и НЕ сохраняет: имя ПК (hostname), имя пользователя, IP/MAC-адреса,
+    серийные номера BIOS/дисков, HWID/UUID, токены или содержимое переписок.
+    """
+    os_name = platform.system()
+    arch = platform.machine() or "unknown"
+    os_label = f"{os_name} {platform.release()} ({arch})"
+    device_model = ""
+    form_factor = "не определено"
+    cpu_model = _clean_hw_str(platform.processor())
+    ram_gb = None
+    session_env = ""
+
+    if os.name == "nt":
+        try:
+            ver = sys.getwindowsversion()
+            win_gen = "11" if ver.build >= 22000 else platform.release()
+            os_label = f"Windows {win_gen} (Build {ver.build}, {arch})"
+        except Exception:
+            pass
+
+        try:
+            import winreg
+
+            def _reg_str(subkey, val_name):
+                try:
+                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, subkey) as k:
+                        v, _ = winreg.QueryValueEx(k, val_name)
+                        return _clean_hw_str(v)
+                except OSError:
+                    return ""
+
+            manuf = _reg_str(r"HARDWARE\DESCRIPTION\System\BIOS", "SystemManufacturer")
+            prod = _reg_str(r"HARDWARE\DESCRIPTION\System\BIOS", "SystemProductName")
+            if not prod:
+                manuf = manuf or _reg_str(r"HARDWARE\DESCRIPTION\System\BIOS", "BaseBoardManufacturer")
+                prod = _reg_str(r"HARDWARE\DESCRIPTION\System\BIOS", "BaseBoardProduct")
+            if manuf and prod and manuf.lower() not in prod.lower():
+                device_model = f"{manuf} {prod}"
+            else:
+                device_model = prod or manuf
+
+            reg_cpu = _reg_str(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString")
+            if reg_cpu:
+                cpu_model = reg_cpu
+        except Exception:
+            pass
+
+        try:
+            class _MEMSTAT(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            ms = _MEMSTAT()
+            ms.dwLength = ctypes.sizeof(_MEMSTAT)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                ram_gb = round(ms.ullTotalPhys / (1024 ** 3), 1)
+        except Exception:
+            pass
+
+        try:
+            class _PWRSTAT(ctypes.Structure):
+                _fields_ = [
+                    ("ACLineStatus", ctypes.c_byte),
+                    ("BatteryFlag", ctypes.c_byte),
+                    ("BatteryLifePercent", ctypes.c_byte),
+                    ("SystemStatusFlag", ctypes.c_byte),
+                    ("BatteryLifeTime", ctypes.c_ulong),
+                    ("BatteryFullLifeTime", ctypes.c_ulong),
+                ]
+
+            ps = _PWRSTAT()
+            if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(ps)):
+                form_factor = "ПК (стационарный)" if (ps.BatteryFlag & 128) else "Ноутбук / устройство с батареей"
+        except Exception:
+            pass
+
+    elif sys.platform == "darwin":
+        mac_ver = platform.mac_ver()[0] or platform.release()
+        os_label = f"macOS {mac_ver} ({arch})"
+        for cmd, key in (
+            (["sysctl", "-n", "hw.model"], "model"),
+            (["sysctl", "-n", "machdep.cpu.brand_string"], "cpu"),
+            (["sysctl", "-n", "hw.memsize"], "ram"),
+        ):
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+                if r.returncode == 0:
+                    val = r.stdout.strip()
+                    if key == "model":
+                        device_model = _clean_hw_str(val)
+                        form_factor = "Ноутбук (MacBook)" if "macbook" in device_model.lower() else "Настольный Mac"
+                    elif key == "cpu" and val:
+                        cpu_model = _clean_hw_str(val)
+                    elif key == "ram" and val.isdigit():
+                        ram_gb = round(int(val) / (1024 ** 3), 1)
+            except Exception:
+                pass
+
+    else:
+        distro = ""
+        try:
+            with open("/etc/os-release", "r", encoding="utf-8") as f:
+                for ln in f:
+                    if ln.startswith("PRETTY_NAME="):
+                        distro = ln.split("=", 1)[1].strip().strip('"')
+                        break
+        except OSError:
+            pass
+        if distro:
+            os_label = f"{distro} (kernel {platform.release()}, {arch})"
+
+        if os.environ.get("WAYLAND_DISPLAY"):
+            session_env = "Wayland"
+        elif os.environ.get("DISPLAY"):
+            session_env = "X11"
+        else:
+            session_env = "headless / SSH"
+
+        try:
+            dmi_base = "/sys/devices/virtual/dmi/id"
+            vendor = ""
+            prod = ""
+            for fn, target in (("sys_vendor", "v"), ("product_name", "p")):
+                fp = os.path.join(dmi_base, fn)
+                if os.path.isfile(fp):
+                    txt = _clean_hw_str(open(fp, "r", encoding="utf-8", errors="replace").read())
+                    if target == "v":
+                        vendor = txt
+                    else:
+                        prod = txt
+            if vendor and prod and vendor.lower() not in prod.lower():
+                device_model = f"{vendor} {prod}"
+            else:
+                device_model = prod or vendor
+        except OSError:
+            pass
+
+        try:
+            ps_dir = "/sys/class/power_supply"
+            if os.path.isdir(ps_dir):
+                has_bat = any(name.upper().startswith("BAT") for name in os.listdir(ps_dir))
+                form_factor = "Ноутбук / устройство с батареей" if has_bat else "ПК / сервер"
+        except OSError:
+            pass
+
+        try:
+            with open("/proc/cpuinfo", "r", encoding="utf-8", errors="replace") as f:
+                for ln in f:
+                    if ln.lower().startswith("model name") and ":" in ln:
+                        cpu_model = _clean_hw_str(ln.split(":", 1)[1])
+                        break
+        except OSError:
+            pass
+
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8", errors="replace") as f:
+                for ln in f:
+                    if ln.startswith("MemTotal:"):
+                        kb = int(ln.split()[1])
+                        ram_gb = round(kb / (1024 ** 2), 1)
+                        break
+        except Exception:
+            pass
+
+    proxy_set = any(
+        bool(os.environ.get(k))
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+    )
+    try:
+        os_locale = locale.getlocale()[0] or locale.getpreferredencoding(False) or "unknown"
+    except Exception:
+        os_locale = "unknown"
+
+    run_mode = "автономный бинарник (PyInstaller)" if getattr(sys, "frozen", False) else f"из исходников (Python {platform.python_version()})"
+    threads = os.cpu_count() or 0
+
+    return {
+        "os": os_label,
+        "arch": arch,
+        "form_factor": form_factor,
+        "device_model": device_model or "не определено",
+        "cpu": f"{cpu_model} ({threads} потоков)" if cpu_model and threads else (cpu_model or f"{threads} потоков"),
+        "ram_gb": f"{ram_gb} ГБ" if ram_gb is not None else "не определено",
+        "session_env": session_env,
+        "locale": str(os_locale),
+        "proxy_env": proxy_set,
+        "admin": bool(is_admin()),
+        "run_mode": run_mode,
+        "ag2_bundle_type": _detect_ag2_bundle_type(targets),
+    }
 
 
 def _antigravity_config_roots():
@@ -160,7 +475,7 @@ def discover_antigravity_log_sources(roots=None):
 
 
 def _read_tail_lines(path, max_lines=600, max_bytes=262144):
-    """Быстро читает последние строки лог-файла без загрузки гигабайтных файлов в память."""
+    """Быстро читает последние строки лог-файла без загрузки больших файлов в память."""
     if not path or not os.path.isfile(path):
         return []
     try:
@@ -182,7 +497,32 @@ def _read_tail_lines(path, max_lines=600, max_bytes=262144):
 
 def _extract_timestamp(line):
     m = re.search(r"(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})", line)
-    return m.group(1) if m else ""
+    if m:
+        return m.group(1)
+    gm = _GLOG_LINE_RE.match(line.strip())
+    if gm:
+        return gm.group(3)
+    return ""
+
+
+def parse_glog_line(raw_line):
+    """Разбирает строку Go/glog формата `language_server.log` на (severity, time, src, body)."""
+    s = raw_line.strip()
+    m = _GLOG_LINE_RE.match(s)
+    if not m:
+        return "", "", "", s
+    return m.group(1), m.group(3), m.group(4).strip(), m.group(5).strip()
+
+
+def _is_benign_ls_noise(src_file, body):
+    """Отсекает заведомо безвредный системный шум language_server.log."""
+    low_src = (src_file or "").lower()
+    low_body = (body or "").lower()
+    if "cs path /usr/bin/cs invalid" in low_body or "failed to get cs path" in low_body:
+        return True
+    if any(n in low_src for n in ("llm_monitor.go", "monitor_config_manager", "monitoring.go", "runner.go")):
+        return True
+    return False
 
 
 def _slice_last_ag2_session(lines):
@@ -253,24 +593,63 @@ def _count_recent_crashes(crashes_dir, max_age_sec=86400):
     return count
 
 
-_GLOG_BENIGN_INFO_RE = re.compile(r"^ERROR:\s*logging before (?:google|flag)\.Init:\s*I\d{4}\b")
+_ELIGIBILITY_ERROR_MARKERS = (
+    "this account is not eligible",
+    "location_not_eligible",
+    "ccpa_ineligible",
+    "account_state_invalid",
+    "user location is not supported",
+    "location is not supported",
+    "ineligible_reason",
+    "not eligible for antigravity",
+)
 
+_AUTH_ERROR_MARKERS = (
+    "no stored token",
+    "keyring error",
+    "oauth2: token refresh",
+    "failed to compute token",
+    "failed to fetchlicenses",
+    "do not have a valid license",
+    "#3501",
+    "unauthenticated",
+    "permission_denied",
+    "permission denied",
+    "failure_details",
+    "auth failed",
+    "has_token=false",
+    "has_valid_auth=false",
+    "hasvalidauth=false",
+)
 
-def _is_benign_glog_info(line):
-    return bool(_GLOG_BENIGN_INFO_RE.match(line.strip()))
+_NET_ERROR_MARKERS = (
+    "no such host",
+    "err_name_not_resolved",
+    "err_connection_refused",
+    "err_ssl_protocol_error",
+    "x509:",
+    "context deadline exceeded",
+    "connection reset by peer",
+    "eof",
+)
 
 
 def _parse_ag2_stages(session_lines, ls_lines):
-    """Разбирает этапы запуска и инициализации входа Antigravity 2.0."""
+    """Разбирает полный цикл Antigravity 2.0: запуск → Hub → авторизация/регион → CloudCode → чат."""
     stages = [
         {"id": "ag2_start", "label": "Запуск Antigravity 2.0", "status": "pending", "time": "", "detail": ""},
         {"id": "ag2_ls_spawn", "label": "Старт language_server", "status": "pending", "time": "", "detail": ""},
         {"id": "ag2_hub_port", "label": "Поднятие локального Hub-сервера", "status": "pending", "time": "", "detail": ""},
-        {"id": "ag2_auth_bootstrap", "label": "Инициализация окна входа (AuthBootstrap)", "status": "pending", "time": "", "detail": ""},
+        {"id": "ag2_auth_bootstrap", "label": "Загрузка интерфейса входа (AuthBootstrap)", "status": "pending", "time": "", "detail": ""},
+        {"id": "ag2_auth_result", "label": "Авторизация и проверка доступа/региона", "status": "pending", "time": "", "detail": ""},
+        {"id": "ag2_cloudcode", "label": "Запросы CloudCode API (профиль и модели)", "status": "pending", "time": "", "detail": ""},
+        {"id": "ag2_chat_ready", "label": "Загрузка чатов и работа моделей", "status": "pending", "time": "", "detail": ""},
         {"id": "ag2_updater", "label": "Фоновая проверка обновлений", "status": "pending", "time": "", "detail": ""},
     ]
     by_id = {s["id"]: s for s in stages}
     errors = []
+    ls_key_lines = []
+    cc_endpoints = []
 
     for raw in session_lines:
         ln = sanitize_text(raw)
@@ -300,20 +679,88 @@ def _parse_ag2_stages(session_lines, ls_lines):
             if cleaned and not cleaned.endswith("[error]"):
                 errors.append(f"[AG2 main.log] {cleaned[:260]}")
 
-    for raw in ls_lines[-150:]:
-        ln = sanitize_text(raw).strip()
-        if not ln or _is_benign_glog_info(ln):
+    for raw in ls_lines[-400:]:
+        cleaned = sanitize_text(raw).strip()
+        if not cleaned:
             continue
-        low = ln.lower()
-        if any(k in low for k in ("error", "fatal", "panic", "user location", "not supported", "3501", "valid license", "no such host", "unauthenticated", "permission denied", "http 400", "http 401", "http 403", "http 500", "status=400", "status=401", "status=403", "status=500")):
-            errors.append(f"[AG2 language_server.log] {ln[:260]}")
+        sev, ts, src, body = parse_glog_line(cleaned)
+        if _is_benign_ls_noise(src, body):
+            continue
+        low = body.lower()
+
+        if "starting language server process" in low:
+            if by_id["ag2_ls_spawn"]["status"] == "pending":
+                by_id["ag2_ls_spawn"].update(status="ok", time=ts, detail="language_server стартовал")
+            ls_key_lines.append(f"[{ts or '--'}] {body[:200]}")
+        elif "initialized server successfully" in low:
+            if by_id["ag2_hub_port"]["status"] == "pending":
+                by_id["ag2_hub_port"].update(status="ok", time=ts, detail=body[:90])
+            ls_key_lines.append(f"[{ts or '--'}] {body[:200]}")
+        elif "serving ui bundle from embedded assets" in low:
+            if by_id["ag2_auth_bootstrap"]["status"] == "pending":
+                by_id["ag2_auth_bootstrap"].update(status="ok", time=ts, detail="UI bundle загружен")
+        elif "auth succeeded" in low:
+            by_id["ag2_auth_result"].update(status="ok", time=ts, detail="Auth succeeded (вход подтверждён)")
+            ls_key_lines.append(f"[{ts or '--'}] {body[:200]}")
+        elif "[auth-status]" in low:
+            ls_key_lines.append(f"[{ts or '--'}] {body[:200]}")
+            if "has_token=true" in low:
+                if by_id["ag2_auth_result"]["status"] != "error":
+                    by_id["ag2_auth_result"].update(status="ok", time=ts, detail="Auth token активен (has_token=true)")
+            elif any(m in low for m in ("has_token=false", "failure_details", "ineligible", "not_eligible", "error")):
+                by_id["ag2_auth_result"].update(status="error", time=ts, detail=body[:140])
+                errors.append(f"[AG2 language_server.log] {body[:260]}")
+        elif any(m in low for m in _ELIGIBILITY_ERROR_MARKERS):
+            by_id["ag2_auth_result"].update(status="error", time=ts, detail=body[:140])
+            errors.append(f"[AG2 language_server.log] {body[:260]}")
+            ls_key_lines.append(f"[{ts or '--'}] [ERR] {body[:200]}")
+        elif any(m in low for m in _AUTH_ERROR_MARKERS):
+            by_id["ag2_auth_result"].update(status="error", time=ts, detail=body[:140])
+            errors.append(f"[AG2 language_server.log] {body[:260]}")
+            ls_key_lines.append(f"[{ts or '--'}] [ERR] {body[:200]}")
+
+        # CloudCode API & загрузка моделей
+        for ep in ("loadCodeAssist", "onboardUser", "fetchAvailableModels"):
+            if f"v1internal:{ep.lower()}" in low:
+                if ep not in cc_endpoints:
+                    cc_endpoints.append(ep)
+                if by_id["ag2_cloudcode"]["status"] != "error":
+                    by_id["ag2_cloudcode"].update(status="ok", time=ts, detail=", ".join(cc_endpoints))
+                ls_key_lines.append(f"[{ts or '--'}] CloudCode {ep}")
+        if "state refresh took" in low:
+            if by_id["ag2_cloudcode"]["status"] == "pending":
+                by_id["ag2_cloudcode"].update(status="ok", time=ts, detail=body[:80])
+            ls_key_lines.append(f"[{ts or '--'}] {body[:200]}")
+
+        # Появление чата и работа диалогов/моделей
+        if "[summaries] reconcile checked" in low:
+            m_conv = re.search(r"checked\s+(\d+)\s+conversations", body, re.IGNORECASE)
+            cnt = f"{m_conv.group(1)} диалогов" if m_conv else "история синхронизирована"
+            if by_id["ag2_chat_ready"]["status"] == "pending":
+                by_id["ag2_chat_ready"].update(status="ok", time=ts, detail=f"чат загружен ({cnt})")
+            ls_key_lines.append(f"[{ts or '--'}] {body[:200]}")
+        elif "v1internal:streamgeneratecontent" in low or "send_user_cascade_message" in low:
+            by_id["ag2_chat_ready"].update(status="ok", time=ts, detail="чат активен (стрим ответов модели работает)")
+            if not ls_key_lines or "streamGenerateContent" not in ls_key_lines[-1]:
+                ls_key_lines.append(f"[{ts or '--'}] Чат активен: streamGenerateContent")
+
+        # Общие ошибки уровня E / F или HTTP 4xx/5xx/сетевые ошибки
+        is_glog_err = sev in ("E", "F")
+        is_http_err = bool(re.search(r"\b(?:http|status|code)\s*[:=]?\s*(?:400|401|403|429|500|502|503)\b", low))
+        is_warn_err = sev == "W" and any(k in low for k in ("fail", "error", "denied", "ineligible", "unauth", "timeout", "refused", "invalid"))
+        if is_glog_err or is_http_err or is_warn_err:
+            tag = f"[AG2 language_server.log] [{sev or 'ERR'}] {body[:260]}"
+            if tag not in errors:
+                errors.append(tag)
+            if any(k in low for k in ("cloudcode", "loadcodeassist", "onboarduser", "fetchavailablemodels", "streamgeneratecontent")):
+                by_id["ag2_cloudcode"].update(status="error", time=ts, detail=body[:140])
 
     if by_id["ag2_start"]["status"] == "ok" and by_id["ag2_ls_spawn"]["status"] == "pending":
         by_id["ag2_ls_spawn"].update(status="error", detail="language_server не зафиксирован после старта")
     if by_id["ag2_ls_spawn"]["status"] == "ok" and by_id["ag2_hub_port"]["status"] == "pending" and by_id["ag2_auth_bootstrap"]["status"] == "pending":
         by_id["ag2_hub_port"].update(status="warn", detail="Hub-порт не подтверждён в логе текущей сессии")
 
-    return stages, errors
+    return stages, errors, ls_key_lines[-25:]
 
 
 def _parse_ide_stages(auth_lines, cloudcode_lines, main_lines, net_lines):
@@ -336,7 +783,6 @@ def _parse_ide_stages(auth_lines, cloudcode_lines, main_lines, net_lines):
         if "[error]" in low:
             errors.append(f"[IDE main.log] {ln[:260]}")
 
-    auth_states = []
     for raw in auth_lines[-150:]:
         ln = sanitize_text(raw).strip()
         low = ln.lower()
@@ -344,7 +790,6 @@ def _parse_ide_stages(auth_lines, cloudcode_lines, main_lines, net_lines):
         m = re.search(r"Auth state changed to:\s*([A-Za-z0-9_-]+)", ln)
         if m:
             st_name = m.group(1)
-            auth_states.append(st_name)
             if st_name.lower() == "validatinglogin":
                 by_id["ide_auth_validate"].update(status="ok", time=ts, detail="validatingLogin")
             elif st_name.lower() in ("success", "signedin"):
@@ -353,7 +798,7 @@ def _parse_ide_stages(auth_lines, cloudcode_lines, main_lines, net_lines):
                 by_id["ide_auth_signed_in"].update(status="error", time=ts, detail=st_name)
         elif "handleauthrefresh" in low:
             by_id["ide_auth_validate"].update(status="ok", time=ts, detail="OAuth token refresh")
-        if "[error]" in low or "failed" in low or "user location" in low or "3501" in low:
+        if any(k in low for k in ("[error]", "failed", "user location", "not eligible", "ineligible", "3501")):
             errors.append(f"[IDE auth.log] {ln[:260]}")
 
     if by_id["ide_auth_validate"]["status"] == "ok" and by_id["ide_auth_signed_in"]["status"] == "pending":
@@ -367,7 +812,7 @@ def _parse_ide_stages(auth_lines, cloudcode_lines, main_lines, net_lines):
         for ep in ("loadCodeAssist", "onboardUser", "fetchAvailableModels"):
             if ep.lower() in low and ep not in cc_ok_calls:
                 cc_ok_calls.append(ep)
-        if any(k in low for k in ("[error]", "400", "401", "403", "500", "failed", "user location", "not supported", "3501", "valid license", "no such host")):
+        if any(k in low for k in ("[error]", "400", "401", "403", "500", "failed", "user location", "not supported", "not eligible", "ineligible", "3501", "valid license", "no such host")):
             errors.append(f"[IDE cloudcode.log] {ln[:260]}")
             by_id["ide_cloudcode"].update(status="error", time=ts, detail=ln[-120:])
         elif cc_ok_calls and by_id["ide_cloudcode"]["status"] != "error":
@@ -382,10 +827,11 @@ def _parse_ide_stages(auth_lines, cloudcode_lines, main_lines, net_lines):
     return stages, errors
 
 
-def classify_problems(targets, network_res, ag2_stages, ide_stages, recent_errors, recent_crashes=0):
+def classify_problems(targets, network_res, ag2_stages, ide_stages, recent_errors, recent_crashes=0, session_trace=None):
     """Классифицирует найденные сбои и формирует точные причины + рекомендации."""
     problems = []
-    joined_errors = "\n".join(recent_errors).lower()
+    combined_lines = list(recent_errors or []) + list(session_trace or [])
+    joined_errors = "\n".join(combined_lines).lower()
 
     for t in targets:
         if not t.get("found"):
@@ -414,27 +860,27 @@ def classify_problems(targets, network_res, ag2_stages, ide_stages, recent_error
             "hint": network_res.get("message", "Проверьте DNS / VPN."),
         })
 
-    if "user location is not supported" in joined_errors or "location is not supported" in joined_errors:
+    if any(m in joined_errors for m in _ELIGIBILITY_ERROR_MARKERS):
         problems.append({
-            "code": "REGION_HTTP_400",
+            "code": "REGION_OR_ELIGIBILITY_BLOCK",
             "severity": "error",
-            "title": "Сервер Google вернул отказ по региону (HTTP 400: User location is not supported)",
-            "hint": "Проверьте статус компонентов в DePatch; если всё применено, смените DNS или VPN/аккаунт.",
+            "title": "Ограничение региона / eligibility аккаунта в логах Antigravity",
+            "hint": "Проверьте, что нужный компонент обработан в DePatch и перезапущен. Если ошибка остаётся на обработанном клиенте, проверьте DNS/VPN или аккаунт.",
         })
 
-    if "#3501" in joined_errors or "do not have a valid license" in joined_errors:
+    if "#3501" in joined_errors or "do not have a valid license" in joined_errors or "failed to fetchlicenses" in joined_errors:
         problems.append({
             "code": "LICENSE_ERROR_3501",
             "severity": "error",
-            "title": "Ошибка лицензии аккаунта (#3501 / HTTP 500)",
+            "title": "Ошибка лицензии аккаунта (#3501 / FetchLicenses / HTTP 500)",
             "hint": "Серверная ошибка на стороне аккаунта Google API — попробуйте войти под другим аккаунтом.",
         })
 
-    if any(k in joined_errors for k in ("err_name_not_resolved", "no such host", "err_ssl_protocol_error", "err_connection_refused")):
+    if any(k in joined_errors for k in ("err_name_not_resolved", "no such host", "err_ssl_protocol_error", "err_connection_refused", "x509:")):
         problems.append({
             "code": "LOG_NETWORK_ERROR",
             "severity": "warn",
-            "title": "Сетевые или прокси-ошибки в логах Antigravity",
+            "title": "Сетевые или SSL/прокси-ошибки в логах Antigravity",
             "hint": "В логах зафиксированы разрывы DNS/SSL/соединения. Проверьте VPN, системный прокси или DNS.",
         })
 
@@ -459,16 +905,19 @@ def classify_problems(targets, network_res, ag2_stages, ide_stages, recent_error
 
 
 def analyze_antigravity_launch(roots=None, targets=None, check_network=True):
-    """Выполняет полный умный анализ этапов запуска/входа Antigravity и состояния DePatch."""
+    """Выполняет полный умный анализ устройства, этапов запуска/входа/чата Antigravity и состояния DePatch."""
     if targets is None:
         targets = discover_all()
+    device = collect_device_profile(targets=targets)
     sources = discover_antigravity_log_sources(roots=roots)
     network_res = check_network_diagnostics(timeout=3.0) if check_network else None
 
     ag2_raw = _read_tail_lines(sources["ag2_main"], max_lines=500) if sources["ag2_main"] else []
     ag2_session = _slice_last_ag2_session(ag2_raw) if ag2_raw else []
-    ag2_ls_raw = _read_tail_lines(sources["ag2_ls"], max_lines=200) if sources["ag2_ls"] else []
-    ag2_stages, ag2_errors = _parse_ag2_stages(ag2_session, ag2_ls_raw) if (ag2_session or ag2_ls_raw) else ([], [])
+    ag2_ls_raw = _read_tail_lines(sources["ag2_ls"], max_lines=400) if sources["ag2_ls"] else []
+    ag2_stages, ag2_errors, ag2_ls_events = (
+        _parse_ag2_stages(ag2_session, ag2_ls_raw) if (ag2_session or ag2_ls_raw) else ([], [], [])
+    )
 
     ide_auth = _read_tail_lines(sources["ide_auth"], max_lines=150) if sources["ide_auth"] else []
     ide_cc = _read_tail_lines(sources["ide_cloudcode"], max_lines=150) if sources["ide_cloudcode"] else []
@@ -479,7 +928,16 @@ def analyze_antigravity_launch(roots=None, targets=None, check_network=True):
 
     recent_errors = (ag2_errors + ide_errors)[-40:]
     recent_crashes = _count_recent_crashes(sources["crashes_dir"])
-    problems = classify_problems(targets, network_res, ag2_stages, ide_stages, recent_errors, recent_crashes)
+    session_trace = read_session_trace(limit=40)
+    problems = classify_problems(
+        targets,
+        network_res,
+        ag2_stages,
+        ide_stages,
+        recent_errors,
+        recent_crashes,
+        session_trace=session_trace,
+    )
 
     if any(p["severity"] == "error" for p in problems):
         severity = "error"
@@ -500,15 +958,18 @@ def analyze_antigravity_launch(roots=None, targets=None, check_network=True):
         "ok": severity != "error",
         "severity": severity,
         "summary": summary,
+        "device": device,
         "targets": targets,
         "network": network_res,
         "guard": get_autostart_status(),
         "protected": get_protected_targets() or [],
         "ag2_stages": ag2_stages,
         "ide_stages": ide_stages,
-        "ag2_session_tail": [sanitize_text(ln) for ln in ag2_session[-25:]],
-        "ide_auth_tail": [sanitize_text(ln) for ln in ide_auth[-20:]],
-        "ide_cloudcode_tail": [sanitize_text(ln) for ln in ide_cc[-20:]],
+        "ag2_ls_events": ag2_ls_events,
+        "ag2_session_tail": [sanitize_text(ln) for ln in ag2_session[-20:]],
+        "ide_auth_tail": [sanitize_text(ln) for ln in ide_auth[-15:]],
+        "ide_cloudcode_tail": [sanitize_text(ln) for ln in ide_cc[-15:]],
+        "session_trace": session_trace,
         "recent_errors": recent_errors,
         "recent_crashes": recent_crashes,
         "problems": problems,
@@ -523,15 +984,32 @@ def build_diagnostic_report(analysis=None, trigger_reason="", extra_notes=None):
     if analysis is None:
         analysis = analyze_antigravity_launch()
 
+    dev = analysis.get("device") or collect_device_profile(targets=analysis.get("targets"))
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
     lines = [
         f"=== DePatch Smart Diagnostic Report (v{VERSION}) ===",
         f"Время: {ts}",
-        f"ОС: {platform.system()} {platform.release()} ({platform.machine()}) | Python {platform.python_version()} | Admin: {'да' if is_admin() else 'нет'}",
     ]
     if trigger_reason:
         lines.append(f"Повод отчёта: {sanitize_text(trigger_reason)}")
     lines.append(f"Итог: {analysis['summary']}")
+    lines.append("")
+
+    # 0. Анонимный профиль устройства и окружения
+    lines.append("--- 0. УСТРОЙСТВО И ОКРУЖЕНИЕ (АНОНИМНО) ---")
+    lines.append(f"  ОС: {dev.get('os', 'не определено')}")
+    lines.append(f"  Устройство: {dev.get('form_factor', '—')} | Модель: {dev.get('device_model', '—')}")
+    lines.append(f"  CPU: {dev.get('cpu', '—')} | RAM: {dev.get('ram_gb', '—')}")
+    env_parts = [
+        f"Режим: {dev.get('run_mode', '—')}",
+        f"Admin: {'да' if dev.get('admin') else 'нет'}",
+        f"Локаль: {dev.get('locale', '—')}",
+        f"Прокси (env): {'да' if dev.get('proxy_env') else 'нет'}",
+    ]
+    if dev.get("session_env"):
+        env_parts.append(f"Графика: {dev['session_env']}")
+    lines.append("  " + " | ".join(env_parts))
+    lines.append(f"  Сборка Antigravity 2.0: {dev.get('ag2_bundle_type', '—')}")
     lines.append("")
 
     # 1. Проблемы
@@ -567,8 +1045,8 @@ def build_diagnostic_report(analysis=None, trigger_reason="", extra_notes=None):
         lines.append(f"  Активные процессы: {proc_str}")
     lines.append("")
 
-    # 3. Этапы запуска и входа Antigravity
-    lines.append("--- 3. ЭТАПЫ ЗАПУСКА И ВХОДА ANTIGRAVITY ---")
+    # 3. Этапы запуска, входа и чата Antigravity
+    lines.append("--- 3. ЭТАПЫ ЗАПУСКА, ВХОДА И ЧАТА ANTIGRAVITY ---")
     st_icon = {"ok": "OK", "warn": "WARN", "error": "ERR", "pending": "--"}
     if analysis.get("ag2_stages"):
         lines.append("  [Antigravity 2.0]")
@@ -599,27 +1077,41 @@ def build_diagnostic_report(analysis=None, trigger_reason="", extra_notes=None):
     # 5. Ошибки из логов Antigravity
     if analysis.get("recent_errors"):
         lines.append("--- 5. ПОСЛЕДНИЕ ОШИБКИ В ЛОГАХ ANTIGRAVITY ---")
-        for err_ln in analysis["recent_errors"][-20:]:
+        for err_ln in analysis["recent_errors"][-25:]:
             lines.append(f"  {err_ln}")
         lines.append("")
 
-    # 6. Хвост последней сессии
+    # 6. Хронология живого монитора (сохраняется даже после перезапуска Antigravity)
+    if analysis.get("session_trace"):
+        lines.append("--- 6. ХРОНОЛОГИЯ ЖИВОГО МОНИТОРА ВХОДА (~/.depatch/session_trace.log) ---")
+        for ln in analysis["session_trace"][-30:]:
+            lines.append(f"  {ln}")
+        lines.append("")
+
+    # 7. Ключевые события language_server.log текущей сессии
+    if analysis.get("ag2_ls_events"):
+        lines.append("--- 7. КЛЮЧЕВЫЕ СОБЫТИЯ LANGUAGE_SERVER (ТЕКУЩАЯ СЕССИЯ) ---")
+        for ln in analysis["ag2_ls_events"][-20:]:
+            lines.append(f"  {ln}")
+        lines.append("")
+
+    # 8. Хвост последней сессии Electron (main.log)
     if analysis.get("ag2_session_tail"):
-        lines.append("--- 6. ХВОСТ ПОСЛЕДНЕГО ЗАПУСКА ANTIGRAVITY 2.0 (main.log) ---")
-        for ln in analysis["ag2_session_tail"][-18:]:
+        lines.append("--- 8. ХВОСТ ПОСЛЕДНЕГО ЗАПУСКА ANTIGRAVITY 2.0 (main.log) ---")
+        for ln in analysis["ag2_session_tail"][-15:]:
             lines.append(f"  {ln}")
         lines.append("")
 
     if analysis.get("ide_auth_tail") or analysis.get("ide_cloudcode_tail"):
-        lines.append("--- 7. ХВОСТ ЛОГОВ ANTIGRAVITY IDE (auth / cloudcode) ---")
+        lines.append("--- 9. ХВОСТ ЛОГОВ ANTIGRAVITY IDE (auth / cloudcode) ---")
         for ln in (analysis.get("ide_auth_tail") or [])[-10:]:
             lines.append(f"  [auth] {ln}")
         for ln in (analysis.get("ide_cloudcode_tail") or [])[-10:]:
             lines.append(f"  [cloudcode] {ln}")
         lines.append("")
 
-    # 8. Журнал DePatch
-    lines.append("--- 8. ЖУРНАЛ DEPATCH (~/.depatch/guard.log) ---")
+    # 10. Журнал DePatch
+    lines.append("--- 10. ЖУРНАЛ DEPATCH (~/.depatch/guard.log) ---")
     for ln in (analysis.get("guard_logs") or [])[-20:]:
         lines.append(f"  {ln}")
 
@@ -630,7 +1122,7 @@ def build_diagnostic_report(analysis=None, trigger_reason="", extra_notes=None):
             lines.append(f"  {sanitize_text(note)}")
 
     lines.append("")
-    lines.append("=== Конец отчёта (токены, e-mail и имя пользователя автоматически скрыты) ===")
+    lines.append("=== Конец отчёта (токены, e-mail, ID переписок и имя пользователя скрыты; серийные номера/HWID не собираются) ===")
     return sanitize_text("\n".join(lines)) + "\n"
 
 
@@ -790,47 +1282,62 @@ def export_diagnostic_report(
 
 
 def classify_live_log_line(source_name, raw_line):
-    """Анализирует новую строку живого лога Antigravity и возвращает событие этапа или ошибки."""
-    ln = sanitize_text(raw_line).strip()
-    if not ln or _is_benign_glog_info(ln):
+    """Анализирует новую строку живого лога Antigravity (включая glog language_server.log)."""
+    cleaned = sanitize_text(raw_line).strip()
+    if not cleaned:
         return None
+
+    sev, _ts, src, body = parse_glog_line(cleaned)
+    if _is_benign_ls_noise(src, body):
+        return None
+
+    ln = body if sev else cleaned
     low = ln.lower()
 
-    # Этапы входа / запуска
-    stage_rules = [
-        ("Starting app (", "stage", "Старт Antigravity 2.0"),
-        ("Spawning:", "stage", "Запуск language_server"),
-        ("Port changed! Reloading all windows", "stage", "Локальный Hub-сервер поднят"),
-        ("[AuthBootstrap]", "stage", "Инициализация окна входа (AuthBootstrap)"),
-        ("Browser onboarding server started", "stage", "Запущен сервер входа IDE"),
-        ("Auth state changed to: validatingLogin", "stage", "Проверка авторизации (validatingLogin)"),
-        ("Auth state changed to: signedIn", "stage", "Вход выполнен успешно (signedIn)"),
-        ("Auth state changed to: success", "stage", "Авторизация подтверждена (success)"),
-        ("v1internal:loadCodeAssist", "stage", "CloudCode: loadCodeAssist"),
-        ("v1internal:onboardUser", "stage", "CloudCode: onboardUser"),
-        ("v1internal:fetchAvailableModels", "stage", "CloudCode: получены доступные модели"),
-    ]
-    for needle, kind, title in stage_rules:
-        if needle.lower() in low:
-            if "[error]" in low or "fail" in low:
-                return {"kind": "error", "source": source_name, "title": f"Сбой: {title}", "line": ln[:240]}
-            return {"kind": kind, "source": source_name, "title": title, "line": ln[:240]}
+    # 1. Критические ошибки региона / eligibility / лицензии / авторизации (проверяем ПЕРВЫМИ!)
+    if any(k in low for k in _ELIGIBILITY_ERROR_MARKERS):
+        return {"kind": "error", "source": source_name, "title": "Отказ по региону / eligibility", "line": ln[:240]}
 
-    # Ошибки, требующие авто-сбора отчёта
-    error_needles = (
-        "user location is not supported",
-        "do not have a valid license",
-        "#3501",
-        "no such host",
-        "err_name_not_resolved",
-        "err_connection_refused",
-        "err_ssl_protocol_error",
-        "unauthenticated",
-        "exited with code",
-        "panic:",
-        "fatal",
-    )
-    if any(k in low for k in error_needles) or ("[error]" in low and "onecollector" not in low and not ln.endswith("[error]")):
+    if any(k in low for k in _AUTH_ERROR_MARKERS):
+        return {"kind": "error", "source": source_name, "title": "Ошибка авторизации / лицензии", "line": ln[:240]}
+
+    # 2. Этапы запуска, авторизации, CloudCode и загрузки чата
+    stage_rules = [
+        ("starting app (", "Старт Antigravity 2.0"),
+        ("spawning:", "Запуск language_server"),
+        ("starting language server process", "language_server запущен"),
+        ("port changed! reloading all windows", "Локальный Hub-сервер поднят"),
+        ("initialized server successfully", "language_server готов к работе"),
+        ("[authbootstrap]", "Загрузка окна входа (AuthBootstrap)"),
+        ("serving ui bundle from embedded assets", "UI-интерфейс Antigravity загружен"),
+        ("auth succeeded", "Вход успешен (Auth succeeded)"),
+        ("has_token=true", "Токен авторизации подтверждён (has_token=true)"),
+        ("v1internal:loadcodeassist", "CloudCode API: loadCodeAssist"),
+        ("v1internal:onboarduser", "CloudCode API: onboardUser"),
+        ("v1internal:fetchavailablemodels", "CloudCode API: список моделей получен"),
+        ("state refresh took", "Профиль и модели обновлены"),
+        ("[summaries] reconcile checked", "Чат загружен (история диалогов открыта)"),
+        ("v1internal:streamgeneratecontent", "Чат активен (ответ модели)"),
+        ("send_user_cascade_message", "Отправка сообщения в чат"),
+        ("browser onboarding server started", "Запущен сервер входа IDE"),
+        ("auth state changed to: validatinglogin", "Проверка авторизации IDE (validatingLogin)"),
+        ("auth state changed to: signedin", "Вход в IDE выполнен (signedIn)"),
+        ("auth state changed to: success", "Авторизация IDE подтверждена"),
+    ]
+    for needle, title in stage_rules:
+        if needle in low:
+            if sev in ("E", "F") or "[error]" in low or "fail" in low:
+                return {"kind": "error", "source": source_name, "title": f"Сбой: {title}", "line": ln[:240]}
+            return {"kind": "stage", "source": source_name, "title": title, "line": ln[:240]}
+
+    # 3. Сетевые ошибки, HTTP 4xx/5xx, падения процессов и любые glog E/F строки
+    is_http_err = bool(re.search(r"\b(?:http|status|code)\s*[:=]?\s*(?:400|401|403|429|500|502|503)\b", low))
+    is_net_err = any(k in low for k in _NET_ERROR_MARKERS) and "onecollector" not in low
+    is_crash = any(k in low for k in ("exited with code", "panic:", "fatal"))
+    is_electron_err = "[error]" in low and "onecollector" not in low and not ln.endswith("[error]")
+    is_glog_err = sev in ("E", "F") or (sev == "W" and any(k in low for k in ("fail", "error", "denied", "ineligible", "unauth", "timeout", "refused")))
+
+    if is_http_err or is_net_err or is_crash or is_electron_err or is_glog_err:
         return {"kind": "error", "source": source_name, "title": "Ошибка Antigravity", "line": ln[:240]}
 
     return None
@@ -841,12 +1348,13 @@ def watch_antigravity_session(
     on_error_report=None,
     stop_event=None,
     duration_sec=None,
-    poll_interval=0.8,
+    poll_interval=0.5,
     roots=None,
     tk_root=None,
 ):
-    """В реальном времени отслеживает этапы запуска/входа Antigravity по логам.
-    При обнаружении проблемы автоматически сохраняет умный отчёт и копирует его в буфер."""
+    """В реальном времени отслеживает этапы запуска, входа и чата Antigravity по логам.
+    Сохраняет полную хронологию в session_trace.log (переживает перезапуски Antigravity)
+    и при обнаружении проблемы автоматически сохраняет отчёт и копирует его в буфер."""
     sources = discover_antigravity_log_sources(roots=roots)
     watch_map = {}
     for key, label in (
@@ -864,12 +1372,12 @@ def watch_antigravity_session(
                 pass
 
     started = time.time()
-    auto_reported = False
+    auto_reported_in_run = False
     events = []
+    last_chat_stream_ts = 0.0
 
-    append_guard_log(
-        f"[Монитор входа] Запущено отслеживание логов Antigravity ({len(watch_map)} источников)."
-    )
+    append_guard_log(f"[Монитор входа] Запущено отслеживание логов Antigravity ({len(watch_map)} источников).")
+    append_session_trace("=== Старт живого мониторинга входа Antigravity ===")
 
     while True:
         if stop_event is not None and stop_event.is_set():
@@ -896,7 +1404,9 @@ def watch_antigravity_session(
             try:
                 size = os.path.getsize(path)
                 if size < meta["offset"]:
+                    # Antigravity перезапустился и пересоздал/обнулил лог-файл
                     meta["offset"] = 0
+                    auto_reported_in_run = False
                 if size == meta["offset"]:
                     continue
                 with open(path, "rb") as f:
@@ -910,17 +1420,36 @@ def watch_antigravity_session(
                 ev = classify_live_log_line(label, raw_line)
                 if not ev:
                     continue
+
+                # Сброс флага авто-отчёта при новом запуске Antigravity
+                if ev["title"] == "Старт Antigravity 2.0":
+                    auto_reported_in_run = False
+
+                # Не спамим в журнал десятками одинаковых событий streamGenerateContent каждую секунду
+                now = time.time()
+                if ev["title"] == "Чат активен (ответ модели)":
+                    if (now - last_chat_stream_ts) < 15.0:
+                        continue
+                    last_chat_stream_ts = now
+
                 events.append(ev)
-                append_guard_log(f"[Монитор · {label}] {ev['title']}")
+                if ev["kind"] == "error":
+                    log_line = f"[Монитор · {label}] {ev['title']}: {ev['line'][:160]}"
+                else:
+                    log_line = f"[Монитор · {label}] {ev['title']}"
+                append_guard_log(log_line)
+                append_session_trace(f"[{ev['kind'].upper()} · {label}] {ev['title']} | {ev['line'][:180]}")
+
                 if on_event:
                     try:
                         on_event(ev)
                     except Exception:
                         pass
-                if ev["kind"] == "error" and not auto_reported:
-                    auto_reported = True
+
+                if ev["kind"] == "error" and not auto_reported_in_run:
+                    auto_reported_in_run = True
                     rep = export_diagnostic_report(
-                        trigger_reason=f"Авто-перехват ошибки при запуске/входе ({label}): {ev['line'][:140]}",
+                        trigger_reason=f"Авто-перехват проблемы при запуске/входе ({label}): {ev['line'][:140]}",
                         copy_clipboard=True,
                         tk_root=tk_root,
                     )
@@ -933,4 +1462,5 @@ def watch_antigravity_session(
         time.sleep(poll_interval)
 
     append_guard_log(f"[Монитор входа] Остановлен (событий: {len(events)}).")
-    return {"events": events, "auto_reported": auto_reported}
+    append_session_trace(f"=== Мониторинг остановлен (событий: {len(events)}) ===")
+    return {"events": events, "auto_reported": auto_reported_in_run}

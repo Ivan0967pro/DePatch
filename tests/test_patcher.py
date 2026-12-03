@@ -33,7 +33,7 @@ class DummyGate:
 class TestConstantsAndAtomic(unittest.TestCase):
     def test_versions(self):
         self.assertEqual(constants.APP_NAME, "DePatch")
-        self.assertEqual(constants.VERSION, "2.3.1")
+        self.assertEqual(constants.VERSION, "2.4.0")
         self.assertEqual(constants.MIN_AG_VERSION, "2.5.5")
         self.assertEqual(constants.MIN_ANTIGRAVITY_VERSION, "2.15.0")
 
@@ -309,7 +309,7 @@ class TestUpdateGuardAndLocalization(unittest.TestCase):
         self.assertIn("DePatch/{VERSION}", src)
         self.assertNotIn("OpenAGPatcher", src)
         self.assertNotIn("Open Antigravity Patcher", src)
-        self.assertEqual(update_utils._parse_version("v2.3.1"), (2, 3, 1))
+        self.assertEqual(update_utils._parse_version("v2.4.0"), (2, 4, 0))
 
     def test_network_diagnostics_reports_dns_failure(self):
         with mock.patch.object(engine.socket, "getaddrinfo", side_effect=engine.socket.gaierror("no such host")):
@@ -459,7 +459,7 @@ class TestSmartDiagnostics(unittest.TestCase):
 
             codes = {p["code"] for p in analysis["problems"]}
             self.assertIn("SIGNATURE_UNKNOWN", codes)
-            self.assertIn("REGION_HTTP_400", codes)
+            self.assertIn("REGION_OR_ELIGIBILITY_BLOCK", codes)
             self.assertEqual(analysis["severity"], "error")
 
             report_dir = root / "reports"
@@ -478,25 +478,104 @@ class TestSmartDiagnostics(unittest.TestCase):
                 self.assertNotIn("SECRETTOKEN12345", saved_txt)
                 self.assertNotIn("\\Alice\\", saved_txt)
                 self.assertIn("SIGNATURE_UNKNOWN", saved_txt)
-                self.assertIn("REGION_HTTP_400", saved_txt)
+                self.assertIn("REGION_OR_ELIGIBILITY_BLOCK", saved_txt)
+                self.assertIn("УСТРОЙСТВО И ОКРУЖЕНИЕ (АНОНИМНО)", saved_txt)
+
+    def test_glog_auth_chat_success_and_eligibility_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ag2_logs = root / "ag2" / "logs"
+            ag2_logs.mkdir(parents=True)
+            (ag2_logs / "main.log").write_text(
+                "[2026-12-03 05:37:38.113] [info]  Starting app (v2.37.0) with dynamic port...\n"
+                "[2026-12-03 05:37:38.122] [info]  Spawning: C:\\Users\\Alice\\language_server.exe\n"
+                "[2026-12-03 05:37:38.278] [info]  [Auto-Restart] Port changed! Reloading all windows with URL: https://127.0.0.1:55199/\n"
+                "[2026-12-03 05:37:38.379] [info]  [AuthBootstrap] Loading Hub window URL: https://127.0.0.1:55199/#t=SECRET\n",
+                encoding="utf-8",
+            )
+            (ag2_logs / "language_server.log").write_text(
+                "ERROR: logging before google.Init: W1203 05:37:38.304036 1 defaults.go:713] failed to get cs path: cs path /usr/bin/cs invalid\n"
+                "ERROR: logging before google.Init: I1203 05:37:38.358595 174 server.go:5261] Auth succeeded, refreshing features and managers\n"
+                "ERROR: logging before google.Init: I1203 05:37:39.643657 100 http_helpers.go:787] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist Trace: 0x1\n"
+                "ERROR: logging before google.Init: I1203 05:37:40.040496 71 http_helpers.go:787] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels Trace: 0x2\n"
+                "ERROR: logging before google.Init: I1203 05:37:40.487721 174 auth_status_telemetry.go:58] [auth-status] rpc=has_auth_token has_token=true\n"
+                "ERROR: logging before google.Init: I1203 05:37:40.498720 646 reconcile_summaries.go:94] [Summaries] reconcile checked 42 conversations\n"
+                "ERROR: logging before google.Init: I1203 05:37:42.000000 100 http_helpers.go:787] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse\n",
+                encoding="utf-8",
+            )
+            roots = {"ag2": str(root / "ag2"), "ide": str(root / "ide"), "gemini": str(root / "gemini")}
+            with (
+                mock.patch.object(diagnostics, "get_autostart_status", return_value={"enabled": True, "method": "test"}),
+                mock.patch.object(diagnostics, "get_protected_targets", return_value=["manager"]),
+                mock.patch.object(diagnostics, "_list_running_antigravity_processes", return_value={}),
+                mock.patch.object(diagnostics, "read_guard_logs", return_value=[]),
+                mock.patch.object(diagnostics, "read_session_trace", return_value=[]),
+            ):
+                an = diagnostics.analyze_antigravity_launch(roots=roots, targets=[], check_network=False)
+
+            st = {s["id"]: s["status"] for s in an["ag2_stages"]}
+            self.assertEqual(st["ag2_auth_result"], "ok")
+            self.assertEqual(st["ag2_cloudcode"], "ok")
+            self.assertEqual(st["ag2_chat_ready"], "ok")
+            self.assertEqual(an["recent_errors"], [])
+            # has_token=true must stay visible after sanitize_text
+            self.assertIn("has_token=true", diagnostics.sanitize_text("[auth-status] rpc=has_auth_token has_token=true"))
 
     def test_classify_live_log_line(self):
         ev1 = diagnostics.classify_live_log_line("AG2", "[2026-12-03 05:00:01] [info] Starting app (v2.37.0)")
         self.assertIsNotNone(ev1)
         self.assertEqual(ev1["kind"], "stage")
 
-        ev2 = diagnostics.classify_live_log_line("IDE/auth", "2026-12-03 05:00:05 [info] [Auth] Auth state changed to: signedIn")
+        ev2 = diagnostics.classify_live_log_line(
+            "LS", "ERROR: logging before google.Init: I1203 05:37:38.358595 174 server.go:5261] Auth succeeded, refreshing features and managers"
+        )
         self.assertIsNotNone(ev2)
         self.assertEqual(ev2["kind"], "stage")
 
-        ev3 = diagnostics.classify_live_log_line("LS", "ERROR HTTP 400 User location is not supported")
+        ev3 = diagnostics.classify_live_log_line(
+            "LS", "ERROR: logging before google.Init: I1203 05:37:40.498720 646 reconcile_summaries.go:94] [Summaries] reconcile checked 10 conversations"
+        )
         self.assertIsNotNone(ev3)
-        self.assertEqual(ev3["kind"], "error")
+        self.assertEqual(ev3["kind"], "stage")
 
         ev4 = diagnostics.classify_live_log_line(
+            "LS", "ERROR: logging before google.Init: I1203 05:37:06.100 10 auth.go:99] This account is not eligible for Antigravity (location_not_eligible)"
+        )
+        self.assertIsNotNone(ev4)
+        self.assertEqual(ev4["kind"], "error")
+
+        ev_noise = diagnostics.classify_live_log_line(
+            "LS", "ERROR: logging before google.Init: W1203 05:37:38.304036 1 defaults.go:713] failed to get cs path: cs path /usr/bin/cs invalid"
+        )
+        self.assertIsNone(ev_noise)
+
+        ev_llm_noise = diagnostics.classify_live_log_line(
             "LS", "ERROR: logging before google.Init: I1203 05:18:26.712360 123 llm_monitor.go:447] info"
         )
-        self.assertIsNone(ev4)
+        self.assertIsNone(ev_llm_noise)
+
+    def test_device_profile_and_clear_logs(self):
+        dev = diagnostics.collect_device_profile(targets=[])
+        self.assertIn("os", dev)
+        self.assertIn("cpu", dev)
+        self.assertIn("ram_gb", dev)
+        self.assertIn("device_model", dev)
+        self.assertIn("form_factor", dev)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                mock.patch.object(diagnostics, "get_state_dir", return_value=tmp),
+                mock.patch.object(diagnostics, "append_guard_log") as mock_log,
+            ):
+                glog = Path(tmp) / "guard.log"
+                tlog = Path(tmp) / "session_trace.log"
+                glog.write_text("old guard line\n", encoding="utf-8")
+                tlog.write_text("old trace line\n", encoding="utf-8")
+                res = diagnostics.clear_diagnostic_logs(remove_reports=False)
+                self.assertTrue(res["ok"])
+                self.assertEqual(glog.read_text(encoding="utf-8"), "")
+                self.assertEqual(tlog.read_text(encoding="utf-8"), "")
+                mock_log.assert_called_once()
 
     def test_watch_session_auto_exports_on_live_error(self):
         import threading
@@ -525,6 +604,7 @@ class TestSmartDiagnostics(unittest.TestCase):
             t.start()
             with (
                 mock.patch.object(diagnostics, "append_guard_log"),
+                mock.patch.object(diagnostics, "append_session_trace"),
                 mock.patch.object(
                     diagnostics,
                     "export_diagnostic_report",

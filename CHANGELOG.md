@@ -5,6 +5,18 @@
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-03
+
+### Added
+- **Глубокий разбор `language_server.log` (glog) для Antigravity 2.0:** теперь отслеживаются не только запуск и `AuthBootstrap`, но и реальный результат авторизации (`Auth succeeded`, `[auth-status] has_token=true/false`), отказы по региону и eligibility (`This account is not eligible`, `location_not_eligible`, `ccpa_ineligible`, HTTP 400/500/`#3501`), запросы CloudCode API (`loadCodeAssist`, `onboardUser`, `fetchAvailableModels`) и появление/работа чата (`[Summaries] reconcile`, `streamGenerateContent`).
+- **Сквозная хронология монитора (`~/.depatch/session_trace.log`):** сохраняет все события и пойманные ошибки даже после перезапуска Antigravity (который очищает `language_server.log`), чтобы в одном отчёте была видна и ошибка до обработки, и успешный вход после.
+- **Анонимный технический профиль устройства (`collect_device_profile`):** ОС и сборка, форм-фактор и модель устройства, CPU, RAM, режим запуска, локаль, наличие прокси и тип сборки Antigravity (`app.asar` vs Rudex `app/`) — строго локально, без серийных номеров, HWID, MAC, имени ПК и личных данных.
+- **Очистка логов:** кнопка **«Очистить»** в GUI, флаг `--clear-logs` и пункт `[17]` в CLI сбрасывают `guard.log` и `session_trace.log`.
+
+### Fixed
+- Исправлена фильтрация `language_server.log`: безвредный шум (`defaults.go:713 cs path /usr/bin/cs invalid`, `llm_monitor.go`) больше не попадает в ошибки, а важные `I`/`W`/`E`/`F`-события авторизации, региона и чата больше не отбрасываются.
+- Санитайзер больше не скрывает служебные булевы флаги `has_token=true/false`, при этом по-прежнему полностью вырезает реальные токены, JWT, e-mail, `conversationId`/`cascade_id` и имя пользователя ОС.
+
 ## [2.3.1] - 2026-12-03
 
 ### Changed
@@ -76,7 +88,8 @@
 ### Added
 - Кроссплатформенные лаунчеры (`run_windows.bat`, `run_ubuntu.sh`, `run_linux.sh`, `run_macos.command`), набор юнит-тестов и GitHub Actions CI/CD для Windows, Linux и macOS.
 
-[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v2.3.1...HEAD
+[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v2.4.0...HEAD
+[2.4.0]: https://github.com/Ivan0967pro/DePatch/compare/v2.3.1...v2.4.0
 [2.3.1]: https://github.com/Ivan0967pro/DePatch/compare/v2.3.0...v2.3.1
 [2.3.0]: https://github.com/Ivan0967pro/DePatch/compare/v2.2.1...v2.3.0
 [2.2.1]: https://github.com/Ivan0967pro/DePatch/compare/v2.2.0...v2.2.1

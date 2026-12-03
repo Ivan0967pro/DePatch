@@ -1,4 +1,4 @@
-# DePatch (`v2.3.1`)
+# DePatch (`v2.4.0`)
 
 **Русский** | [English](README.en.md)
 
@@ -61,7 +61,7 @@ curl -fsSL https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/qu
   3. **Antigravity CLI (`agy`)** — x64 и ARM64 (`w1`, `w2`, `w4`)
   4. **Расширение VS Code** (`google.google-antigravity-*` + бинарь `~/.gemini/bin/antigravity`, включая Snap и Flatpak)
 - **Обратимость и безопасность** — перед изменением создаётся резервная копия (`.agybak` / `.bak` / `.vscodebak`), на Windows используется точечная запись по смещению (<2 мс), на Linux/macOS — атомарная замена (`atomic_replace_posix`) и ad-hoc переподпись `codesign`. Откат выполняется одной кнопкой.
-- **Встроенная диагностика сети и умные логи запуска/входа** — проверка DNS и TCP:443, отслеживание этапов запуска и авторизации Antigravity 2.0 / IDE в реальном времени (кнопка **«Отследить вход»** / `--watch-launch`) и экспорт очищенного от токенов и e-mail отчёта в файл или буфер обмена (**«Копировать отчёт»**, **«Сохранить лог...»** / `--diagnose`, а также автоматически при ошибках).
+- **Встроенная диагностика сети, анонимный профиль устройства и умные логи входа/чата** — проверка DNS и TCP:443, разбор `language_server.log` (успешный вход `Auth succeeded`, `loadCodeAssist`/`fetchAvailableModels`, загрузка чата, а также ошибки региона/eligibility `not eligible` / `location_not_eligible` / HTTP 400 / `#3501`), сохранение хронологии в `session_trace.log` даже при перезапуске Antigravity, анонимный технический профиль устройства (ОС, модель, CPU, RAM — без серийников, HWID и личных данных), плюс кнопки **«Отследить вход»**, **«Копировать отчёт»**, **«Сохранить лог...»** и **«Очистить»** в GUI (и `--diagnose` / `--watch-launch` / `--clear-logs` в CLI).
 - **Консольный режим (`--cli`)** — автоматически используется на серверах без графической оболочки или при явном запуске с флагом `--cli`.
 
 ---
@@ -115,7 +115,8 @@ depatch --cli               # открыть консольное меню в т
 depatch --patch-all         # обработать все найденные компоненты без меню
 depatch --status            # показать статус всех продуктов Antigravity и Update Guard
 depatch --diagnose          # умная диагностика входа Antigravity (отчёт в файл + буфер обмена)
-depatch --watch-launch      # отслеживать этапы запуска/входа Antigravity в реальном времени
+depatch --watch-launch      # отслеживать этапы запуска/входа/чата Antigravity в реальном времени
+depatch --clear-logs        # очистить локальный журнал и хронологию монитора
 depatch --guard             # запустить фоновый Update Guard
 depatch --guard-once        # однократно проверить и восстановить доступ после обновлений
 depatch --skip-update-check # отключить проверку обновлений GitHub при запуске

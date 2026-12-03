@@ -69,6 +69,7 @@ from patcher.core.guard import (
     run_guard_once,
 )
 from patcher.core.diagnostics import (
+    clear_diagnostic_logs,
     export_diagnostic_report,
     watch_antigravity_session,
 )
@@ -499,6 +500,7 @@ def run_cli():
         print_menu_row("14", "О программе", "информация и GitHub", COLOR_CYAN)
         print_menu_row("15", "Умная диагностика и отчёт", "этапы входа + копирование в файл и буфер", COLOR_GREEN)
         print_menu_row("16", "Отследить вход Antigravity", "живой монитор логов (авто-отчёт при сбое)", COLOR_CYAN)
+        print_menu_row("17", "Очистить журнал DePatch", "сбросить guard.log и session_trace.log", COLOR_YELLOW)
 
         print()
         print_menu_row("0", "Выход", "закрыть DePatch", COLOR_RED)
@@ -514,7 +516,7 @@ def run_cli():
             redraw_main_screen(manager_path, main_js_path, agy_path, vscode_path, vscode_agy_path, show_search_line=searched)
             continue
 
-        valid = {str(i) for i in range(1, 17)}
+        valid = {str(i) for i in range(1, 18)}
         if choice not in valid:
             err("Некорректный выбор")
             print()
@@ -632,6 +634,9 @@ def run_cli():
             run_diagnose()
         elif choice == "16":
             run_watch_launch()
+        elif choice == "17":
+            r = clear_diagnostic_logs(remove_reports=False)
+            ok(r["message"])
 
         print()
         if handled:
