@@ -330,11 +330,12 @@ def do_patch_manager(path):
 
         try:
             if os.name == "nt":
+                file_len = os.path.getsize(path)
+                if off < 0 or off + len(matched_gate.fix) > file_len:
+                    raise ValueError(f"Смещение за пределами файла: 0x{off:x}")
                 with open(path, "r+b") as f:
-                    bdata = bytearray(f.read())
-                    bdata = apply_patches_to_data(bdata, [(off, matched_gate)])
-                    f.seek(0)
-                    f.write(bdata)
+                    f.seek(off)
+                    f.write(matched_gate.fix)
                     f.flush()
                     os.fsync(f.fileno())
             else:

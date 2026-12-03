@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from patcher.constants import VERSION
 from patcher.core.engine import (
@@ -249,12 +250,15 @@ def _detect_ag2_bundle_type(targets):
     return "не определено"
 
 
-def collect_device_profile(targets=None):
-    """Собирает строго анонимный технический профиль устройства для open-source диагностики.
+_CACHED_STATIC_HW = None
 
-    НЕ собирает и НЕ сохраняет: имя ПК (hostname), имя пользователя, IP/MAC-адреса,
-    серийные номера BIOS/дисков, HWID/UUID, токены или содержимое переписок.
-    """
+
+def _collect_static_hw_profile():
+    """Собирает неизменные характеристики ОС и железа один раз за запуск процесса."""
+    global _CACHED_STATIC_HW
+    if _CACHED_STATIC_HW is not None:
+        return _CACHED_STATIC_HW
+
     os_name = platform.system()
     arch = platform.machine() or "unknown"
     os_label = f"{os_name} {platform.release()} ({arch})"
@@ -386,7 +390,8 @@ def collect_device_profile(targets=None):
             for fn, target in (("sys_vendor", "v"), ("product_name", "p")):
                 fp = os.path.join(dmi_base, fn)
                 if os.path.isfile(fp):
-                    txt = _clean_hw_str(open(fp, "r", encoding="utf-8", errors="replace").read())
+                    with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                        txt = _clean_hw_str(f.read())
                     if target == "v":
                         vendor = txt
                     else:
@@ -425,10 +430,6 @@ def collect_device_profile(targets=None):
         except Exception:
             pass
 
-    proxy_set = any(
-        bool(os.environ.get(k))
-        for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
-    )
     try:
         os_locale = locale.getlocale()[0] or locale.getpreferredencoding(False) or "unknown"
     except Exception:
@@ -437,7 +438,7 @@ def collect_device_profile(targets=None):
     run_mode = "автономный бинарник (PyInstaller)" if getattr(sys, "frozen", False) else f"из исходников (Python {platform.python_version()})"
     threads = os.cpu_count() or 0
 
-    return {
+    _CACHED_STATIC_HW = {
         "os": os_label,
         "arch": arch,
         "form_factor": form_factor,
@@ -446,11 +447,26 @@ def collect_device_profile(targets=None):
         "ram_gb": f"{ram_gb} ГБ" if ram_gb is not None else "не определено",
         "session_env": session_env,
         "locale": str(os_locale),
-        "proxy_env": proxy_set,
-        "admin": bool(is_admin()),
         "run_mode": run_mode,
-        "ag2_bundle_type": _detect_ag2_bundle_type(targets),
     }
+    return _CACHED_STATIC_HW
+
+
+def collect_device_profile(targets=None):
+    """Собирает строго анонимный технический профиль устройства для open-source диагностики.
+
+    НЕ собирает и НЕ сохраняет: имя ПК (hostname), имя пользователя, IP/MAC-адреса,
+    серийные номера BIOS/дисков, HWID/UUID, токены или содержимое переписок.
+    """
+    base = dict(_collect_static_hw_profile())
+    proxy_set = any(
+        bool(os.environ.get(k))
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+    )
+    base["proxy_env"] = proxy_set
+    base["admin"] = bool(is_admin())
+    base["ag2_bundle_type"] = _detect_ag2_bundle_type(targets)
+    return base
 
 
 def _antigravity_config_roots():
@@ -1064,33 +1080,43 @@ def classify_problems(targets, network_res, ag2_stages, ide_stages, recent_error
 
 
 def analyze_antigravity_launch(roots=None, targets=None, check_network=True):
-    """Выполняет полный умный анализ устройства, этапов запуска/входа/чата Antigravity и состояния DePatch."""
+    """Выполняет полный параллельный умный анализ устройства, этапов запуска/входа/чата Antigravity и DePatch."""
     if targets is None:
         targets = discover_all()
-    device = collect_device_profile(targets=targets)
     sources = discover_antigravity_log_sources(roots=roots)
-    network_res = check_network_diagnostics(timeout=3.0) if check_network else None
 
-    ag2_raw = _read_tail_lines(sources["ag2_main"], max_lines=500) if sources["ag2_main"] else []
-    ag2_update_history = _extract_ag2_update_history(ag2_raw) if ag2_raw else []
-    ag2_session = _slice_last_ag2_session(ag2_raw) if ag2_raw else []
-    ag2_ls_raw = _read_tail_lines(sources["ag2_ls"], max_lines=400) if sources["ag2_ls"] else []
-    ag2_stages, ag2_errors, ag2_ls_events = (
-        _parse_ag2_stages(ag2_session, ag2_ls_raw) if (ag2_session or ag2_ls_raw) else ([], [], [])
-    )
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        dev_fut = pool.submit(collect_device_profile, targets)
+        net_fut = pool.submit(check_network_diagnostics, 3.0) if check_network else None
+        guard_fut = pool.submit(get_autostart_status)
+        procs_fut = pool.submit(_list_running_antigravity_processes)
 
-    ide_target = next((t for t in targets if t.get("id") == "ide"), None)
-    ide_installed = True if ide_target is None else bool(ide_target.get("found"))
-    ide_auth = _read_tail_lines(sources["ide_auth"], max_lines=150) if (ide_installed and sources["ide_auth"]) else []
-    ide_cc = _read_tail_lines(sources["ide_cloudcode"], max_lines=150) if (ide_installed and sources["ide_cloudcode"]) else []
-    ide_main = _read_tail_lines(sources["ide_main"], max_lines=120) if (ide_installed and sources["ide_main"]) else []
-    ide_net = _read_tail_lines(sources["ide_network"], max_lines=80) if (ide_installed and sources["ide_network"]) else []
-    has_ide_logs = bool(ide_auth or ide_cc or ide_main)
-    ide_stages, ide_errors = _parse_ide_stages(ide_auth, ide_cc, ide_main, ide_net) if has_ide_logs else ([], [])
+        ag2_raw = _read_tail_lines(sources["ag2_main"], max_lines=500) if sources["ag2_main"] else []
+        ag2_update_history = _extract_ag2_update_history(ag2_raw) if ag2_raw else []
+        ag2_session = _slice_last_ag2_session(ag2_raw) if ag2_raw else []
+        ag2_ls_raw = _read_tail_lines(sources["ag2_ls"], max_lines=400) if sources["ag2_ls"] else []
+        ag2_stages, ag2_errors, ag2_ls_events = (
+            _parse_ag2_stages(ag2_session, ag2_ls_raw) if (ag2_session or ag2_ls_raw) else ([], [], [])
+        )
 
-    recent_errors = (ag2_errors + ide_errors)[-40:]
-    recent_crashes = _count_recent_crashes(sources["crashes_dir"])
-    session_trace = read_session_trace(limit=40)
+        ide_target = next((t for t in targets if t.get("id") == "ide"), None)
+        ide_installed = True if ide_target is None else bool(ide_target.get("found"))
+        ide_auth = _read_tail_lines(sources["ide_auth"], max_lines=150) if (ide_installed and sources["ide_auth"]) else []
+        ide_cc = _read_tail_lines(sources["ide_cloudcode"], max_lines=150) if (ide_installed and sources["ide_cloudcode"]) else []
+        ide_main = _read_tail_lines(sources["ide_main"], max_lines=120) if (ide_installed and sources["ide_main"]) else []
+        ide_net = _read_tail_lines(sources["ide_network"], max_lines=80) if (ide_installed and sources["ide_network"]) else []
+        has_ide_logs = bool(ide_auth or ide_cc or ide_main)
+        ide_stages, ide_errors = _parse_ide_stages(ide_auth, ide_cc, ide_main, ide_net) if has_ide_logs else ([], [])
+
+        recent_errors = (ag2_errors + ide_errors)[-40:]
+        recent_crashes = _count_recent_crashes(sources["crashes_dir"])
+        session_trace = read_session_trace(limit=40)
+
+        device = dev_fut.result()
+        network_res = net_fut.result() if net_fut is not None else None
+        guard_st = guard_fut.result()
+        running_procs = procs_fut.result()
+
     problems = classify_problems(
         targets,
         network_res,
@@ -1123,7 +1149,7 @@ def analyze_antigravity_launch(roots=None, targets=None, check_network=True):
         "device": device,
         "targets": targets,
         "network": network_res,
-        "guard": get_autostart_status(),
+        "guard": guard_st,
         "protected": get_protected_targets() or [],
         "ag2_stages": ag2_stages,
         "ag2_update_history": ag2_update_history,
@@ -1136,7 +1162,7 @@ def analyze_antigravity_launch(roots=None, targets=None, check_network=True):
         "recent_errors": recent_errors,
         "recent_crashes": recent_crashes,
         "problems": problems,
-        "running_processes": _list_running_antigravity_processes(),
+        "running_processes": running_procs,
         "sources": {k: sanitize_text(v) for k, v in sources.items() if v},
         "guard_logs": [sanitize_text(ln) for ln in read_guard_logs(limit=35)],
     }
@@ -1558,6 +1584,7 @@ def watch_antigravity_session(
     tk_root=None,
     use_lock=True,
     quiet_lifecycle=False,
+    auto_report_errors=True,
 ):
     """В реальном времени отслеживает этапы запуска, входа и чата Antigravity по логам.
     Использует межпроцессную блокировку (исключает дубли при нескольких окнах DePatch),
@@ -1721,7 +1748,7 @@ def watch_antigravity_session(
                         except Exception:
                             pass
 
-                    if ev["kind"] == "error" and not auto_reported_in_run:
+                    if auto_report_errors and ev["kind"] == "error" and not auto_reported_in_run:
                         auto_reported_in_run = True
                         rep = export_diagnostic_report(
                             trigger_reason=f"Авто-перехват проблемы при запуске/входе ({label}): {ev['line'][:140]}",

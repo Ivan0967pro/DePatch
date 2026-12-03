@@ -19,6 +19,7 @@ from patcher.utils.update import (
 )
 from patcher.core.engine import (
     discover_all,
+    get_state_dir,
     load_config,
     get_protected_targets,
     get_auto_launch_enabled,
@@ -34,6 +35,7 @@ from patcher.core.engine import (
     repair_network_dns,
     restore_network_dns,
 )
+from patcher.core.uninstall import perform_full_uninstall
 from patcher.core.guard import (
     run_guard_once,
     get_autostart_status,
@@ -437,6 +439,9 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._watch_stop = None
             self._watch_thread = None
             self._watch_active = False
+            self._log_poll_after_id = None
+            self._guard_log_sig = None
+            self._last_log_tail = ""
 
             self._build_ui()
             self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -561,6 +566,14 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._link_update.bind("<Enter>", lambda _e: self._link_update.configure(fg=THEME["text"]))
             self._link_update.bind("<Leave>", lambda _e: self._link_update.configure(fg=THEME["text_sec"]))
 
+            self._link_uninstall = tk.Label(
+                f_links, text="Удалить DePatch", bg=THEME["bg"], fg=THEME["danger_text"], font=fonts["small"], cursor="hand2"
+            )
+            self._link_uninstall.pack(side="left", padx=(0, 14))
+            self._link_uninstall.bind("<Button-1>", lambda _e: self._on_uninstall_depatch())
+            self._link_uninstall.bind("<Enter>", lambda _e: self._link_uninstall.configure(fg=THEME["err"]))
+            self._link_uninstall.bind("<Leave>", lambda _e: self._link_uninstall.configure(fg=THEME["danger_text"]))
+
             link_gh = tk.Label(
                 f_links, text="GitHub", bg=THEME["bg"], fg=THEME["text_sec"], font=fonts["small"], cursor="hand2"
             )
@@ -661,7 +674,7 @@ def run_gui(skip_update_check=False, _test_hook=None):
             g_info.pack(side="left", fill="x", expand=True)
             tk.Label(
                 g_info,
-                text="Автоматически восстанавливает доступ при выходе обновлений Antigravity.",
+                text="Автоматически восстанавливает доступ при обновлениях и ведёт умные логи в фоне.",
                 bg=THEME["surface"],
                 fg=THEME["text_sec"],
                 font=fonts["small"],
@@ -874,6 +887,7 @@ def run_gui(skip_update_check=False, _test_hook=None):
                     self._start_watch(silent=True)
                 else:
                     self._sync_watch_ui(active=False)
+                self._schedule_log_poll()
 
             self._run_async("Сканирование компонентов и проверка Update Guard...", _work, _done)
 
@@ -1580,6 +1594,51 @@ def run_gui(skip_update_check=False, _test_hook=None):
                 self._btn_watch.set_text("Логи выкл.")
                 self._btn_watch.set_variant("secondary")
 
+        def _stop_log_poll(self):
+            if self._log_poll_after_id is not None:
+                try:
+                    self.root.after_cancel(self._log_poll_after_id)
+                except Exception:
+                    pass
+                self._log_poll_after_id = None
+
+        def _schedule_log_poll(self):
+            self._stop_log_poll()
+            self._log_poll_after_id = self.root.after(1800, self._poll_external_guard_log)
+
+        def _poll_external_guard_log(self):
+            """Синхронизирует журнал и карточки GUI, если фоновый Update Guard обновил guard.log."""
+            self._log_poll_after_id = None
+            try:
+                log_path = os.path.join(get_state_dir(), "guard.log")
+                sig = None
+                if os.path.isfile(log_path):
+                    st = os.stat(log_path)
+                    sig = (st.st_size, int(st.st_mtime_ns))
+                if sig != self._guard_log_sig:
+                    self._guard_log_sig = sig
+                    logs = read_guard_logs(limit=40)
+                    new_tail = logs[-1] if logs else ""
+                    if new_tail != self._last_log_tail:
+                        self._last_log_tail = new_tail
+                        self._render_logs(logs)
+                        low_tail = new_tail.lower()
+                        if any(
+                            k in low_tail
+                            for k in (
+                                "авто-восстановление",
+                                "горячая замена",
+                                "обновился",
+                                "доступ подтверждён",
+                                "успешно пропатчен",
+                            )
+                        ):
+                            self._refresh_state_quiet()
+            except Exception:
+                pass
+            if _test_hook is None:
+                self._log_poll_after_id = self.root.after(1800, self._poll_external_guard_log)
+
         def _start_watch(self, silent=False):
             if self._watch_thread is not None and self._watch_thread.is_alive():
                 self._sync_watch_ui(True)
@@ -1592,10 +1651,17 @@ def run_gui(skip_update_check=False, _test_hook=None):
 
             def _on_event(ev):
                 def _ui():
-                    self._render_logs(read_guard_logs(limit=40))
+                    logs = read_guard_logs(limit=40)
+                    self._last_log_tail = logs[-1] if logs else ""
+                    self._render_logs(logs)
                     col = THEME["err"] if ev["kind"] == "error" else (THEME["warn"] if ev["kind"] == "update" else THEME["ok"])
                     self._set_status(f"[{ev['source']}] {ev['title']}", col)
-                    if ev["kind"] == "update" or ev["title"] == "Старт Antigravity 2.0":
+                    if ev["kind"] == "update" or ev["title"] in (
+                        "Старт Antigravity 2.0",
+                        "Перезапуск language_server после горячей замены",
+                        "Доступ подтверждён (get_auth_status valid=true)",
+                        "Вход успешен (Auth succeeded)",
+                    ):
                         self._refresh_state_quiet()
                     elif ev["kind"] == "error" and "dns" in ev["title"].lower():
                         threading.Thread(target=self._bg_network_check, daemon=True).start()
@@ -1641,12 +1707,14 @@ def run_gui(skip_update_check=False, _test_hook=None):
 
         def _on_close(self):
             self._stop_busy_anim()
+            self._stop_log_poll()
             if self._watch_stop is not None:
                 self._watch_stop.set()
             self.root.destroy()
 
         def _exit_for_restart(self):
             self._stop_busy_anim()
+            self._stop_log_poll()
             if self._watch_stop is not None:
                 self._watch_stop.set()
             try:
@@ -1655,6 +1723,166 @@ def run_gui(skip_update_check=False, _test_hook=None):
             except Exception:
                 pass
             os._exit(0)
+
+        def _open_uninstall_dialog(self, _modal=True):
+            """Создаёт и отображает тёмное модальное окно подтверждения полного удаления DePatch."""
+            dlg = tk.Toplevel(self.root)
+            dlg.title(f"Удаление {APP_NAME}")
+            dlg.configure(bg=THEME["bg"])
+            dlg.resizable(False, False)
+            dlg.transient(self.root)
+            _apply_windows_dark_titlebar(dlg)
+
+            restore_targets_var = tk.BooleanVar(value=False)
+            has_dns_bak = has_dns_fix_backup()
+            restore_dns_var = tk.BooleanVar(value=has_dns_bak)
+
+            wrap = tk.Frame(dlg, bg=THEME["bg"], padx=20, pady=16)
+            wrap.pack(fill="both", expand=True)
+
+            tk.Label(
+                wrap,
+                text="Полностью удалить DePatch?",
+                bg=THEME["bg"],
+                fg=THEME["text"],
+                font=fonts["title"],
+            ).pack(anchor="w")
+
+            tk.Label(
+                wrap,
+                text="Будут безопасно остановлены и удалены с этого устройства:",
+                bg=THEME["bg"],
+                fg=THEME["text_sec"],
+                font=fonts["body"],
+            ).pack(anchor="w", pady=(6, 8))
+
+            bullets = (
+                "•  Фоновый сервис Update Guard (Планировщик / автозапуск)\n"
+                "•  Ярлыки на Рабочем столе и в меню Пуск / Приложениях\n"
+                "•  Папка настроек, журналов и отчётов (~/.depatch)\n"
+                "•  Исполняемые файлы и копии DePatch"
+            )
+            box_border = tk.Frame(wrap, bg=THEME["border"], padx=1, pady=1)
+            box_border.pack(fill="x", pady=(0, 12))
+            box = tk.Frame(box_border, bg=THEME["surface"], padx=12, pady=10)
+            box.pack(fill="x")
+            tk.Label(
+                box,
+                text=bullets,
+                bg=THEME["surface"],
+                fg=THEME["text_sec"],
+                font=fonts["body"],
+                justify="left",
+                anchor="w",
+            ).pack(anchor="w")
+
+            chk_targets = FlatCheckbox(
+                wrap,
+                "Откатить изменения Google Antigravity из резервных копий",
+                restore_targets_var,
+                bg=THEME["bg"],
+            )
+            chk_targets.pack(anchor="w", pady=(0, 6))
+
+            chk_dns = None
+            if has_dns_bak:
+                chk_dns = FlatCheckbox(
+                    wrap,
+                    "Вернуть прежние настройки DNS / hosts из бэкапа DePatch",
+                    restore_dns_var,
+                    bg=THEME["bg"],
+                )
+                chk_dns.pack(anchor="w", pady=(0, 6))
+
+            tk.Label(
+                wrap,
+                text="Действие необратимо. Приложение закроется сразу после удаления.",
+                bg=THEME["bg"],
+                fg=THEME["warn"],
+                font=fonts["small"],
+            ).pack(anchor="w", pady=(4, 14))
+
+            confirmed = {"yes": False}
+
+            def _cancel():
+                dlg.destroy()
+
+            def _confirm():
+                confirmed["yes"] = True
+                dlg.destroy()
+
+            btn_row = tk.Frame(wrap, bg=THEME["bg"])
+            btn_row.pack(fill="x")
+
+            btn_del = FlatButton(
+                btn_row, "Удалить полностью", command=_confirm, variant="danger", padx=14, pady=5
+            )
+            btn_del.pack(side="right")
+
+            btn_cancel = FlatButton(
+                btn_row, "Отмена", command=_cancel, variant="secondary", padx=14, pady=5
+            )
+            btn_cancel.pack(side="right", padx=(0, 8))
+
+            dlg.protocol("WM_DELETE_WINDOW", _cancel)
+            dlg.bind("<Escape>", lambda _e: _cancel())
+
+            dlg.update_idletasks()
+            dw = max(470, dlg.winfo_reqwidth())
+            dh = dlg.winfo_reqheight()
+            rx = self.root.winfo_rootx()
+            ry = self.root.winfo_rooty()
+            rw = self.root.winfo_width() or 780
+            rh = self.root.winfo_height() or 760
+            px = max(0, rx + (rw - dw) // 2)
+            py = max(0, ry + (rh - dh) // 2)
+            dlg.geometry(f"{dw}x{dh}+{px}+{py}")
+
+            if not _modal:
+                return {
+                    "dialog": dlg,
+                    "restore_targets_var": restore_targets_var,
+                    "restore_dns_var": restore_dns_var,
+                    "chk_targets": chk_targets,
+                    "chk_dns": chk_dns,
+                }
+
+            dlg.grab_set()
+            dlg.focus_force()
+            self.root.wait_window(dlg)
+            return {
+                "confirmed": confirmed["yes"],
+                "restore_targets": bool(restore_targets_var.get()),
+                "restore_dns": bool(restore_dns_var.get()) if has_dns_bak else False,
+            }
+
+        def _on_uninstall_depatch(self):
+            if self._busy or self._updating_self:
+                return
+            choice = self._open_uninstall_dialog(_modal=True)
+            if not choice.get("confirmed"):
+                return
+
+            self._stop_log_poll()
+            if self._watch_stop is not None:
+                self._watch_stop.set()
+
+            restore_targets = bool(choice.get("restore_targets"))
+            restore_dns = bool(choice.get("restore_dns"))
+
+            def _work():
+                return perform_full_uninstall(
+                    restore_targets=restore_targets,
+                    restore_dns=restore_dns,
+                )
+
+            def _done(res):
+                msg = res.get("message", "DePatch удалён.")
+                self._set_status(msg, THEME["ok"] if res.get("ok") else THEME["err"])
+                if res.get("ok") and res.get("exit_required"):
+                    self.root.after(250, self._exit_for_restart)
+
+            self._run_async("Полное удаление DePatch...", _work, _done, active_targets=set())
 
         def _on_self_update(self):
             if self._busy or self._updating_self:

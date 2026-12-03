@@ -6,7 +6,9 @@ import errno
 import socket
 import shutil
 import filecmp
+import threading
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 
 from patcher.utils.file import (
     file_hash,
@@ -71,6 +73,42 @@ from patcher.vscode.patcher import (
 
 # Priority order: Antigravity 2.0 FIRST!
 TARGET_ORDER = ("manager", "ide", "agy", "vscode")
+
+# Кэш результатов сканирования бинарей/JS по (kind, abspath, size, mtime_ns) для мгновенного повторного опроса
+_SCAN_CACHE = {}
+_SCAN_CACHE_LOCK = threading.Lock()
+
+
+def invalidate_scan_cache(path=None):
+    """Сбрасывает кэш сканирования для конкретного файла или целиком."""
+    with _SCAN_CACHE_LOCK:
+        if path is None:
+            _SCAN_CACHE.clear()
+            return
+        norm = os.path.normcase(os.path.abspath(path))
+        stale = [k for k in _SCAN_CACHE if k[1] == norm]
+        for k in stale:
+            _SCAN_CACHE.pop(k, None)
+
+
+def _cached_target_scan(kind, path, scanner):
+    """Кэширует сканирование файла по (size, mtime_ns); при любом изменении файла мгновенно пересканирует."""
+    if not path or not os.path.isfile(path):
+        return scanner(path)
+    try:
+        st = os.stat(path)
+        key = (kind, os.path.normcase(os.path.abspath(path)), st.st_size, int(st.st_mtime_ns))
+    except OSError:
+        return scanner(path)
+    with _SCAN_CACHE_LOCK:
+        if key in _SCAN_CACHE:
+            return _SCAN_CACHE[key]
+    res = scanner(path)
+    with _SCAN_CACHE_LOCK:
+        if len(_SCAN_CACHE) > 64:
+            _SCAN_CACHE.clear()
+        _SCAN_CACHE[key] = res
+    return res
 
 
 def _real_user_home():
@@ -387,9 +425,13 @@ def discover_all(overrides=None):
     mgr_ver = None
     mgr_size = 0
     if mgr_found:
-        st, g = get_mgr_status(mgr_path)
+        st, gate_desc = _cached_target_scan(
+            "manager",
+            mgr_path,
+            lambda p: (lambda r: (r[0], r[1].desc if r[1] else ""))(get_mgr_status(p)),
+        )
         mgr_status = st
-        mgr_gate = g.desc if g else ""
+        mgr_gate = gate_desc
         mgr_ver = get_antigravity_version(mgr_path)
         mgr_size = file_size(mgr_path)
     items.append({
@@ -415,12 +457,14 @@ def discover_all(overrides=None):
     ide_ver = None
     ide_size = 0
     if ide_found:
-        try:
-            with open(ide_path, "r", encoding="utf-8") as f:
-                content = f.read()
-            ide_status = "patched" if is_ide_patched(content) else "unpatched"
-        except Exception:
-            ide_status = "unknown"
+        def _scan_ide(p):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    content = f.read()
+                return "patched" if is_ide_patched(content) else "unpatched"
+            except Exception:
+                return "unknown"
+        ide_status = _cached_target_scan("ide", ide_path, _scan_ide)
         ide_ver, _ = get_ag_version(ide_path)
         ide_size = file_size(ide_path)
     items.append({
@@ -445,8 +489,7 @@ def discover_all(overrides=None):
     agy_status = "not_found"
     agy_size = 0
     if agy_found:
-        st, _ = get_agy_status(agy_path)
-        agy_status = st
+        agy_status = _cached_target_scan("agy", agy_path, lambda p: get_agy_status(p)[0])
         agy_size = file_size(agy_path)
     items.append({
         "id": "agy",
@@ -473,15 +516,17 @@ def discover_all(overrides=None):
     vs_agy_status = "not_found"
     vs_size = 0
     if vs_found:
-        try:
-            with open(vs_path, "r", encoding="utf-8") as f:
-                c = f.read()
-            vs_js_status = "patched" if is_vscode_patched(c) else "unpatched"
-        except Exception:
-            vs_js_status = "unknown"
+        def _scan_vs(p):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    c = f.read()
+                return "patched" if is_vscode_patched(c) else "unpatched"
+            except Exception:
+                return "unknown"
+        vs_js_status = _cached_target_scan("vscode", vs_path, _scan_vs)
         vs_size = file_size(vs_path)
     if vs_agy_found:
-        vs_agy_status, _ = get_agy_status(vs_agy)
+        vs_agy_status = _cached_target_scan("vscode_agy", vs_agy, lambda p: get_agy_status(p)[0])
 
     if vs_found and vs_agy_found:
         if vs_js_status == "patched" and vs_agy_status == "patched":
@@ -554,7 +599,7 @@ def set_custom_path(target_id, raw_path):
     return {"ok": True, "path": resolved, "message": f"Путь сохранён: {resolved}"}
 
 
-def _patch_manager_core(path, force=False, auto_close=False):
+def _patch_manager_core(path, force=False, auto_close=False, compute_hash=False):
     if not path or not os.path.isfile(path):
         return {"ok": False, "changed": False, "status": "not_found", "message": "Файл language_server не найден."}
 
@@ -583,7 +628,7 @@ def _patch_manager_core(path, force=False, auto_close=False):
         }
 
     cleanup_stale_swap_files(path)
-    hash_before = file_hash(path)
+    hash_before = file_hash(path) if compute_hash else ""
     hot_swapped = False
     for attempt in range(2):
         locked = is_mgr_locked(path)
@@ -626,28 +671,29 @@ def _patch_manager_core(path, force=False, auto_close=False):
                 "message": "Файл занят запущенным Antigravity 2.0. Закройте приложение или включите авто-закрытие.",
             }
 
-        try:
-            with _mgr_mapped(path) as d:
-                try:
-                    kind, off, matched_gate = MANAGER_GATE.resolve(d)
-                except LookupError as e:
-                    return {
-                        "ok": False,
-                        "changed": False,
-                        "status": "unknown",
-                        "message": f"Сигнатура не найдена ({e}). Возможно, вышла новая несовместимая сборка.",
-                    }
-        except OSError as e:
-            return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка чтения: {e}"}
+        if attempt > 0:
+            try:
+                with _mgr_mapped(path) as d:
+                    try:
+                        kind, off, matched_gate = MANAGER_GATE.resolve(d)
+                    except LookupError as e:
+                        return {
+                            "ok": False,
+                            "changed": False,
+                            "status": "unknown",
+                            "message": f"Сигнатура не найдена ({e}). Возможно, вышла новая несовместимая сборка.",
+                        }
+            except OSError as e:
+                return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка чтения: {e}"}
 
-        if kind == "patched" and not force:
-            return {
-                "ok": True,
-                "changed": False,
-                "status": "patched",
-                "message": f"Antigravity 2.0 уже пропатчен ({matched_gate.desc} @ 0x{off:x}).",
-                "details": [f"{matched_gate.desc} @ 0x{off:x}"],
-            }
+            if kind == "patched" and not force:
+                return {
+                    "ok": True,
+                    "changed": False,
+                    "status": "patched",
+                    "message": f"Antigravity 2.0 уже пропатчен ({matched_gate.desc} @ 0x{off:x}).",
+                    "details": [f"{matched_gate.desc} @ 0x{off:x}"],
+                }
 
         try:
             if kind == "unpatched":
@@ -668,6 +714,7 @@ def _patch_manager_core(path, force=False, auto_close=False):
                     try:
                         old_swap = _swap_locked_windows_binary(path, [(off, matched_gate)])
                         hot_swapped = True
+                        mark_hotswap_restart()
                         terminate_processes(["language_server"])
                         time.sleep(0.8)
                         try:
@@ -687,7 +734,8 @@ def _patch_manager_core(path, force=False, auto_close=False):
 
     resign_macos_bundle(path)
     resign_macos_binary(path)
-    hash_after = file_hash(path)
+    invalidate_scan_cache(path)
+    hash_after = file_hash(path) if compute_hash else ""
     swap_note = ", горячая замена + перезапуск language_server" if hot_swapped else ""
     return {
         "ok": True,
@@ -953,6 +1001,10 @@ def patch_target(target_id, path=None, force=False, auto_close=False):
         return {"ok": False, "changed": False, "status": "error", "message": f"Неизвестная цель: {target_id}"}
 
     if res.get("ok"):
+        if target_id in paths and paths[target_id]:
+            invalidate_scan_cache(paths[target_id])
+        if target_id == "vscode" and paths.get("vscode_agy"):
+            invalidate_scan_cache(paths["vscode_agy"])
         mark_target_protected(target_id)
     return res
 
@@ -987,6 +1039,7 @@ def restore_target(target_id, path=None):
             resign_macos_bundle(target_path)
         if resign_bin:
             resign_macos_binary(target_path)
+        invalidate_scan_cache(target_path)
         hash_after = file_hash(target_path)
         return {
             "ok": True,
@@ -1310,45 +1363,97 @@ def _inspect_hosts_file_overrides(hosts_path=None):
 
 
 def _get_system_dns_servers():
-    """Возвращает список текущих системных DNS-серверов (только IP, анонимно)."""
+    """Возвращает список текущих системных DNS-серверов (только IP, анонимно, без cold-start PowerShell)."""
     servers = []
     seen = set()
+
+    def _add_raw(raw_val):
+        if not raw_val:
+            return
+        for tok in str(raw_val).replace(";", ",").replace(" ", ",").split(","):
+            ip = tok.strip()
+            if not ip or ip in seen:
+                continue
+            if ip.startswith("fec0:") or ip in ("0.0.0.0", "::"):
+                continue
+            seen.add(ip)
+            servers.append(ip)
+
     try:
         if os.name == "nt":
-            r = subprocess.run(
-                [
-                    "powershell", "-NoProfile", "-Command",
-                    "(Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue "
-                    "| Where-Object { $_.ServerAddresses } | Select-Object -ExpandProperty ServerAddresses) -join ','",
-                ],
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=4,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
-            )
-            if r.returncode == 0 and r.stdout:
-                for tok in r.stdout.strip().split(","):
-                    ip = tok.strip()
-                    if ip and ip not in seen:
-                        seen.add(ip)
-                        servers.append(ip)
+            # Мгновенное чтение из реестра (<1 мс) вместо холодного старта PowerShell (~400 мс)
+            try:
+                import winreg
+                base = r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces"
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as root_k:
+                    sub_cnt = winreg.QueryInfoKey(root_k)[0]
+                    for i in range(sub_cnt):
+                        sub_name = winreg.EnumKey(root_k, i)
+                        try:
+                            with winreg.OpenKey(root_k, sub_name) as if_k:
+                                for val_name in ("NameServer", "DhcpNameServer"):
+                                    try:
+                                        v, _ = winreg.QueryValueEx(if_k, val_name)
+                                        _add_raw(v)
+                                    except OSError:
+                                        pass
+                        except OSError:
+                            continue
+            except Exception:
+                pass
+            if not servers:
+                r = subprocess.run(
+                    [
+                        "powershell", "-NoProfile", "-Command",
+                        "(Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue "
+                        "| Where-Object { $_.ServerAddresses } | Select-Object -ExpandProperty ServerAddresses) -join ','",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=4,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                )
+                if r.returncode == 0 and r.stdout:
+                    _add_raw(r.stdout.strip())
         elif os.path.isfile("/etc/resolv.conf"):
             with open("/etc/resolv.conf", "r", encoding="utf-8", errors="replace") as f:
                 for raw in f:
                     ln = raw.split("#", 1)[0].strip()
                     if ln.lower().startswith("nameserver "):
-                        ip = ln.split()[1].strip()
-                        if ip and ip not in seen:
-                            seen.add(ip)
-                            servers.append(ip)
+                        parts = ln.split()
+                        if len(parts) >= 2:
+                            _add_raw(parts[1])
     except Exception:
         pass
     return servers[:6]
 
 
+def _probe_single_host(host, timeout=3.5):
+    """Проверяет DNS-резолв и TCP:443 для одного хоста (выполняется параллельно в пуле)."""
+    try:
+        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        ip = infos[0][4][0] if infos else ""
+    except socket.gaierror:
+        return {"host": host, "state": "dns_fail", "ip": "", "detail": f"{host}: ошибка DNS (no such host)"}
+    except Exception as e:
+        return {"host": host, "state": "dns_fail", "ip": "", "detail": f"{host}: ошибка резолва ({e})"}
+
+    proxy_tag = " [сторонний прокси-DNS / hosts]" if (ip and not _is_likely_google_ip(ip)) else ""
+    try:
+        with socket.create_connection((host, 443), timeout=timeout):
+            return {"host": host, "state": "ok", "ip": ip, "detail": f"{host} ({ip}){proxy_tag}: OK"}
+    except Exception as e:
+        return {
+            "host": host,
+            "state": "tcp_fail",
+            "ip": ip,
+            "detail": f"{host} ({ip}){proxy_tag}: нет соединения по TCP:443 ({e})",
+        }
+
+
 def check_network_diagnostics(timeout=3.5):
-    """Быстрая диагностика DNS, файла hosts и TCP:443 для хостов Google Antigravity (cloudcode-pa)."""
+    """Быстрая параллельная диагностика DNS, файла hosts и TCP:443 для хостов Google Antigravity."""
     hosts = [
         "cloudcode-pa.googleapis.com",
         "daily-cloudcode-pa.googleapis.com",
@@ -1359,30 +1464,23 @@ def check_network_diagnostics(timeout=3.5):
     details = []
     resolved = {}
 
-    for host in hosts:
-        try:
-            infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-            ip = infos[0][4][0] if infos else ""
-        except socket.gaierror:
-            dns_failed.append(host)
-            details.append(f"{host}: ошибка DNS (no such host)")
-            continue
-        except Exception as e:
-            dns_failed.append(host)
-            details.append(f"{host}: ошибка резолва ({e})")
-            continue
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        host_futs = [pool.submit(_probe_single_host, h, timeout) for h in hosts]
+        hosts_ov_fut = pool.submit(_inspect_hosts_file_overrides)
+        dns_srv_fut = pool.submit(_get_system_dns_servers)
 
-        resolved[host] = ip
-        proxy_tag = " [сторонний прокси-DNS / hosts]" if (ip and not _is_likely_google_ip(ip)) else ""
-        try:
-            with socket.create_connection((host, 443), timeout=timeout):
-                details.append(f"{host} ({ip}){proxy_tag}: OK")
-        except Exception as e:
-            tcp_failed.append(host)
-            details.append(f"{host} ({ip}){proxy_tag}: нет соединения по TCP:443 ({e})")
+        for fut in host_futs:
+            r = fut.result()
+            details.append(r["detail"])
+            if r["state"] == "dns_fail":
+                dns_failed.append(r["host"])
+            else:
+                resolved[r["host"]] = r["ip"]
+                if r["state"] == "tcp_fail":
+                    tcp_failed.append(r["host"])
 
-    hosts_overrides = _inspect_hosts_file_overrides()
-    dns_servers = _get_system_dns_servers()
+        hosts_overrides = hosts_ov_fut.result()
+        dns_servers = dns_srv_fut.result()
     if dns_servers:
         details.append(f"Системные DNS: {', '.join(dns_servers)}")
     if hosts_overrides:

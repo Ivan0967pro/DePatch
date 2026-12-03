@@ -1,0 +1,272 @@
+"""Полное безопасное удаление DePatch (Windows, Linux, macOS) с опциональным откатом."""
+
+import os
+import sys
+import glob
+import base64
+import shutil
+import subprocess
+
+from patcher.core.engine import (
+    TARGET_ORDER,
+    discover_all,
+    get_state_dir,
+    has_dns_fix_backup,
+    restore_network_dns,
+    restore_target,
+)
+from patcher.core.guard import uninstall_autostart
+from patcher.utils.file import get_posix_invoking_user_home
+
+
+def _real_home():
+    if os.name == "posix":
+        h = get_posix_invoking_user_home()
+        if h:
+            return h
+    return os.path.expanduser("~")
+
+
+def _windows_downloads_dir():
+    dl = ""
+    if os.name == "nt":
+        try:
+            import winreg
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+            ) as k:
+                val, _ = winreg.QueryValueEx(k, "{374DE290-123F-4565-9164-39C4925E467B}")
+                if val:
+                    dl = os.path.expandvars(str(val))
+        except Exception:
+            pass
+    return dl or os.path.join(_real_home(), "Downloads")
+
+
+def collect_uninstall_paths(current_exe=None):
+    """Собирает список ярлыков, бинарников и каталогов DePatch, подлежащих удалению."""
+    home = _real_home()
+    state_dir = get_state_dir()
+    frozen = bool(getattr(sys, "frozen", False))
+    cur = os.path.abspath(current_exe or (sys.executable if frozen else ""))
+
+    shortcuts = []
+    binaries = []
+    dirs_to_remove = [state_dir]
+
+    if os.name == "nt":
+        desktop = os.path.join(home, "Desktop")
+        appdata = os.environ.get("APPDATA", "")
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        dl_dir = _windows_downloads_dir()
+
+        shortcuts.append(os.path.join(desktop, "DePatch.lnk"))
+        onedrive_desktop = os.path.join(home, "OneDrive", "Desktop", "DePatch.lnk")
+        if os.path.lexists(onedrive_desktop):
+            shortcuts.append(onedrive_desktop)
+        if appdata:
+            shortcuts.append(os.path.join(appdata, "Microsoft", "Windows", "Start Menu", "Programs", "DePatch.lnk"))
+
+        for folder in (dl_dir, os.path.join(local_app, "DePatch") if local_app else ""):
+            if folder and os.path.isdir(folder):
+                for pat in ("DePatch_Windows_*.exe", "DePatch_Windows_*.exe.update_*"):
+                    for p in glob.glob(os.path.join(folder, pat)):
+                        binaries.append(os.path.abspath(p))
+        if local_app:
+            dirs_to_remove.append(os.path.join(local_app, "DePatch"))
+    elif sys.platform == "darwin":
+        shortcuts.extend([
+            os.path.join(home, "Applications", "DePatch.command"),
+            os.path.join(home, "Desktop", "DePatch.command"),
+            os.path.join(home, ".local", "bin", "depatch"),
+        ])
+        dl_dir = os.path.join(home, "Downloads")
+        if os.path.isdir(dl_dir):
+            for pat in ("DePatch_macOS", "DePatch_macOS.*"):
+                for p in glob.glob(os.path.join(dl_dir, pat)):
+                    binaries.append(os.path.abspath(p))
+    else:
+        shortcuts.extend([
+            os.path.join(home, ".local", "share", "applications", "depatch.desktop"),
+            os.path.join(home, "Desktop", "DePatch.desktop"),
+            os.path.join(home, ".local", "bin", "depatch"),
+        ])
+        dl_dir = os.path.join(home, "Downloads")
+        if os.path.isdir(dl_dir):
+            for pat in ("DePatch_Linux_*",):
+                for p in glob.glob(os.path.join(dl_dir, pat)):
+                    binaries.append(os.path.abspath(p))
+
+    if cur and frozen and os.path.isfile(cur):
+        binaries.append(cur)
+
+    def _dedup(seq):
+        out = []
+        seen = set()
+        for item in seq:
+            if not item:
+                continue
+            key = os.path.normcase(os.path.abspath(item))
+            if key not in seen:
+                seen.add(key)
+                out.append(os.path.abspath(item))
+        return out
+
+    return {
+        "frozen": frozen,
+        "current_exe": cur if frozen else "",
+        "shortcuts": _dedup(shortcuts),
+        "binaries": _dedup(binaries),
+        "dirs": _dedup(dirs_to_remove),
+    }
+
+
+def _spawn_windows_self_delete(plan):
+    """Запускает скрытый PowerShell-скрипт для удаления занятого .exe, копий, ярлыков и ~/.depatch после выхода."""
+    pids = [str(os.getpid())]
+    ppid = os.getppid()
+    if ppid and ppid > 4 and ppid != os.getpid():
+        pids.append(str(ppid))
+
+    ps = (
+        "$ErrorActionPreference = 'SilentlyContinue'\n"
+        "$pids = @($env:DEPATCH_UNINST_PIDS -split ',' | Where-Object { $_ -match '^\\d+$' } | ForEach-Object { [int]$_ })\n"
+        "$files = @($env:DEPATCH_UNINST_FILES -split '\\|' | Where-Object { $_.Trim() })\n"
+        "$dirs = @($env:DEPATCH_UNINST_DIRS -split '\\|' | Where-Object { $_.Trim() })\n"
+        "$deadline = (Get-Date).AddSeconds(15)\n"
+        "while ((Get-Date) -lt $deadline) {\n"
+        "  $alive = $false\n"
+        "  foreach ($p in $pids) {\n"
+        "    if (Get-Process -Id $p -ErrorAction SilentlyContinue) { $alive = $true }\n"
+        "  }\n"
+        "  if (-not $alive) { break }\n"
+        "  Start-Sleep -Milliseconds 200\n"
+        "}\n"
+        "Get-Process | Where-Object { $_.ProcessName -like 'DePatch*' } | Stop-Process -Force -ErrorAction SilentlyContinue\n"
+        "Start-Sleep -Milliseconds 250\n"
+        "$deskLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'DePatch.lnk'\n"
+        "$startLnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'DePatch.lnk'\n"
+        "$files += @($deskLnk, $startLnk)\n"
+        "for ($attempt = 0; $attempt -lt 20; $attempt++) {\n"
+        "  $left = 0\n"
+        "  foreach ($f in $files) {\n"
+        "    if ($f -and (Test-Path -LiteralPath $f)) {\n"
+        "      Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue\n"
+        "      if (Test-Path -LiteralPath $f) { $left++ }\n"
+        "    }\n"
+        "  }\n"
+        "  foreach ($d in $dirs) {\n"
+        "    if ($d -and (Test-Path -LiteralPath $d)) {\n"
+        "      Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue\n"
+        "      if (Test-Path -LiteralPath $d) { $left++ }\n"
+        "    }\n"
+        "  }\n"
+        "  if ($left -eq 0) { break }\n"
+        "  Start-Sleep -Milliseconds 300\n"
+        "}\n"
+        "try {\n"
+        "  Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class ShDelNotify { [DllImport(\"shell32.dll\")] public static extern void SHChangeNotify(int e, uint f, IntPtr a, IntPtr b); }' -ErrorAction SilentlyContinue\n"
+        "  [ShDelNotify]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)\n"
+        "} catch {}\n"
+    )
+    encoded = base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
+    env = os.environ.copy()
+    env["DEPATCH_UNINST_PIDS"] = ",".join(pids)
+    env["DEPATCH_UNINST_FILES"] = "|".join(plan["binaries"] + plan["shortcuts"])
+    env["DEPATCH_UNINST_DIRS"] = "|".join(plan["dirs"])
+
+    flags = (
+        getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    )
+    subprocess.Popen(
+        ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
+        env=env,
+        creationflags=flags,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def perform_full_uninstall(restore_targets=False, restore_dns=False):
+    """Полностью удаляет DePatch (Update Guard, ярлыки, конфиги/логи и исполняемые файлы)."""
+    steps = []
+
+    # 1. Опциональный откат обработанных целей Antigravity
+    if restore_targets:
+        items = discover_all()
+        for it in items:
+            if it.get("found") and it.get("has_backup") and it["id"] in TARGET_ORDER:
+                r = restore_target(it["id"])
+                steps.append(f"Откат {it['name']}: {r.get('message', '')}")
+
+    # 2. Опциональный возврат DNS / hosts из резервной копии
+    if restore_dns and has_dns_fix_backup():
+        r_dns = restore_network_dns()
+        steps.append(f"Откат DNS/hosts: {r_dns.get('message', '')}")
+
+    # 3. Остановка и удаление Update Guard (Планировщик / Startup / systemd / LaunchAgent)
+    g_res = uninstall_autostart()
+    steps.append(g_res.get("message", "Update Guard отключён."))
+
+    plan = collect_uninstall_paths()
+
+    # 4. Удаление ярлыков и лишних файлов
+    removed_shortcuts = 0
+    for sc in plan["shortcuts"]:
+        if os.path.lexists(sc):
+            try:
+                os.remove(sc)
+                removed_shortcuts += 1
+            except OSError:
+                pass
+    if removed_shortcuts:
+        steps.append(f"Удалено ярлыков: {removed_shortcuts}.")
+
+    # 5. На Windows (frozen) передаём финальную зачистку запущенного .exe и ~/.depatch в PowerShell-хвост
+    if os.name == "nt" and plan["frozen"]:
+        _spawn_windows_self_delete(plan)
+        steps.append("Запланировано удаление бинарников, ярлыков и папки ~/.depatch после закрытия окна.")
+        return {
+            "ok": True,
+            "exit_required": True,
+            "steps": steps,
+            "message": "DePatch полностью удаляется — окно сейчас закроется.",
+        }
+
+    # 6. На POSIX (или в режиме исходников) удаляем сразу на месте
+    removed_bins = 0
+    for bp in plan["binaries"]:
+        if os.path.lexists(bp):
+            try:
+                os.remove(bp)
+                removed_bins += 1
+            except OSError:
+                pass
+    if removed_bins:
+        steps.append(f"Удалено исполняемых файлов: {removed_bins}.")
+
+    for d in plan["dirs"]:
+        if os.path.isdir(d):
+            try:
+                shutil.rmtree(d, ignore_errors=True)
+            except OSError:
+                pass
+    steps.append("Удалена папка данных ~/.depatch.")
+
+    if plan["frozen"]:
+        return {
+            "ok": True,
+            "exit_required": True,
+            "steps": steps,
+            "message": "DePatch полностью удалён с устройства.",
+        }
+
+    return {
+        "ok": True,
+        "exit_required": True,
+        "steps": steps,
+        "message": "Update Guard, ярлыки и ~/.depatch удалены (папку с исходниками при желании можно удалить вручную).",
+    }

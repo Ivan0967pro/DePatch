@@ -42,6 +42,7 @@ try {
         --hidden-import=patcher.core.engine `
         --hidden-import=patcher.core.guard `
         --hidden-import=patcher.core.diagnostics `
+        --hidden-import=patcher.core.uninstall `
         --version-file=version.txt `
         main.py
 } finally {

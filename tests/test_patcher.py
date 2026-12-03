@@ -19,7 +19,7 @@ from patcher.manager import discovery as mgr_discovery
 from patcher.manager import patcher as mgr_patcher
 from patcher.vscode import discovery as vs_discovery
 from patcher.vscode import patcher as vs_patcher
-from patcher.core import diagnostics, engine, guard
+from patcher.core import diagnostics, engine, guard, uninstall
 from patcher.gui import app as gui_app
 
 
@@ -33,7 +33,7 @@ class DummyGate:
 class TestConstantsAndAtomic(unittest.TestCase):
     def test_versions(self):
         self.assertEqual(constants.APP_NAME, "DePatch")
-        self.assertEqual(constants.VERSION, "2.6.1")
+        self.assertEqual(constants.VERSION, "1.0.0")
         self.assertEqual(constants.MIN_AG_VERSION, "2.5.5")
         self.assertEqual(constants.MIN_ANTIGRAVITY_VERSION, "2.15.0")
 
@@ -1137,6 +1137,124 @@ class TestV250Features(unittest.TestCase):
                     self.assertTrue(res["ok"])
                     self.assertEqual(res["synced_copies"], 1)
                     self.assertEqual(old_copy.read_bytes(), b"NEW_VER_261")
+
+    def test_v100_scan_cache_hit_and_invalidation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "sample.bin"
+            fp.write_bytes(b"hello-world")
+            calls = {"n": 0}
+
+            def _scan(p):
+                calls["n"] += 1
+                return f"scan-{calls['n']}"
+
+            engine.invalidate_scan_cache(str(fp))
+            self.assertEqual(engine._cached_target_scan("test", str(fp), _scan), "scan-1")
+            self.assertEqual(engine._cached_target_scan("test", str(fp), _scan), "scan-1")
+            self.assertEqual(calls["n"], 1)
+
+            engine.invalidate_scan_cache(str(fp))
+            self.assertEqual(engine._cached_target_scan("test", str(fp), _scan), "scan-2")
+            self.assertEqual(calls["n"], 2)
+
+            fp.write_bytes(b"hello-world-modified-size")
+            self.assertEqual(engine._cached_target_scan("test", str(fp), _scan), "scan-3")
+            self.assertEqual(calls["n"], 3)
+
+    def test_v100_full_uninstall_self_delete_and_execution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / ".depatch"
+            state_dir.mkdir()
+            (state_dir / "config.json").write_text("{}", encoding="utf-8")
+            fake_sc = root / "DePatch.lnk"
+            fake_sc.write_text("shortcut", encoding="utf-8")
+            fake_bin = root / "DePatch_test.bin"
+            fake_bin.write_bytes(b"bin")
+
+            # Verify _spawn_windows_self_delete never uses DETACHED_PROCESS
+            captured = {}
+
+            def _fake_popen(cmd, **kw):
+                captured["flags"] = kw.get("creationflags", 0)
+                captured["env"] = kw.get("env", {})
+                return mock.MagicMock()
+
+            fake_plan = {
+                "frozen": True,
+                "current_exe": str(fake_bin),
+                "shortcuts": [str(fake_sc)],
+                "binaries": [str(fake_bin)],
+                "dirs": [str(state_dir)],
+            }
+            with mock.patch.object(uninstall.subprocess, "Popen", side_effect=_fake_popen):
+                uninstall._spawn_windows_self_delete(fake_plan)
+            self.assertEqual(captured["flags"] & 0x00000008, 0)
+            self.assertNotEqual(captured["flags"] & 0x08000000, 0)
+            self.assertIn(str(fake_bin), captured["env"]["DEPATCH_UNINST_FILES"])
+            self.assertIn(str(state_dir), captured["env"]["DEPATCH_UNINST_DIRS"])
+
+            # Verify full uninstall non-frozen flow removes shortcuts, state dir, and calls rollbacks when requested
+            fake_targets = [{"id": "manager", "name": "Antigravity 2.0", "found": True, "has_backup": True}]
+            non_frozen_plan = dict(fake_plan, frozen=False, current_exe="")
+            with (
+                mock.patch.object(uninstall, "discover_all", return_value=fake_targets),
+                mock.patch.object(uninstall, "restore_target", return_value={"ok": True, "message": "restored"}) as mock_rt,
+                mock.patch.object(uninstall, "has_dns_fix_backup", return_value=True),
+                mock.patch.object(uninstall, "restore_network_dns", return_value={"ok": True, "message": "dns ok"}) as mock_rdns,
+                mock.patch.object(uninstall, "uninstall_autostart", return_value={"ok": True, "message": "guard off"}) as mock_ug,
+                mock.patch.object(uninstall, "collect_uninstall_paths", return_value=non_frozen_plan),
+            ):
+                res = uninstall.perform_full_uninstall(restore_targets=True, restore_dns=True)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["exit_required"])
+            mock_rt.assert_called_once_with("manager")
+            mock_rdns.assert_called_once()
+            mock_ug.assert_called_once()
+            self.assertFalse(fake_sc.exists())
+            self.assertFalse(fake_bin.exists())
+            self.assertFalse(state_dir.exists())
+
+    def test_v100_guard_bg_monitor_and_gui_uninstall_dialog(self):
+        import threading
+        called = threading.Event()
+        seen_kw = {}
+
+        def _fake_watch(**kw):
+            seen_kw.update(kw)
+            called.set()
+            return {"events": [], "auto_reported": False, "already_running": False}
+
+        stop = threading.Event()
+        with (
+            mock.patch.object(diagnostics, "is_monitor_enabled", return_value=True),
+            mock.patch.object(diagnostics, "watch_antigravity_session", side_effect=_fake_watch),
+        ):
+            t = guard._start_bg_log_monitor(stop)
+            self.assertTrue(called.wait(timeout=3.0))
+            stop.set()
+            t.join(timeout=3.0)
+
+        self.assertEqual(seen_kw.get("auto_report_errors"), False)
+        self.assertEqual(seen_kw.get("use_lock"), True)
+        self.assertEqual(seen_kw.get("quiet_lifecycle"), True)
+
+        if gui_app.has_gui_support():
+            dlg_checked = {}
+
+            def _verify_uninstall_ui(win):
+                info = win._open_uninstall_dialog(_modal=False)
+                dlg = info["dialog"]
+                dlg.update_idletasks()
+                dlg_checked["title"] = dlg.title()
+                dlg_checked["restore_default"] = bool(info["restore_targets_var"].get())
+                dlg_checked["has_link"] = bool(win._link_uninstall.winfo_manager())
+                dlg.destroy()
+
+            gui_app.run_gui(skip_update_check=True, _test_hook=_verify_uninstall_ui)
+            self.assertIn("Удаление", dlg_checked["title"])
+            self.assertFalse(dlg_checked["restore_default"])
+            self.assertTrue(dlg_checked["has_link"])
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-# DePatch (`v2.6.1`)
+# DePatch (`v1.0.0`)
 
 [Русский](README.md) | **English**
 
@@ -40,10 +40,11 @@ curl -fsSL https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/qu
 ## Highlights
 
 - **Full Google Antigravity lineup:** Antigravity 2.0, Antigravity IDE, CLI (`agy`), and VS Code extension (x64 & ARM64, including Rudex).
-- **Survives updates (`Update Guard`):** Lightweight 3-second background watcher with Windows hot-swap for locked `language_server.exe` and automatic task migration.
-- **1-click self-update in GUI:** Click **Update** in the banner to download the latest GitHub release, verify SHA-256, replace files, and relaunch automatically.
+- **Survives updates & runs 24/7 in background (`Update Guard`):** Lightweight 3-second background watcher with Windows hot-swap for locked `language_server.exe`, automatic task migration, and 24/7 Smart Logs even when the GUI window is closed.
+- **Safe 1-click DNS / `hosts` repair:** Detects `no such host` / broken proxy DNS automatically, cleans conflicting entries with backup, auto-rollback on failure, and a 1-click restore button (`--fix-dns` / `--restore-dns`).
+- **1-click self-update in GUI:** Click **Update** in the banner to download the latest GitHub release, verify SHA-256, sync copies & shortcuts/icons across Windows/Linux/macOS, and relaunch automatically.
 - **Auto-launch after processing:** Automatically opens Antigravity right after processing completes (toggleable in the UI).
-- **Safe & reversible:** Local backups before every write, atomic POSIX replacement, 1-click restore.
+- **Safe, reversible & cleanly uninstallable:** Local backups before every write, atomic POSIX replacement, 1-click restore, and a full confirmed self-uninstaller in GUI and `--uninstall`.
 - **Native desktop app + CLI:** No browser tabs, no local ports, no telemetry.
 - **Smart diagnostics & logs (on by default):** Tracks launch, sign-in, chat, Antigravity auto-updates/version changes, and errors locally (opt-out anytime via **Disable logs**), with 1-click copy/save/clear and automatic token, email, and username redaction.
 
@@ -60,7 +61,7 @@ pip install -e ".[dev]"
 python3 -m unittest discover -s tests -v
 ```
 
-CLI flags: `--gui`, `--cli`, `--patch-all`, `--status`, `--diagnose`, `--watch-launch`, `--clear-logs`, `--guard`, `--version`.
+CLI flags: `--gui`, `--cli`, `--patch-all`, `--status`, `--diagnose`, `--fix-dns`, `--restore-dns`, `--watch-launch`, `--clear-logs`, `--guard`, `--uninstall`, `--version`.
 
 - [Architecture](docs/ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Notices](NOTICE)
 - **License:** [GPL-3.0](LICENSE) — based on open-source work by AvenCores and QNIX-Dev ([eligibility-antigravity-patcher](https://github.com/QNIX-Dev/eligibility-antigravity-patcher), MIT).

@@ -54,6 +54,7 @@ def _print_help():
     print("  --clear-logs             Очистить локальный журнал и хронологию монитора")
     print("  --guard                  Запустить фоновый Update Guard (защита от обновлений)")
     print("  --guard-once             Однократно проверить и восстановить доступ после обновлений")
+    print("  --uninstall              Полностью удалить DePatch с подтверждением")
     print("  --no-color               Отключить ANSI-цвета в консоли")
     print("  --skip-update-check      Не проверять обновления GitHub при запуске")
     print("  -v, --version            Показать версию")
@@ -173,6 +174,30 @@ def main(argv=None):
         res = clear_diagnostic_logs(remove_reports=False)
         ok(res["message"])
         return 0
+
+    if "--uninstall" in argv:
+        _attach_windows_console(allocate_if_missing=True)
+        setup_console()
+        from patcher.cli import confirmed
+        from patcher.core.engine import has_dns_fix_backup
+        from patcher.core.uninstall import perform_full_uninstall
+        from patcher.utils.console import ok, warn, info
+        warn("Будут удалены Update Guard, ярлыки, папка ~/.depatch и копии DePatch.")
+        if not confirmed("Подтвердить полное удаление DePatch?"):
+            info("Удаление отменено.")
+            return 0
+        do_restore_targets = confirmed("Откатить изменения Google Antigravity из резервных копий?")
+        do_restore_dns = False
+        if has_dns_fix_backup():
+            do_restore_dns = confirmed("Вернуть прежние настройки DNS/hosts из бэкапа DePatch?")
+        res = perform_full_uninstall(
+            restore_targets=do_restore_targets,
+            restore_dns=do_restore_dns,
+        )
+        for st in res.get("steps") or []:
+            info(st)
+        (ok if res.get("ok") else warn)(res.get("message", ""))
+        return 0 if res.get("ok") else 1
 
     if "--patch-all" in argv:
         _attach_windows_console(allocate_if_missing=False)

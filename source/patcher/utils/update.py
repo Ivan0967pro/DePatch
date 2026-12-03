@@ -418,6 +418,7 @@ def sync_desktop_shortcuts(exe_path=None, create_if_missing=False, sync_copies=T
                 env=env,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=10,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
             )
@@ -427,8 +428,28 @@ def sync_desktop_shortcuts(exe_path=None, create_if_missing=False, sync_copies=T
             pass
         return {"ok": True, "updated_shortcuts": updated_shortcuts, "synced_copies": synced_copies}
 
+    # macOS: обновляем ярлыки-лаунчеры DePatch.command, если пользователь ставил через быстрый установщик
+    if sys.platform == "darwin":
+        home = os.path.expanduser("~")
+        cmd_files = [
+            os.path.join(home, "Applications", "DePatch.command"),
+            os.path.join(home, "Desktop", "DePatch.command"),
+        ]
+        launcher_body = f'#!/bin/bash\nexec "{exe_path}" --gui\n'
+        for cf in cmd_files:
+            if not os.path.isfile(cf):
+                continue
+            try:
+                with open(cf, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(launcher_body)
+                os.chmod(cf, 0o755)
+                updated_shortcuts += 1
+            except OSError:
+                pass
+        return {"ok": True, "updated_shortcuts": updated_shortcuts, "synced_copies": synced_copies}
+
     # Linux: обновляем существующие .desktop ярлыки, если они есть
-    if os.name == "posix" and sys.platform != "darwin":
+    if os.name == "posix":
         home = os.path.expanduser("~")
         desktop_files = [
             os.path.join(home, ".local", "share", "applications", "depatch.desktop"),
@@ -441,7 +462,7 @@ def sync_desktop_shortcuts(exe_path=None, create_if_missing=False, sync_copies=T
                 with open(df, "r", encoding="utf-8", errors="replace") as f:
                     lines = f.readlines()
                 out_lines = [f'Exec="{exe_path}"\n' if ln.startswith("Exec=") else ln for ln in lines]
-                with open(df, "w", encoding="utf-8") as f:
+                with open(df, "w", encoding="utf-8", newline="\n") as f:
                     f.writelines(out_lines)
                 updated_shortcuts += 1
             except OSError:

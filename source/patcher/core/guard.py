@@ -4,6 +4,7 @@ import time
 import re
 import signal
 import tempfile
+import threading
 import subprocess
 from xml.sax.saxutils import escape as _xml_escape, unescape as _xml_unescape
 
@@ -365,8 +366,54 @@ def _stat_fingerprint(paths):
     return fp
 
 
-def run_guard_loop(interval=None, max_iterations=None):
-    """Лёгкий фоновый сторож: отслеживает только защищённые цели через os.stat() каждые 3 сек."""
+def _start_bg_log_monitor(stop_event):
+    """Запускает фоновый сборщик умных логов внутри Update Guard (работает даже при закрытом GUI)."""
+    def _worker():
+        from patcher.core.diagnostics import is_monitor_enabled, watch_antigravity_session
+
+        while not stop_event.is_set():
+            try:
+                if not is_monitor_enabled():
+                    stop_event.wait(3.0)
+                    continue
+
+                # Создаём локальный стоп-флаг, который также срабатывает при выключении логов пользователем
+                session_stop = threading.Event()
+
+                def _cfg_watcher():
+                    while not stop_event.is_set() and not session_stop.is_set():
+                        if not is_monitor_enabled():
+                            session_stop.set()
+                            return
+                        stop_event.wait(2.5)
+                    session_stop.set()
+
+                cfg_t = threading.Thread(target=_cfg_watcher, daemon=True)
+                cfg_t.start()
+
+                res = watch_antigravity_session(
+                    stop_event=session_stop,
+                    poll_interval=1.0,
+                    use_lock=True,
+                    quiet_lifecycle=True,
+                    auto_report_errors=False,
+                )
+                session_stop.set()
+                if res.get("already_running"):
+                    # Окно GUI уже держит monitor.lock — спокойно ждём, пока GUI закроется
+                    stop_event.wait(3.0)
+                else:
+                    stop_event.wait(1.0)
+            except Exception:
+                stop_event.wait(5.0)
+
+    t = threading.Thread(target=_worker, daemon=True, name="depatch-bg-monitor")
+    t.start()
+    return t
+
+
+def run_guard_loop(interval=None, max_iterations=None, enable_bg_monitor=None):
+    """Лёгкий фоновый сторож: отслеживает защищённые цели через os.stat() и ведёт умные логи 24/7."""
     if interval is None:
         cfg = load_config()
         raw_interval = int(cfg.get("guard_interval_sec", 3))
@@ -377,9 +424,16 @@ def run_guard_loop(interval=None, max_iterations=None):
             save_config(cfg)
         interval = max(2, raw_interval)
 
+    if enable_bg_monitor is None:
+        enable_bg_monitor = max_iterations is None
+
     my_pid = os.getpid()
     _write_guard_pid(my_pid)
     append_guard_log(f"DePatch Update Guard v{VERSION} запущен (PID {my_pid}, интервал проверки: {interval} сек).")
+
+    bg_mon_stop = threading.Event()
+    if enable_bg_monitor:
+        _start_bg_log_monitor(bg_mon_stop)
 
     try:
         init_res = run_guard_once(auto_close=False)
@@ -423,6 +477,7 @@ def run_guard_loop(interval=None, max_iterations=None):
     except KeyboardInterrupt:
         append_guard_log("DePatch Update Guard остановлен пользователем.")
     finally:
+        bg_mon_stop.set()
         _clear_guard_pid(expected_pid=my_pid)
 
 

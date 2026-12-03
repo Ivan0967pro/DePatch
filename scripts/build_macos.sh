@@ -33,6 +33,7 @@ cd "$SRC_DIR"
     --hidden-import=patcher.core.engine \
     --hidden-import=patcher.core.guard \
     --hidden-import=patcher.core.diagnostics \
+    --hidden-import=patcher.core.uninstall \
     --clean \
     main.py
 

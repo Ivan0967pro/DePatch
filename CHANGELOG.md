@@ -5,6 +5,22 @@
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-03
+
+Первый стабильный публичный релиз **DePatch v1.0.0** (объединяет всю функциональность ветки `2.x` с оптимизацией скорости, фоновой работой 24/7 и полным деинсталлятором).
+
+### Added
+- **Полное удаление DePatch с подтверждением (`source/patcher/core/uninstall.py`):** кнопка **«Удалить DePatch»** внизу окна GUI открывает нативный тёмный диалог подтверждения со списком удаляемых компонентов и опциями отката изменений Antigravity и DNS/hosts (также доступен CLI-флаг `--uninstall`). Останавливает и удаляет Update Guard, ярлыки, `~/.depatch` и все копии/запущенный бинарник на Windows, Linux и macOS.
+- **Умные логи 24/7 в фоне при закрытом окне:** `Update Guard` (`--guard`) теперь параллельно запускает облегчённый фоновый сборщик умных логов (с защитой `monitor.lock` и без захвата буфера обмена), а открытый GUI автоматически подхватывает внешние обновления `guard.log`.
+- **Синхронизация ярлыков macOS (`DePatch.command`):** `sync_desktop_shortcuts` теперь обновляет ярлыки-лаунчеры на Windows, Linux и macOS.
+
+### Changed / Performance
+- **Мгновенная синхронизация карточек GUI:** после фонового авто-восстановления `Update Guard`, горячей замены `language_server.exe` или подтверждения доступа (`get_auth_status valid=true`) статус карточки в GUI обновляется автоматически без нажатия «Обновить статус».
+- **Stat-кэш сканирования компонентов (`discover_all`):** повторные проверки 205-МБ бинаря не перечитывают файл, если не изменились размер и `mtime_ns`, с мгновенной инвалидацией при обработке/откате.
+- **Параллельная сетевая диагностика и чтение DNS из реестра Windows:** `check_network_diagnostics` опрашивает все хосты и DNS параллельно, а `_get_system_dns_servers` читает настройки из реестра за `<1 мс` вместо холодного старта PowerShell (~400 мс).
+- **Параллельный сбор отчёта и кэш статического профиля устройства (`diagnostics.py`):** `collect_device_profile` кэширует неизменные характеристики железа, а `analyze_antigravity_launch` запускает независимые проверки параллельно.
+- **Быстрая запись без лишнего двойного хеширования:** убрано избыточное двойное SHA-256 хеширование 205 МБ файла во время горячей замены, а CLI-режим на Windows переведён на точечную запись по смещению (`<2 мс`).
+
 ## [2.6.1] - 2026-12-03
 
 ### Fixed
@@ -143,7 +159,8 @@
 ### Added
 - Кроссплатформенные лаунчеры (`run_windows.bat`, `run_ubuntu.sh`, `run_linux.sh`, `run_macos.command`), набор юнит-тестов и GitHub Actions CI/CD для Windows, Linux и macOS.
 
-[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v2.6.1...HEAD
+[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/Ivan0967pro/DePatch/releases/tag/v1.0.0
 [2.6.1]: https://github.com/Ivan0967pro/DePatch/compare/v2.6.0...v2.6.1
 [2.6.0]: https://github.com/Ivan0967pro/DePatch/compare/v2.5.2...v2.6.0
 [2.5.2]: https://github.com/Ivan0967pro/DePatch/compare/v2.5.1...v2.5.2

@@ -109,6 +109,7 @@ jobs:
           --hidden-import=patcher.core.engine
           --hidden-import=patcher.core.guard
           --hidden-import=patcher.core.diagnostics
+          --hidden-import=patcher.core.uninstall
           --version-file=version.txt
           main.py
         working-directory: source
@@ -155,6 +156,7 @@ jobs:
           --hidden-import=patcher.core.engine
           --hidden-import=patcher.core.guard
           --hidden-import=patcher.core.diagnostics
+          --hidden-import=patcher.core.uninstall
           --version-file=version.txt
           main.py
         working-directory: source
@@ -218,6 +220,7 @@ jobs:
           --hidden-import=patcher.core.engine
           --hidden-import=patcher.core.guard
           --hidden-import=patcher.core.diagnostics
+          --hidden-import=patcher.core.uninstall
           --clean
           main.py
         working-directory: source
@@ -281,6 +284,7 @@ jobs:
           --hidden-import=patcher.core.engine
           --hidden-import=patcher.core.guard
           --hidden-import=patcher.core.diagnostics
+          --hidden-import=patcher.core.uninstall
           --clean
           main.py
         working-directory: source
@@ -330,6 +334,7 @@ jobs:
             --hidden-import=patcher.core.engine \
             --hidden-import=patcher.core.guard \
             --hidden-import=patcher.core.diagnostics \
+            --hidden-import=patcher.core.uninstall \
             --clean \
             main.py || pyinstaller --onefile \
             --name="DePatch_macOS" \
@@ -342,6 +347,7 @@ jobs:
             --hidden-import=patcher.core.engine \
             --hidden-import=patcher.core.guard \
             --hidden-import=patcher.core.diagnostics \
+            --hidden-import=patcher.core.uninstall \
             --clean \
             main.py
 
@@ -399,17 +405,17 @@ jobs:
           files: release-assets/*
           generate_release_notes: true
           body: |
-            ## DePatch `${{ github.ref_name }}`
+            ## DePatch `${{ github.ref_name }}` — Stable Release
 
-            Открывает доступ к **Google Antigravity** (2.0, IDE, CLI и VS Code) без VPN и без слёта после обновлений.
+            Открывает доступ к **Google Antigravity** (2.0, IDE, CLI и VS Code) на Windows, Linux и macOS без VPN и без слёта после обновлений.
 
-            ### Что нового
-            - **Безопасное исправление DNS / `hosts` в 1 клик (с бэкапом и откатом):** при сбое `daily-cloudcode-pa.googleapis.com: no such host` (`Error Loading Models`) DePatch сам показывает баннер с кнопкой **«Починить DNS»** — аккуратно чистит конфликтующие строки в `hosts`, сбрасывает DNS-кэш, при необходимости переключает DNS активного адаптера на `1.1.1.1 / 8.8.8.8` (с автооткатом при неудаче и кнопкой **«Вернуть мой DNS»**) и перезапускает `language_server` для мгновенной загрузки моделей.
-            - **Самообновление в 1 клик прямо в окне:** при выходе новой версии кнопка **«Обновить»** сама скачивает файлы с GitHub (с прогрессом и проверкой SHA-256), обновляет DePatch, синхронизирует копии и ярлыки/иконку на рабочем столе и автоматически открывает обновлённое окно.
-            - **Автозапуск Antigravity после обработки:** сразу запускает обработанный клиент (переключается чекбоксом в окне, включён по умолчанию).
-            - **Защита после обновлений Antigravity без слёта:** горячая замена занятого `language_server.exe` на Windows с автоперезапуском без закрытия окна, ускоренный `Update Guard` (3 сек) и авто-обновление устаревших задач Планировщика.
-            - **Умная диагностика DNS, `hosts` и HTTP 403:** точное определение сломанных прокси-DNS / записей в `hosts`, разделение `net_error=dns`, `HTTP 403` и региональных отказов, фильтрация шума (WSL на Win10, состояние до входа, логи удалённой IDE, собственный hot-swap перезапуск).
-            - **Исправлено отображение загрузки карточек в GUI:** при обработке одного компонента анимируется и переходит в загрузку только выбранная карточка.
+            ### Основные возможности
+            - **Все компоненты Google Antigravity:** Antigravity 2.0 (`language_server`, x64/ARM64), Antigravity IDE, CLI (`agy`) и расширение VS Code (совместимо с Rudex).
+            - **Фоновая работа 24/7 (даже при закрытом окне):** `Update Guard` отслеживает обновления каждые 3 секунды, восстанавливает доступ через горячую замену `language_server.exe` без закрытия Antigravity и параллельно ведёт **умные логи** в фоне (`guard.log` и `session_trace.log`).
+            - **Безопасное исправление DNS / `hosts` в 1 клик:** автоматически выявляет `no such host` / сломанные прокси-DNS, аккуратно правит конфликтующие записи (с бэкапом, автооткатом при сбое и кнопкой **«Вернуть мой DNS»**) и перезапускает `language_server` для мгновенной загрузки моделей.
+            - **Ускорение и стабильность:** stat-кэш сканирования компонентов, параллельная сетевая диагностика, мгновенное чтение DNS из реестра Windows (без cold-start PowerShell), точечная запись бинарных правок `<2 мс` и мгновенная синхронизация карточек GUI после фонового восстановления.
+            - **Самообновление в 1 клик прямо в окне:** скачивание релиза с GitHub с проверкой SHA-256, синхронизация копий, ярлыков/иконок (Windows, Linux, macOS) и автоматический перезапуск окна.
+            - **Полное удаление DePatch с подтверждением:** кнопка **«Удалить DePatch»** внизу окна (и флаг `--uninstall`) открывает диалог подтверждения с опциями отката изменений Antigravity и DNS/hosts, останавливает Update Guard и аккуратно удаляет ярлыки, `~/.depatch` и исполняемые файлы.
 
             ### Быстрый запуск
             - **Windows:** скачайте `DePatch_Windows_x64.exe` ниже или в PowerShell:
