@@ -598,8 +598,14 @@ def run_gui(skip_update_check=False):
             log_btns = tk.Frame(log_head, bg=THEME["bg"])
             log_btns.pack(side="right")
 
+            self._btn_save_report = FlatButton(
+                log_btns, "Сохранить лог...", command=self._on_save_report_as, variant="secondary", padx=9, pady=2
+            )
+            self._btn_save_report.pack(side="right", padx=(6, 0))
+            self._all_buttons.append(self._btn_save_report)
+
             self._btn_report = FlatButton(
-                log_btns, "Умный отчёт", command=self._on_export_report, variant="secondary", padx=9, pady=2
+                log_btns, "Копировать отчёт", command=self._on_export_report, variant="secondary", padx=9, pady=2
             )
             self._btn_report.pack(side="right", padx=(6, 0))
             self._all_buttons.append(self._btn_report)
@@ -1130,6 +1136,41 @@ def run_gui(skip_update_check=False):
                 self._set_status(f"{rep['analysis']['summary']} Отчёт {tail}.", col)
 
             self._run_async("Сбор умной диагностики и логов входа Antigravity...", _work, _done)
+
+        def _on_save_report_as(self):
+            import time as _time
+            init_dir = os.path.join(os.path.expanduser("~"), "Downloads")
+            if not os.path.isdir(init_dir):
+                init_dir = os.path.expanduser("~")
+            default_name = f"DePatch_log_{_time.strftime('%Y%m%d_%H%M%S')}.txt"
+            dest = filedialog.asksaveasfilename(
+                parent=self.root,
+                title="Сохранить умный лог диагностики DePatch",
+                initialdir=init_dir,
+                initialfile=default_name,
+                defaultextension=".txt",
+                filetypes=[("Текстовый отчёт (*.txt)", "*.txt"), ("Все файлы", "*.*")],
+            )
+            if not dest:
+                return
+
+            def _work():
+                rep = export_diagnostic_report(
+                    trigger_reason="Экспорт лога в файл пользователем (Сохранить лог...)",
+                    copy_clipboard=False,
+                )
+                with open(dest, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(rep["report_text"])
+                return rep, self._collect_state()
+
+            def _done(payload):
+                rep, st = payload
+                self._render_state(st)
+                copied = copy_to_clipboard(rep["report_text"], tk_root=self.root)
+                extra = " и скопирован в буфер (Ctrl+V)" if copied else ""
+                self._set_status(f"Умный лог сохранён: {os.path.basename(dest)}{extra}.", THEME["ok"])
+
+            self._run_async("Сохранение умного диагностического лога...", _work, _done)
 
         def _on_toggle_watch(self):
             if self._watch_active:

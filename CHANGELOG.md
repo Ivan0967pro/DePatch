@@ -5,8 +5,10 @@
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-03
+
 ### Added
-- **Умные логи и диагностика запуска/входа Antigravity (`patcher/core/diagnostics.py`):** отслеживание этапов запуска и авторизации Antigravity 2.0 и Antigravity IDE (`--diagnose`, `--watch-launch`, кнопки **«Отследить вход»** и **«Умный отчёт»** в GUI), классификация ошибок (новая сборка, HTTP 400/500/#3501, DNS/SSL, сбой этапов), автоматическое скрытие токенов, e-mail и имени пользователя ОС, сохранение в `~/.depatch/reports/` и копирование в буфер обмена (в том числе автоматически при ошибках).
+- **Умные логи и диагностика запуска/входа Antigravity (`patcher/core/diagnostics.py`):** отслеживание этапов запуска и авторизации Antigravity 2.0 и Antigravity IDE (`--diagnose`, `--watch-launch`, кнопки **«Отследить вход»**, **«Копировать отчёт»** и **«Сохранить лог...»** в GUI), классификация ошибок (новая сборка, HTTP 400/500/#3501, DNS/SSL, сбой этапов), автоматическое скрытие токенов, e-mail и имени пользователя ОС, сохранение в `~/.depatch/reports/` и копирование в буфер обмена (в том числе автоматически при ошибках).
 - Полноценная инфраструктура open-source репозитория для разработчиков: `pyproject.toml`, `.editorconfig`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `NOTICE`, `CHANGELOG.md`, `README.en.md` и архитектурная документация `docs/ARCHITECTURE.md`.
 - Структурированные шаблоны GitHub Issues (баг-репорт, новая сборка / сигнатура, запрос функции), шаблон Pull Request и конфигурация Dependabot.
 - Поддержка установки через `pip install .` с консольной точкой входа `depatch` и запуском через `python -m patcher`.
@@ -69,7 +71,8 @@
 ### Added
 - Кроссплатформенные лаунчеры (`run_windows.bat`, `run_ubuntu.sh`, `run_linux.sh`, `run_macos.command`), набор юнит-тестов и GitHub Actions CI/CD для Windows, Linux и macOS.
 
-[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v2.2.1...HEAD
+[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v2.3.0...HEAD
+[2.3.0]: https://github.com/Ivan0967pro/DePatch/compare/v2.2.1...v2.3.0
 [2.2.1]: https://github.com/Ivan0967pro/DePatch/compare/v2.2.0...v2.2.1
 [2.2.0]: https://github.com/Ivan0967pro/DePatch/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/Ivan0967pro/DePatch/compare/v2.0.1...v2.1.0
