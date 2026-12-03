@@ -37,7 +37,7 @@ def _print_help():
         cmd = script_name
     else:
         cmd = f"python3 {script_name}"
-    print(f"{APP_NAME} v{VERSION} — снятие региональных ограничений Google Antigravity и Gemini")
+    print(f"{APP_NAME} v{VERSION} — снятие региональных ограничений Google Antigravity")
     print()
     print("Использование:")
     print(f"  {cmd} [параметры] [путь_к_цели]")

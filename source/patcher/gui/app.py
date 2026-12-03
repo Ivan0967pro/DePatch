@@ -408,7 +408,7 @@ def run_gui(skip_update_check=False):
 
             tk.Label(
                 h_left,
-                text="Снятие региональных ограничений Google Antigravity и Gemini",
+                text="Снятие региональных ограничений Google Antigravity",
                 bg=THEME["bg"],
                 fg=THEME["text_sec"],
                 font=fonts["body"],

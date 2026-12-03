@@ -1,4 +1,4 @@
-# DePatch — 1-click installer & launcher for Windows (PowerShell 5.1 & 7+)
+﻿# DePatch — 1-click installer & launcher for Windows (PowerShell 5.1 & 7+)
 # Usage: irm https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/quick_install_windows.ps1 | iex
 
 $ErrorActionPreference = "Stop"
@@ -96,7 +96,7 @@ try {
         $Shortcut = $WshShell.CreateShortcut((Join-Path $Desktop "DePatch.lnk"))
         $Shortcut.TargetPath = $ExePath
         $Shortcut.WorkingDirectory = $DownloadsDir
-        $Shortcut.Description = "DePatch — Google Antigravity и Gemini"
+        $Shortcut.Description = "DePatch — Google Antigravity"
         $Shortcut.Save()
         Write-Host "[+] Ярлык на рабочем столе обновлён: DePatch.lnk" -ForegroundColor Green
     } catch {

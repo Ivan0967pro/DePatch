@@ -46,7 +46,7 @@ cat > "$APP_DIR/depatch.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=DePatch
-Comment=DePatch — снятие региональных ограничений Google Antigravity и Gemini
+Comment=DePatch — снятие региональных ограничений Google Antigravity
 Exec=$LAUNCHER
 Path=$ROOT_DIR
 Terminal=false

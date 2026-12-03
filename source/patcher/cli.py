@@ -250,7 +250,7 @@ def show_about():
     print()
     print(f"  {color(APP_NAME, COLOR_BOLD, COLOR_CYAN)} v{VERSION}")
     print("  Кроссплатформенный инструмент снятия региональных ограничений")
-    print("  для Google Antigravity 2.0, Antigravity IDE, Antigravity CLI (agy) и Gemini VS Code.")
+    print("  для Google Antigravity 2.0, Antigravity IDE, Antigravity CLI (agy) и расширения VS Code.")
     print()
     hint("Возможности:")
     print(f"   • {color('Нативный GUI', COLOR_GREEN)}                — аккуратное десктопное окно без браузера")

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "depatch"
-version = "2.3.0"
-description = "Cross-platform native desktop & CLI utility for Google Antigravity 2.0, Antigravity IDE, CLI (agy) and Gemini VS Code extension with Update Guard"
+version = "2.3.1"
+description = "Cross-platform native desktop & CLI utility for Google Antigravity 2.0, Antigravity IDE, CLI (agy) and Antigravity VS Code extension with Update Guard"
 readme = "README.md"
 license = { text = "GPL-3.0-or-later" }
 requires-python = ">=3.10"
@@ -16,7 +16,6 @@ keywords = [
     "depatch",
     "antigravity",
     "google-antigravity",
-    "gemini",
     "desktop-gui",
     "cross-platform",
     "vscode",

@@ -1,8 +1,8 @@
-# DePatch (`v2.3.0`)
+# DePatch (`v2.3.1`)
 
 **Русский** | [English](README.en.md)
 
-Нативное десктопное и консольное open-source приложение на русском языке для снятия региональных ограничений в **Google Antigravity 2.0**, **Antigravity IDE**, **Antigravity CLI (`agy`)** и расширении **Gemini для VS Code** — без VPN, без смены региона аккаунта и без слёта после обновлений.
+Нативное десктопное и консольное open-source приложение на русском языке для снятия региональных ограничений в **Google Antigravity 2.0**, **Antigravity IDE**, **Antigravity CLI (`agy`)** и расширении **Antigravity для VS Code** — без VPN, без смены региона аккаунта и без слёта после обновлений.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/Ivan0967pro/DePatch/build-python.yml?branch=main&style=flat-square&label=CI)](https://github.com/Ivan0967pro/DePatch/actions/workflows/build-python.yml)
 [![Release](https://img.shields.io/github/v/release/Ivan0967pro/DePatch?style=flat-square&color=2f6feb&label=Release)](https://github.com/Ivan0967pro/DePatch/releases/latest)
@@ -55,7 +55,7 @@ curl -fsSL https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/qu
 
 - **Нативное окно приложения (без браузера)** — работает локально без открытия вкладок, портов и телеметрии. На Windows поддерживаются HiDPI, тёмный заголовок окна Windows 11, системный выбор файлов и запуск без лишней консоли.
 - **Авто-защита от обновлений (`Update Guard`) по умолчанию** — лёгкий фоновый сторож проверяет `os.stat()` без лишней нагрузки на CPU и автоматически восстанавливает доступ (и `codesign` на macOS), если Google обновил приложение.
-- **Поддержка всех компонентов Google Antigravity & Gemini:**
+- **Поддержка всех компонентов Google Antigravity:**
   1. **Antigravity 2.0** (`language_server` — x64 и ARM64, включая `disp32`-сигнатуры новых сборок Go и совместимость с Rudex)
   2. **Antigravity IDE** (`main.js` — `isGoogleInternal` + очистка `CachedData` и `Code Cache/js`)
   3. **Antigravity CLI (`agy`)** — x64 и ARM64 (`w1`, `w2`, `w4`)

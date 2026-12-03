@@ -1,8 +1,8 @@
-# DePatch (`v2.3.0`)
+# DePatch (`v2.3.1`)
 
 [Русский](README.md) | **English**
 
-Cross-platform open-source native desktop & CLI utility for **Google Antigravity 2.0**, **Antigravity IDE**, **Antigravity CLI (`agy`)**, and the **Gemini VS Code extension** — with reversible local backups, atomic updates, and automatic `Update Guard` protection across Windows, Linux, and macOS.
+Cross-platform open-source native desktop & CLI utility for **Google Antigravity 2.0**, **Antigravity IDE**, **Antigravity CLI (`agy`)**, and the **Antigravity VS Code extension** — with reversible local backups, atomic updates, and automatic `Update Guard` protection across Windows, Linux, and macOS.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/Ivan0967pro/DePatch/build-python.yml?branch=main&style=flat-square&label=CI)](https://github.com/Ivan0967pro/DePatch/actions/workflows/build-python.yml)
 [![Release](https://img.shields.io/github/v/release/Ivan0967pro/DePatch?style=flat-square&color=2f6feb&label=Release)](https://github.com/Ivan0967pro/DePatch/releases/latest)

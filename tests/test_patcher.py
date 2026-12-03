@@ -33,7 +33,7 @@ class DummyGate:
 class TestConstantsAndAtomic(unittest.TestCase):
     def test_versions(self):
         self.assertEqual(constants.APP_NAME, "DePatch")
-        self.assertEqual(constants.VERSION, "2.3.0")
+        self.assertEqual(constants.VERSION, "2.3.1")
         self.assertEqual(constants.MIN_AG_VERSION, "2.5.5")
         self.assertEqual(constants.MIN_ANTIGRAVITY_VERSION, "2.15.0")
 
@@ -309,7 +309,7 @@ class TestUpdateGuardAndLocalization(unittest.TestCase):
         self.assertIn("DePatch/{VERSION}", src)
         self.assertNotIn("OpenAGPatcher", src)
         self.assertNotIn("Open Antigravity Patcher", src)
-        self.assertEqual(update_utils._parse_version("v2.3.0"), (2, 3, 0))
+        self.assertEqual(update_utils._parse_version("v2.3.1"), (2, 3, 1))
 
     def test_network_diagnostics_reports_dns_failure(self):
         with mock.patch.object(engine.socket, "getaddrinfo", side_effect=engine.socket.gaierror("no such host")):

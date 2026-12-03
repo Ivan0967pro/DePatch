@@ -267,7 +267,7 @@ def resolve_watch_paths(overrides=None, only_targets=None):
 
 
 def discover_all(overrides=None):
-    """Detects all Antigravity / Gemini targets in priority order (Antigravity 2.0 first)."""
+    """Detects all Antigravity targets in priority order (Antigravity 2.0 first)."""
     paths = _resolve_target_paths(overrides=overrides)
     items = []
 
@@ -345,7 +345,7 @@ def discover_all(overrides=None):
         "priority": 3,
         "featured": False,
         "name": "Antigravity CLI (agy)",
-        "subtitle": "Консольная утилита Google Gemini / agy (x64 & ARM64)",
+        "subtitle": "Консольная утилита Antigravity CLI / agy (x64 & ARM64)",
         "path": agy_path,
         "found": agy_found,
         "status": agy_status,

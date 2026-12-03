@@ -5,6 +5,11 @@
 
 ## [Unreleased]
 
+## [2.3.1] - 2026-12-03
+
+### Changed
+- Убрано лишнее упоминание «и Gemini» из заголовков GUI/CLI, `version.txt`, `pyproject.toml`, скриптов установки, `README` и релизных заметок — DePatch работает исключительно с семейством **Google Antigravity** (`2.0`, `IDE`, `CLI agy`, расширение VS Code).
+
 ## [2.3.0] - 2026-12-03
 
 ### Added
@@ -71,7 +76,8 @@
 ### Added
 - Кроссплатформенные лаунчеры (`run_windows.bat`, `run_ubuntu.sh`, `run_linux.sh`, `run_macos.command`), набор юнит-тестов и GitHub Actions CI/CD для Windows, Linux и macOS.
 
-[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v2.3.0...HEAD
+[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v2.3.1...HEAD
+[2.3.1]: https://github.com/Ivan0967pro/DePatch/compare/v2.3.0...v2.3.1
 [2.3.0]: https://github.com/Ivan0967pro/DePatch/compare/v2.2.1...v2.3.0
 [2.2.1]: https://github.com/Ivan0967pro/DePatch/compare/v2.2.0...v2.2.1
 [2.2.0]: https://github.com/Ivan0967pro/DePatch/compare/v2.1.0...v2.2.0

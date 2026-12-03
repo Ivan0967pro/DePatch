@@ -140,7 +140,7 @@ def _frame_row(left, right="", accent=COLOR_CYAN):
 
 def print_banner():
     from patcher.utils.update import REPO_URL
-    title_left = color(f"{APP_NAME}  •  Antigravity & Gemini", COLOR_BOLD)
+    title_left = color(f"{APP_NAME}  •  Google Antigravity", COLOR_BOLD)
     title_right = color(f"v{VERSION}", COLOR_GREEN, COLOR_BOLD)
     repo_short = REPO_URL.replace("https://", "")
     repo_line = color("GitHub".ljust(10), COLOR_YELLOW) + link(REPO_URL, repo_short, COLOR_DIM, COLOR_UNDERLINE)

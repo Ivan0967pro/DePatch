@@ -1,4 +1,4 @@
-"""DePatch — кроссплатформенный инструмент для Google Antigravity и Gemini."""
+"""DePatch — кроссплатформенный инструмент для Google Antigravity."""
 
 from patcher.constants import APP_NAME, VERSION
 
