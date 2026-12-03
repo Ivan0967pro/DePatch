@@ -5,6 +5,15 @@
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-03
+
+### Added
+- **Безопасное исправление DNS / `hosts` в 1 клик (с бэкапом и откатом):**
+  - При запуске DePatch в фоне проверяет доступность `cloudcode-pa`, `daily-cloudcode-pa` и `generativelanguage`. При ошибке `no such host` (например, сломанный сторонний прокси-DNS или устаревшие строки в `hosts`, из-за которых Antigravity 2.0 выдаёт `Error Loading Models`) в окне автоматически появляется баннер с кнопкой **«Починить DNS»**.
+  - Поэтапный щадящий ремонт: сначала комментируются только конфликтующие строки `googleapis.com` в `hosts` (с сохранением `~/.depatch/hosts.depatch.bak`), затем `ipconfig /flushdns`, и только при необходимости переключается DNS активного интернет-адаптера (маршрут `0.0.0.0/0`) на `1.1.1.1 / 8.8.8.8` с сохранением исходных настроек в `~/.depatch/dns_backup.json` и автоматическим откатом при неудаче.
+  - После успешного исправления мягко перезапускается `language_server.exe`, чтобы список моделей в Antigravity подгрузился сразу.
+  - В нижней панели появляется кнопка **«Вернуть мой DNS»** для отката в 1 клик (также добавлены CLI-флаги `--fix-dns` и `--restore-dns`).
+
 ## [2.5.2] - 2026-12-03
 
 ### Added
@@ -128,7 +137,8 @@
 ### Added
 - Кроссплатформенные лаунчеры (`run_windows.bat`, `run_ubuntu.sh`, `run_linux.sh`, `run_macos.command`), набор юнит-тестов и GitHub Actions CI/CD для Windows, Linux и macOS.
 
-[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v2.5.2...HEAD
+[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v2.6.0...HEAD
+[2.6.0]: https://github.com/Ivan0967pro/DePatch/compare/v2.5.2...v2.6.0
 [2.5.2]: https://github.com/Ivan0967pro/DePatch/compare/v2.5.1...v2.5.2
 [2.5.1]: https://github.com/Ivan0967pro/DePatch/compare/v2.5.0...v2.5.1
 [2.5.0]: https://github.com/Ivan0967pro/DePatch/compare/v2.4.1...v2.5.0

@@ -33,7 +33,7 @@ class DummyGate:
 class TestConstantsAndAtomic(unittest.TestCase):
     def test_versions(self):
         self.assertEqual(constants.APP_NAME, "DePatch")
-        self.assertEqual(constants.VERSION, "2.5.2")
+        self.assertEqual(constants.VERSION, "2.6.0")
         self.assertEqual(constants.MIN_AG_VERSION, "2.5.5")
         self.assertEqual(constants.MIN_ANTIGRAVITY_VERSION, "2.15.0")
 
@@ -892,6 +892,17 @@ class TestV250Features(unittest.TestCase):
             checked["targets_rendered"] = sorted(win._target_widgets.keys())
             checked["active_targets"] = set(win._active_targets)
             checked["upd_btn_text"] = win._upd_btn._label.cget("text")
+            win._render_net_banner({
+                "ok": False,
+                "dns_failed": ["daily-cloudcode-pa.googleapis.com"],
+                "suspected_proxy_dns": True,
+                "hosts_overrides": [],
+            })
+            win._sync_dns_restore_link(True)
+            win.root.update_idletasks()
+            checked["net_btn_text"] = win._net_fix_btn._label.cget("text")
+            checked["net_banner_shown"] = bool(win._net_wrap.winfo_manager())
+            checked["restore_dns_shown"] = bool(win._link_restore_dns.winfo_manager())
             win._set_busy(False)
             win.root.update_idletasks()
 
@@ -899,6 +910,9 @@ class TestV250Features(unittest.TestCase):
         self.assertEqual(checked["targets_rendered"], ["ide", "manager"])
         self.assertEqual(checked["active_targets"], {"manager"})
         self.assertEqual(checked["upd_btn_text"], "Обновить")
+        self.assertEqual(checked["net_btn_text"], "Починить DNS")
+        self.assertTrue(checked["net_banner_shown"])
+        self.assertTrue(checked["restore_dns_shown"])
 
     def test_v252_diagnostics_dns_vs_403_noise_filters_and_hotswap(self):
         # 1. net_error=dns valid=false must classify as DNS/network, NOT region eligibility!
@@ -1012,6 +1026,76 @@ class TestV250Features(unittest.TestCase):
                 self.assertFalse(engine.is_hotswap_window(grace_sec=8.0))
                 engine.mark_hotswap_restart()
                 self.assertTrue(engine.is_hotswap_window(grace_sec=8.0))
+
+    def test_v260_safe_dns_hosts_repair_rollback_and_restore(self):
+        # 1. Surgical hosts commenting + backup preserves unrelated lines
+        with tempfile.TemporaryDirectory() as tmp:
+            hosts_f = Path(tmp) / "hosts"
+            bak_f = Path(tmp) / "hosts.depatch.bak"
+            hosts_f.write_text(
+                "127.0.0.1 localhost\n"
+                "147.45.157.50 cloudcode-pa.googleapis.com\n"
+                "10.0.0.5 intranet.local\n",
+                encoding="utf-8",
+            )
+            commented = engine._comment_hosts_google_overrides(str(hosts_f), str(bak_f))
+            self.assertEqual(commented, ["147.45.157.50 cloudcode-pa.googleapis.com"])
+            new_txt = hosts_f.read_text(encoding="utf-8")
+            self.assertIn("# [DePatch] 147.45.157.50 cloudcode-pa.googleapis.com", new_txt)
+            self.assertIn("10.0.0.5 intranet.local", new_txt)
+            self.assertTrue(bak_f.is_file())
+
+            # Restore brings exact original hosts back
+            with (
+                mock.patch.object(engine, "get_state_dir", return_value=tmp),
+                mock.patch.object(engine, "_default_hosts_path", return_value=str(hosts_f)),
+                mock.patch.object(engine, "_flush_dns_cache", return_value=True),
+            ):
+                r_rest = engine.restore_network_dns()
+                self.assertTrue(r_rest["ok"])
+                self.assertNotIn("# [DePatch]", hosts_f.read_text(encoding="utf-8"))
+                self.assertFalse(bak_f.is_file())
+
+        # 2. Adapter DNS repair succeeds -> saves backup and restarts language_server if running
+        if os.name == "nt":
+            with tempfile.TemporaryDirectory() as tmp:
+                fake_adapters = [{"index": 12, "alias": "Wi-Fi", "is_dhcp": False, "static_servers": ["147.45.157.50"]}]
+                bad_net = {"ok": False, "dns_failed": ["daily-cloudcode-pa.googleapis.com"], "hosts_overrides": []}
+                good_net = {"ok": True, "dns_failed": [], "hosts_overrides": []}
+                with (
+                    mock.patch.object(engine, "get_state_dir", return_value=tmp),
+                    mock.patch.object(engine, "is_admin", return_value=True),
+                    mock.patch.object(engine, "check_network_diagnostics", side_effect=[bad_net, bad_net, good_net]),
+                    mock.patch.object(engine, "_flush_dns_cache", return_value=True),
+                    mock.patch.object(engine, "_snapshot_windows_active_dns", return_value=fake_adapters),
+                    mock.patch.object(engine, "_apply_windows_dns", return_value=True) as mock_apply,
+                    mock.patch.object(engine, "is_target_app_running", return_value=True),
+                    mock.patch.object(engine, "terminate_processes") as mock_term,
+                    mock.patch.object(engine.time, "sleep"),
+                ):
+                    res = engine.repair_network_dns()
+                    self.assertTrue(res["ok"])
+                    self.assertTrue(res["changed"])
+                    self.assertFalse(res["rolled_back"])
+                    mock_apply.assert_called_once()
+                    mock_term.assert_called_once_with(["language_server"])
+                    self.assertTrue(engine.has_dns_fix_backup())
+
+                # 3. Auto-rollback when DNS switch still fails!
+                with (
+                    mock.patch.object(engine, "get_state_dir", return_value=tmp),
+                    mock.patch.object(engine, "is_admin", return_value=True),
+                    mock.patch.object(engine, "check_network_diagnostics", side_effect=[bad_net, bad_net, bad_net]),
+                    mock.patch.object(engine, "_flush_dns_cache", return_value=True),
+                    mock.patch.object(engine, "_snapshot_windows_active_dns", return_value=fake_adapters),
+                    mock.patch.object(engine, "_apply_windows_dns", return_value=True),
+                    mock.patch.object(engine, "_restore_windows_dns", return_value=True) as mock_rb,
+                    mock.patch.object(engine.time, "sleep"),
+                ):
+                    res_rb = engine.repair_network_dns()
+                    self.assertFalse(res_rb["ok"])
+                    self.assertTrue(res_rb["rolled_back"])
+                    mock_rb.assert_called_once_with(fake_adapters)
 
 
 if __name__ == "__main__":

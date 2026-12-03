@@ -1411,6 +1411,8 @@ def check_network_diagnostics(timeout=3.5):
             "ok": False,
             "details": details,
             "resolved": resolved,
+            "dns_failed": dns_failed,
+            "tcp_failed": tcp_failed,
             "dns_servers": dns_servers,
             "hosts_overrides": hosts_overrides,
             "suspected_proxy_dns": suspected_proxy_dns,
@@ -1421,6 +1423,8 @@ def check_network_diagnostics(timeout=3.5):
             "ok": False,
             "details": details,
             "resolved": resolved,
+            "dns_failed": dns_failed,
+            "tcp_failed": tcp_failed,
             "dns_servers": dns_servers,
             "hosts_overrides": hosts_overrides,
             "suspected_proxy_dns": False,
@@ -1433,8 +1437,420 @@ def check_network_diagnostics(timeout=3.5):
         "ok": True,
         "details": details,
         "resolved": resolved,
+        "dns_failed": [],
+        "tcp_failed": [],
         "dns_servers": dns_servers,
         "hosts_overrides": hosts_overrides,
         "suspected_proxy_dns": False,
         "message": "Сеть и DNS в порядке: все серверы Google Antigravity доступны.",
+    }
+
+
+def _dns_backup_path():
+    return os.path.join(get_state_dir(), "dns_backup.json")
+
+
+def _hosts_backup_path():
+    return os.path.join(get_state_dir(), "hosts.depatch.bak")
+
+
+def has_dns_fix_backup():
+    """Возвращает True, если сохранена резервная копия DNS или hosts для отката."""
+    return os.path.isfile(_dns_backup_path()) or os.path.isfile(_hosts_backup_path())
+
+
+def _default_hosts_path():
+    if os.name == "nt":
+        sysroot = os.environ.get("SystemRoot") or r"C:\Windows"
+        return os.path.join(sysroot, "System32", "drivers", "etc", "hosts")
+    return "/etc/hosts"
+
+
+def _flush_dns_cache():
+    """Безопасно очищает системный DNS-кэш."""
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+    if os.name == "nt":
+        try:
+            r = subprocess.run(["ipconfig", "/flushdns"], capture_output=True, timeout=8, creationflags=no_win)
+            return r.returncode == 0
+        except Exception:
+            return False
+    if sys.platform == "darwin":
+        ok_any = False
+        for cmd in (["dscacheutil", "-flushcache"], ["killall", "-HUP", "mDNSResponder"]):
+            try:
+                r = subprocess.run(cmd, capture_output=True, timeout=6)
+                if r.returncode == 0:
+                    ok_any = True
+            except Exception:
+                pass
+        return ok_any
+    for cmd in (["resolvectl", "flush-caches"], ["systemd-resolve", "--flush-caches"]):
+        try:
+            r = subprocess.run(cmd, capture_output=True, timeout=6)
+            if r.returncode == 0:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _comment_hosts_google_overrides(hosts_path=None, backup_path=None):
+    """Комментирует только конфликтующие строки googleapis.com/antigravity в файле hosts (с бэкапом)."""
+    hp = hosts_path or _default_hosts_path()
+    bp = backup_path or _hosts_backup_path()
+    if not hp or not os.path.isfile(hp):
+        return []
+
+    needles = ("cloudcode-pa.googleapis.com", "generativelanguage.googleapis.com", "antigravity.google")
+    with open(hp, "r", encoding="utf-8", errors="replace") as f:
+        orig_text = f.read()
+
+    new_lines = []
+    commented = []
+    for raw in orig_text.splitlines(keepends=True):
+        code_part = raw.split("#", 1)[0].strip()
+        if code_part and any(n in code_part.lower() for n in needles):
+            commented.append(" ".join(code_part.split()))
+            new_lines.append("# [DePatch] " + raw)
+        else:
+            new_lines.append(raw)
+
+    if not commented:
+        return []
+
+    if not os.path.isfile(bp):
+        os.makedirs(os.path.dirname(bp), exist_ok=True)
+        shutil.copy2(hp, bp)
+        fix_posix_permissions(bp)
+
+    with open(hp, "w", encoding="utf-8", newline="") as f:
+        f.write("".join(new_lines))
+    return commented
+
+
+def _snapshot_windows_active_dns():
+    """Снимает снимок текущих DNS только для активных физических интернет-адаптеров (маршрут 0.0.0.0/0)."""
+    if os.name != "nt":
+        return []
+    ps = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
+        "$idxs = @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction SilentlyContinue "
+        "| Select-Object -ExpandProperty InterfaceIndex -Unique)\n"
+        "$phys = @()\n"
+        "$allUp = @()\n"
+        "foreach ($idx in $idxs) {\n"
+        "  $ad = Get-NetAdapter -InterfaceIndex $idx -ErrorAction SilentlyContinue\n"
+        "  if (-not $ad -or $ad.Status -ne 'Up') { continue }\n"
+        "  $guid = $ad.InterfaceGuid\n"
+        "  $regPath = \"HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\$guid\"\n"
+        "  $ns = ''\n"
+        "  try { $ns = [string](Get-ItemProperty -Path $regPath -Name NameServer -ErrorAction Stop).NameServer } catch {}\n"
+        "  $staticList = @()\n"
+        "  if ($ns.Trim()) { $staticList = @($ns -split '[,\\s]+' | Where-Object { $_.Trim() }) }\n"
+        "  $cur = @(Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue "
+        "    | Select-Object -ExpandProperty ServerAddresses)\n"
+        "  $desc = (\"$($ad.Name) $($ad.InterfaceDescription)\").ToLower()\n"
+        "  $isVirt = ($desc -match 'wintun|wireguard|tap-windows|openvpn|xray|v2ray|sing-box|clash|amnezia|tailscale|zerotier|hyper-v|wsl|virtualbox|vmware|loopback')\n"
+        "  $obj = [PSCustomObject]@{\n"
+        "    index = [int]$idx\n"
+        "    alias = [string]$ad.Name\n"
+        "    is_dhcp = ($staticList.Count -eq 0)\n"
+        "    static_servers = $staticList\n"
+        "    current_servers = $cur\n"
+        "  }\n"
+        "  $allUp += $obj\n"
+        "  if (-not $isVirt) { $phys += $obj }\n"
+        "}\n"
+        "$res = if ($phys.Count -gt 0) { $phys } else { $allUp }\n"
+        "if ($res.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject @($res) -Compress }\n"
+    )
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        )
+        if r.returncode != 0 or not (r.stdout or "").strip():
+            return []
+        parsed = json.loads(r.stdout.strip())
+        if isinstance(parsed, dict):
+            return [parsed]
+        return parsed if isinstance(parsed, list) else []
+    except Exception:
+        return []
+
+
+def _apply_windows_dns(adapters, dns_servers=("1.1.1.1", "8.8.8.8")):
+    """Устанавливает указанные IPv4 DNS-серверы на выбранные интерфейсы Windows."""
+    if os.name != "nt" or not adapters:
+        return False
+    servers_ps = ",".join(f"'{s}'" for s in dns_servers)
+    cmds = []
+    for ad in adapters:
+        idx = int(ad["index"])
+        cmds.append(f"Set-DnsClientServerAddress -InterfaceIndex {idx} -ServerAddresses @({servers_ps}) -ErrorAction Stop")
+    ps = "\n".join(cmds)
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=12,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _restore_windows_dns(adapters):
+    """Возвращает исходные DNS-настройки (DHCP или прежние статические IP) на интерфейсы Windows."""
+    if os.name != "nt" or not adapters:
+        return False
+    cmds = []
+    for ad in adapters:
+        idx = int(ad["index"])
+        if ad.get("is_dhcp") or not ad.get("static_servers"):
+            cmds.append(f"Set-DnsClientServerAddress -InterfaceIndex {idx} -ResetServerAddresses -ErrorAction SilentlyContinue")
+        else:
+            servers_ps = ",".join(f"'{s}'" for s in ad["static_servers"])
+            cmds.append(f"Set-DnsClientServerAddress -InterfaceIndex {idx} -ServerAddresses @({servers_ps}) -ErrorAction SilentlyContinue")
+    ps = "\n".join(cmds)
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=12,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _save_dns_backup(payload):
+    bp = _dns_backup_path()
+    if os.path.isfile(bp):
+        # Не перезатираем исходный пользовательский бэкап при повторных вызовах
+        return bp
+    with open(bp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+    fix_posix_permissions(bp)
+    return bp
+
+
+def repair_network_dns(prefer_dns=("1.1.1.1", "8.8.8.8"), restart_ls=True):
+    """Безопасное поэтапное исправление сбоя DNS для Google Antigravity (с бэкапом и автооткатом при неудаче)."""
+    before = check_network_diagnostics(timeout=3.0)
+    if before.get("ok"):
+        return {
+            "ok": True,
+            "changed": False,
+            "rolled_back": False,
+            "actions": [],
+            "network": before,
+            "message": "Сеть и DNS уже в порядке — исправление не требуется.",
+        }
+
+    if not before.get("dns_failed"):
+        return {
+            "ok": False,
+            "changed": False,
+            "rolled_back": False,
+            "actions": [],
+            "network": before,
+            "message": "DNS резолвится, но нет TCP:443 до Google API (проверьте VPN / фаервол).",
+        }
+
+    actions = []
+    hosts_changed = False
+    dns_changed = False
+
+    # Шаг 1: Если в файле hosts есть переопределения googleapis.com — комментируем только их (с бэкапом)
+    if before.get("hosts_overrides"):
+        try:
+            commented = _comment_hosts_google_overrides()
+            if commented:
+                hosts_changed = True
+                actions.append(f"Закомментированы записи в hosts (бэкап создан): {len(commented)} шт.")
+                _flush_dns_cache()
+                actions.append("DNS-кэш системы очищен.")
+                after_hosts = check_network_diagnostics(timeout=3.0)
+                if after_hosts.get("ok"):
+                    if restart_ls and os.name == "nt" and is_target_app_running("manager"):
+                        mark_hotswap_restart()
+                        terminate_processes(["language_server"])
+                        actions.append("Перезапущен language_server для обновления списка моделей.")
+                    return {
+                        "ok": True,
+                        "changed": True,
+                        "rolled_back": False,
+                        "actions": actions,
+                        "network": after_hosts,
+                        "message": "DNS восстановлен после очистки конфликтующих записей в hosts (бэкап сохранён).",
+                    }
+        except PermissionError:
+            return {
+                "ok": False,
+                "changed": False,
+                "rolled_back": False,
+                "actions": actions,
+                "network": before,
+                "message": "Нет прав администратора для правки файла hosts.",
+            }
+        except Exception as e:
+            actions.append(f"Не удалось изменить hosts: {e}")
+
+    # Шаг 2: Безопасный сброс DNS-кэша (без смены настроек адаптера)
+    if _flush_dns_cache():
+        actions.append("DNS-кэш системы очищен (flushdns).")
+        after_flush = check_network_diagnostics(timeout=3.0)
+        if after_flush.get("ok"):
+            if restart_ls and os.name == "nt" and is_target_app_running("manager"):
+                mark_hotswap_restart()
+                terminate_processes(["language_server"])
+                actions.append("Перезапущен language_server для обновления списка моделей.")
+            return {
+                "ok": True,
+                "changed": True,
+                "rolled_back": False,
+                "actions": actions,
+                "network": after_flush,
+                "message": "DNS восстановлен после очистки системного DNS-кэша.",
+            }
+
+    # Шаг 3: Смена проблемного DNS на активном интернет-адаптере Windows (с сохранением бэкапа и автооткатом)
+    if os.name == "nt":
+        if not is_admin():
+            return {
+                "ok": False,
+                "changed": hosts_changed,
+                "rolled_back": False,
+                "actions": actions,
+                "network": before,
+                "message": "Для смены DNS адаптера нужны права администратора.",
+            }
+        adapters = _snapshot_windows_active_dns()
+        if not adapters:
+            return {
+                "ok": False,
+                "changed": hosts_changed,
+                "rolled_back": False,
+                "actions": actions,
+                "network": before,
+                "message": "Не удалось определить активный сетевой адаптер Windows.",
+            }
+
+        _save_dns_backup({
+            "platform": "windows",
+            "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "adapters": adapters,
+        })
+        if not _apply_windows_dns(adapters, dns_servers=prefer_dns):
+            return {
+                "ok": False,
+                "changed": hosts_changed,
+                "rolled_back": False,
+                "actions": actions,
+                "network": before,
+                "message": "Не удалось применить DNS-серверы на сетевой адаптер.",
+            }
+
+        dns_changed = True
+        _flush_dns_cache()
+        time.sleep(0.5)
+        after_dns = check_network_diagnostics(timeout=3.5)
+
+        if after_dns.get("dns_failed"):
+            # Безопасность прежде всего: если смена DNS не устранила no such host — откатываем назад!
+            _restore_windows_dns(adapters)
+            _flush_dns_cache()
+            try:
+                if os.path.isfile(_dns_backup_path()):
+                    os.remove(_dns_backup_path())
+            except OSError:
+                pass
+            actions.append("Смена DNS не устранила сбой — прежние настройки DNS автоматически возвращены.")
+            return {
+                "ok": False,
+                "changed": hosts_changed,
+                "rolled_back": True,
+                "actions": actions,
+                "network": after_dns,
+                "message": "Провайдер или VPN перехватывает DNS (автооткат выполнен). Включите другой VPN или проверьте роутер.",
+            }
+
+        adapter_names = ", ".join(a.get("alias", "?") for a in adapters)
+        actions.append(f"Установлен DNS {', '.join(prefer_dns)} на адаптер: {adapter_names} (бэкап сохранён).")
+        if restart_ls and is_target_app_running("manager"):
+            mark_hotswap_restart()
+            terminate_processes(["language_server"])
+            actions.append("Перезапущен language_server — модели в Antigravity подгрузятся автоматически.")
+        return {
+            "ok": bool(after_dns.get("ok")),
+            "changed": True,
+            "rolled_back": False,
+            "actions": actions,
+            "network": after_dns,
+            "message": (
+                f"DNS успешно исправлен ({', '.join(prefer_dns)}) — все серверы Google доступны! "
+                "Можно откатить кнопкой «Вернуть мой DNS»."
+                if after_dns.get("ok")
+                else "DNS заработал (домены резолвятся), но TCP:443 ограничен — проверьте VPN."
+            ),
+        }
+
+    return {
+        "ok": False,
+        "changed": hosts_changed or dns_changed,
+        "rolled_back": False,
+        "actions": actions,
+        "network": check_network_diagnostics(timeout=3.0),
+        "message": "Смените DNS системы на 1.1.1.1 / 8.8.8.8 вручную и перезапустите Antigravity.",
+    }
+
+
+def restore_network_dns():
+    """Возвращает сохранённые настройки DNS и файла hosts из резервной копии DePatch."""
+    bp = _dns_backup_path()
+    hp_bak = _hosts_backup_path()
+    restored = []
+
+    if os.path.isfile(hp_bak):
+        try:
+            shutil.copy2(hp_bak, _default_hosts_path())
+            os.remove(hp_bak)
+            restored.append("файл hosts")
+        except Exception as e:
+            return {"ok": False, "message": f"Не удалось восстановить файл hosts: {e}"}
+
+    if os.path.isfile(bp):
+        try:
+            with open(bp, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if os.name == "nt" and data.get("platform") == "windows":
+                if not is_admin():
+                    return {"ok": False, "message": "Для возврата DNS адаптера нужны права администратора."}
+                if _restore_windows_dns(data.get("adapters") or []):
+                    restored.append("DNS адаптера")
+            os.remove(bp)
+        except Exception as e:
+            return {"ok": False, "message": f"Не удалось восстановить DNS: {e}"}
+
+    if not restored:
+        return {"ok": False, "message": "Резервная копия DNS/hosts не найдена."}
+
+    _flush_dns_cache()
+    return {
+        "ok": True,
+        "restored": restored,
+        "message": f"Прежние сетевые настройки восстановлены ({', '.join(restored)}).",
     }

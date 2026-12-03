@@ -1,4 +1,4 @@
-# DePatch (`v2.5.2`)
+# DePatch (`v2.6.0`)
 
 [Русский](README.md) | **English**
 

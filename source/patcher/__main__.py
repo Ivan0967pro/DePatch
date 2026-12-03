@@ -48,6 +48,8 @@ def _print_help():
     print("  --patch-all              Применить ко всем найденным компонентам без меню и выйти")
     print("  --status                 Показать найденные цели, статус и Update Guard")
     print("  --diagnose               Умная диагностика входа Antigravity (отчёт в файл и буфер)")
+    print("  --fix-dns                Безопасно исправить сбой DNS/hosts (1.1.1.1 / 8.8.8.8, с бэкапом)")
+    print("  --restore-dns            Вернуть прежние настройки DNS/hosts из бэкапа DePatch")
     print("  --watch-launch           Отслеживать запуск/вход Antigravity в реальном времени")
     print("  --clear-logs             Очистить локальный журнал и хронологию монитора")
     print("  --guard                  Запустить фоновый Update Guard (защита от обновлений)")
@@ -136,6 +138,26 @@ def main(argv=None):
         setup_console()
         from patcher.cli import run_diagnose
         return run_diagnose()
+
+    if "--fix-dns" in argv:
+        _attach_windows_console(allocate_if_missing=False)
+        setup_console()
+        from patcher.core.engine import repair_network_dns
+        from patcher.utils.console import ok, warn, info
+        res = repair_network_dns()
+        for act in res.get("actions") or []:
+            info(act)
+        (ok if res.get("ok") else warn)(res.get("message", ""))
+        return 0 if res.get("ok") else 1
+
+    if "--restore-dns" in argv:
+        _attach_windows_console(allocate_if_missing=False)
+        setup_console()
+        from patcher.core.engine import restore_network_dns
+        from patcher.utils.console import ok, warn
+        res = restore_network_dns()
+        (ok if res.get("ok") else warn)(res.get("message", ""))
+        return 0 if res.get("ok") else 1
 
     if "--watch-launch" in argv:
         _attach_windows_console(allocate_if_missing=False)

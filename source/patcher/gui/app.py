@@ -29,6 +29,9 @@ from patcher.core.engine import (
     launch_target_app,
     is_target_app_running,
     check_network_diagnostics,
+    has_dns_fix_backup,
+    repair_network_dns,
+    restore_network_dns,
 )
 from patcher.core.guard import (
     run_guard_once,
@@ -86,6 +89,9 @@ THEME = {
     "banner_bg": "#16241d",
     "banner_border": "#27533c",
     "banner_text": "#b7ebd0",
+    "warn_banner_bg": "#262014",
+    "warn_banner_border": "#6b501d",
+    "warn_banner_text": "#f5d796",
 }
 
 STATUS_LABELS = {
@@ -493,6 +499,30 @@ def run_gui(skip_update_check=False, _test_hook=None):
             )
             self._upd_btn.pack(side="right")
 
+            # ── Скрытый баннер сбоя DNS (показывается при no such host, ремонт в 1 клик) ─
+            self._net_wrap = tk.Frame(self.root, bg=THEME["bg"], padx=20)
+            self._net_box = tk.Frame(
+                self._net_wrap, bg=THEME["warn_banner_border"], padx=1, pady=1
+            )
+            self._net_box.pack(fill="x", pady=(8, 0))
+            net_inner = tk.Frame(self._net_box, bg=THEME["warn_banner_bg"], padx=12, pady=8)
+            net_inner.pack(fill="x")
+            self._net_label = tk.Label(
+                net_inner,
+                text="",
+                bg=THEME["warn_banner_bg"],
+                fg=THEME["warn_banner_text"],
+                font=fonts["body"],
+                justify="left",
+                anchor="w",
+            )
+            self._net_label.pack(side="left", fill="x", expand=True, padx=(0, 10))
+            self._net_fix_btn = FlatButton(
+                net_inner, "Починить DNS", command=self._on_fix_dns, variant="primary", padx=12, pady=3
+            )
+            self._net_fix_btn.pack(side="right")
+            self._all_buttons.append(self._net_fix_btn)
+
             # ── Нижняя строка состояния (упакована заранее с side="bottom", чтобы не обрезалась) ─
             footer = tk.Frame(self.root, bg=THEME["bg"], padx=20, pady=8)
             footer.pack(side="bottom", fill="x")
@@ -506,6 +536,13 @@ def run_gui(skip_update_check=False, _test_hook=None):
 
             f_links = tk.Frame(footer, bg=THEME["bg"])
             f_links.pack(side="right")
+
+            self._link_restore_dns = tk.Label(
+                f_links, text="Вернуть мой DNS", bg=THEME["bg"], fg=THEME["warn"], font=fonts["small"], cursor="hand2"
+            )
+            self._link_restore_dns.bind("<Button-1>", lambda _e: self._on_restore_dns())
+            self._link_restore_dns.bind("<Enter>", lambda _e: self._link_restore_dns.configure(fg=THEME["text"]))
+            self._link_restore_dns.bind("<Leave>", lambda _e: self._link_restore_dns.configure(fg=THEME["warn"]))
 
             self._link_net = tk.Label(
                 f_links, text="Проверить сеть", bg=THEME["bg"], fg=THEME["text_sec"], font=fonts["small"], cursor="hand2"
@@ -806,6 +843,7 @@ def run_gui(skip_update_check=False, _test_hook=None):
                 "logs": read_guard_logs(limit=40),
                 "custom_paths": load_config().get("paths", {}),
                 "update": get_last_update_result(),
+                "has_dns_backup": has_dns_fix_backup(),
             }
 
         def _startup_init(self):
@@ -828,6 +866,7 @@ def run_gui(skip_update_check=False, _test_hook=None):
                     self._set_status(f"Готово. Найдено компонентов: {found_cnt}.", THEME["text_sec"])
                 if not skip_update_check:
                     threading.Thread(target=self._bg_update_check, daemon=True).start()
+                threading.Thread(target=self._bg_network_check, daemon=True).start()
                 if is_monitor_enabled():
                     self._start_watch(silent=True)
                 else:
@@ -840,6 +879,37 @@ def run_gui(skip_update_check=False, _test_hook=None):
             res = get_last_update_result()
             self.root.after(0, lambda: self._render_update_banner(res))
 
+        def _bg_network_check(self):
+            try:
+                res = check_network_diagnostics(timeout=2.5)
+                self.root.after(0, lambda: self._render_net_banner(res))
+            except Exception:
+                pass
+
+        def _render_net_banner(self, net_res):
+            if isinstance(net_res, dict) and not net_res.get("ok") and net_res.get("dns_failed"):
+                failed = ", ".join(net_res.get("dns_failed") or [])
+                if net_res.get("suspected_proxy_dns") or net_res.get("hosts_overrides"):
+                    txt = f"Сбой DNS: сторонний DNS/hosts ломает {failed} (модели не загрузятся)"
+                else:
+                    txt = f"Ошибка DNS (no such host) для {failed} — модели не загрузятся"
+                self._net_label.configure(text=txt)
+                self._net_fix_btn.set_enabled(not self._busy)
+                anchor = self._upd_wrap if self._upd_wrap.winfo_manager() else self._header_divider
+                if not self._net_wrap.winfo_manager():
+                    self._net_wrap.pack(fill="x", after=anchor)
+            else:
+                if self._net_wrap.winfo_manager():
+                    self._net_wrap.pack_forget()
+
+        def _sync_dns_restore_link(self, has_backup):
+            if has_backup:
+                if not self._link_restore_dns.winfo_manager():
+                    self._link_restore_dns.pack(side="left", padx=(0, 14), before=self._link_net)
+            else:
+                if self._link_restore_dns.winfo_manager():
+                    self._link_restore_dns.pack_forget()
+
         def _render_update_banner(self, res):
             if self._updating_self:
                 return
@@ -850,10 +920,10 @@ def run_gui(skip_update_check=False, _test_hook=None):
                 self._upd_label.configure(text=f"Доступна новая версия DePatch {tag} (текущая v{VERSION})")
                 self._upd_btn.set_text("Обновить")
                 self._upd_btn.set_enabled(not self._busy)
-                if not self._upd_wrap.winfo_ismapped():
+                if not self._upd_wrap.winfo_manager():
                     self._upd_wrap.pack(fill="x", after=self._header_divider)
             else:
-                if self._upd_wrap.winfo_ismapped():
+                if self._upd_wrap.winfo_manager():
                     self._upd_wrap.pack_forget()
 
         def _render_state(self, state):
@@ -899,6 +969,7 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._render_logs(state.get("logs") or [])
 
             self._render_update_banner(state.get("update"))
+            self._sync_dns_restore_link(bool(state.get("has_dns_backup", False)))
 
         def _render_logs(self, logs):
             self._log_text.configure(state="normal")
@@ -1338,6 +1409,7 @@ def run_gui(skip_update_check=False, _test_hook=None):
             def _done(payload):
                 res, st, auto_rep = payload
                 self._render_state(st)
+                self._render_net_banner(res)
                 if auto_rep is not None:
                     copied = copy_to_clipboard(auto_rep["report_text"], tk_root=self.root)
                     tail = " Отчёт скопирован в буфер (Ctrl+V)." if copied else ""
@@ -1346,6 +1418,66 @@ def run_gui(skip_update_check=False, _test_hook=None):
                     self._set_status(res["message"], THEME["ok"])
 
             self._run_async("Проверка DNS и подключения к серверам Google...", _work, _done)
+
+        def _on_fix_dns(self):
+            if self._busy:
+                return
+            ok_confirm = messagebox.askyesno(
+                "Исправление DNS для Google Antigravity",
+                "DePatch безопасно проверит и исправит сбой DNS:\n\n"
+                "1. Закомментирует конфликтующие строки googleapis.com в hosts (с бэкапом).\n"
+                "2. Очистит системный DNS-кэш (flushdns).\n"
+                "3. При необходимости переключит DNS активного адаптера на 1.1.1.1 / 8.8.8.8.\n\n"
+                "Если проблема не исчезнет — настройки автоматически откатятся назад.\n"
+                "Также в любой момент будет доступна кнопка «Вернуть мой DNS».\n\n"
+                "Продолжить?",
+                parent=self.root,
+            )
+            if not ok_confirm:
+                return
+
+            def _work():
+                res = repair_network_dns()
+                append_guard_log(f"[Сеть · DNS] {res.get('message', '')}")
+                for act in res.get("actions") or []:
+                    append_guard_log(f"  · {act}")
+                return res, self._collect_state()
+
+            def _done(payload):
+                res, st = payload
+                self._render_state(st)
+                if res.get("network"):
+                    self._render_net_banner(res["network"])
+                col = THEME["ok"] if res.get("ok") else THEME["warn"]
+                self._set_status(res.get("message", "Готово."), col)
+
+            self._run_async("Исправление DNS и проверка серверов Google...", _work, _done)
+
+        def _on_restore_dns(self):
+            if self._busy:
+                return
+            ok_confirm = messagebox.askyesno(
+                "Возврат настроек DNS",
+                "Вернуть прежние настройки DNS адаптера и файла hosts из резервной копии DePatch?",
+                parent=self.root,
+            )
+            if not ok_confirm:
+                return
+
+            def _work():
+                res = restore_network_dns()
+                append_guard_log(f"[Сеть · Откат DNS] {res.get('message', '')}")
+                net = check_network_diagnostics(timeout=2.5)
+                return res, net, self._collect_state()
+
+            def _done(payload):
+                res, net, st = payload
+                self._render_state(st)
+                self._render_net_banner(net)
+                col = THEME["ok"] if res.get("ok") else THEME["err"]
+                self._set_status(res.get("message", ""), col)
+
+            self._run_async("Восстановление прежних настроек DNS...", _work, _done)
 
         def _on_export_report(self):
             def _work():
@@ -1462,6 +1594,8 @@ def run_gui(skip_update_check=False, _test_hook=None):
                     self._set_status(f"[{ev['source']}] {ev['title']}", col)
                     if ev["kind"] == "update" or ev["title"] == "Старт Antigravity 2.0":
                         self._refresh_state_quiet()
+                    elif ev["kind"] == "error" and "dns" in ev["title"].lower():
+                        threading.Thread(target=self._bg_network_check, daemon=True).start()
 
                 self.root.after(0, _ui)
 
