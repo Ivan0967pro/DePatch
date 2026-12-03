@@ -386,39 +386,25 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: "DePatch ${{ github.ref_name }} — Умные логи входа, диагностика и Update Guard"
+          name: "DePatch ${{ github.ref_name }}"
           files: release-assets/*
           generate_release_notes: true
           body: |
             ## DePatch `${{ github.ref_name }}`
 
-            Нативное десктопное приложение (без браузера и лишних консольных окон) на русском языке для снятия региональных ограничений в **Google Antigravity 2.0**, **Antigravity IDE**, **Antigravity CLI (`agy`)** и расширении **Antigravity для VS Code**.
+            Открывает доступ к **Google Antigravity** (2.0, IDE, CLI и VS Code) без VPN и без слёта после обновлений.
 
             ### Что нового
-            - **Глубокие умные логи входа и чата (`language_server.log` + `session_trace.log`)** — DePatch теперь отслеживает полный путь Antigravity 2.0: запуск → `language_server` → Hub → `AuthBootstrap` → авторизация и проверка региона (`Auth succeeded` / `has_token` / отказы `not eligible` / `location_not_eligible` / HTTP 400 / `#3501`) → CloudCode API (`loadCodeAssist`, `fetchAvailableModels`) → появление и работа чата (`[Summaries]`, `streamGenerateContent`). Хронология сохраняется в `session_trace.log` даже после перезапуска Antigravity.
-            - **Анонимный профиль устройства в отчётах** — фиксирует только технические параметры (ОС и сборка, тип/модель устройства, CPU, RAM, режим запуска, тип сборки Antigravity) без имени ПК, имени пользователя, IP/MAC, серийных номеров и HWID.
-            - **Кнопки управления логами прямо в окне:** **«Отследить вход»**, **«Копировать отчёт»**, **«Сохранить лог...»** и **«Очистить»** (а также `--diagnose`, `--watch-launch`, `--clear-logs` в CLI).
-            - **Точечный Update Guard и 1-click запуск** — сохранение в папку «Загрузки», мгновенный повторный запуск, точечная запись на Windows (<2 мс), диагностика сети и поддержка Rudex.
+            - **Умные логи входа и чата:** отслеживает запуск, авторизацию, ошибки региона/доступа, загрузку моделей и чата. История сохраняется даже после перезапуска Antigravity.
+            - **Анонимный профиль устройства в отчётах:** ОС, модель, CPU и RAM — без серийников, HWID, почты, токенов и личных путей.
+            - **Удобные кнопки в окне:** **«Отследить вход»**, **«Копировать отчёт»**, **«Сохранить лог...»** и **«Очистить»**.
 
-            ### Установка в 1 клик
-            - **Windows:** скачайте `DePatch_Windows_x64.exe` (или `arm64.exe`) ниже и запустите двойным кликом, либо в PowerShell:
+            ### Быстрый запуск
+            - **Windows:** скачайте `DePatch_Windows_x64.exe` ниже или в PowerShell:
               ```powershell
               irm https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/quick_install_windows.ps1 | iex
               ```
-            - **Ubuntu / Debian / Linux:**
-              ```bash
-              curl -fsSL https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/quick_install_linux.sh | bash
-              ```
-            - **macOS (Intel + Apple Silicon):**
-              ```bash
-              curl -fsSL https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/quick_install_macos.sh | bash
-              ```
-
-            ### Файлы в релизе
-            - `DePatch_Windows_x64.exe` / `DePatch_Windows_arm64.exe` — автономные Windows-приложения (Python не нужен)
-            - `DePatch_Linux_x64` / `DePatch_Linux_arm64` — автономные сборки для Ubuntu / Linux
-            - `DePatch_macOS` — сборка для macOS (`universal2`)
-            - `DePatch_Windows.zip`, `DePatch_Ubuntu_Linux.tar.gz`, `DePatch_macOS.tar.gz` — архивы с исходниками и лаунчерами
-            - `SHA256SUMS.txt` — контрольные суммы всех файлов
+            - **Linux:** `curl -fsSL https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/quick_install_linux.sh | bash`
+            - **macOS:** `curl -fsSL https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/quick_install_macos.sh | bash`
 
             ---
