@@ -46,7 +46,7 @@ body:
     id: depatch_version
     attributes:
       label: Версия DePatch
-      placeholder: "v2.4.0"
+      placeholder: "v2.4.1"
     validations:
       required: true
 

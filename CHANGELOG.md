@@ -5,6 +5,15 @@
 
 ## [Unreleased]
 
+## [2.4.1] - 2026-12-03
+
+### Changed
+- **Умные логи включены автоматически по умолчанию:** монитор запуска, входа и чата стартует сразу при открытии DePatch (локально, без отправки в сеть), а в окне осталась только компактная кнопка **«Выкл. логи»** на случай, если нужно отключить (`monitor_opt_out` в `~/.depatch/config.json`).
+
+### Fixed
+- **Убрано дублирование строк в логах:** добавлены межпроцессная блокировка (`monitor.lock`) и 3-секундная дедупликация событий, чтобы при открытии нескольких копий DePatch строки не писались по два раза.
+- Добавлена точная обработка `[auth-status] rpc=get_auth_status valid=true` (успех) и `valid=false` (ошибка доступа/региона).
+
 ## [2.4.0] - 2026-12-03
 
 ### Added
@@ -88,7 +97,8 @@
 ### Added
 - Кроссплатформенные лаунчеры (`run_windows.bat`, `run_ubuntu.sh`, `run_linux.sh`, `run_macos.command`), набор юнит-тестов и GitHub Actions CI/CD для Windows, Linux и macOS.
 
-[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v2.4.0...HEAD
+[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v2.4.1...HEAD
+[2.4.1]: https://github.com/Ivan0967pro/DePatch/compare/v2.4.0...v2.4.1
 [2.4.0]: https://github.com/Ivan0967pro/DePatch/compare/v2.3.1...v2.4.0
 [2.3.1]: https://github.com/Ivan0967pro/DePatch/compare/v2.3.0...v2.3.1
 [2.3.0]: https://github.com/Ivan0967pro/DePatch/compare/v2.2.1...v2.3.0

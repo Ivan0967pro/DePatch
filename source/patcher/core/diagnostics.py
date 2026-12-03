@@ -16,6 +16,8 @@ from patcher.core.engine import (
     discover_all,
     get_protected_targets,
     get_state_dir,
+    load_config,
+    save_config,
 )
 from patcher.core.guard import (
     append_guard_log,
@@ -100,6 +102,63 @@ def get_reports_dir():
 
 def _session_trace_path():
     return os.path.join(get_state_dir(), "session_trace.log")
+
+
+def is_monitor_enabled():
+    """Умный мониторинг логов включён по умолчанию, пока пользователь явно не отключил его."""
+    return not bool(load_config().get("monitor_opt_out", False))
+
+
+def set_monitor_enabled(enabled):
+    """Включает или отключает авто-мониторинг умных логов в ~/.depatch/config.json."""
+    cfg = load_config()
+    cfg["monitor_opt_out"] = not bool(enabled)
+    save_config(cfg)
+    return bool(enabled)
+
+
+def _acquire_monitor_lock():
+    """Межпроцессная неблокирующая блокировка, чтобы два окна DePatch не дублировали строки логов."""
+    lock_path = os.path.join(get_state_dir(), "monitor.lock")
+    try:
+        f = open(lock_path, "a+b")
+        if os.name == "nt":
+            import msvcrt
+            f.seek(0)
+            if os.path.getsize(lock_path) == 0:
+                f.write(b"1")
+                f.flush()
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return f
+    except OSError:
+        try:
+            f.close()
+        except Exception:
+            pass
+        return None
+
+
+def _release_monitor_lock(lock_file):
+    if lock_file is None:
+        return
+    try:
+        if os.name == "nt":
+            import msvcrt
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        lock_file.close()
+    except OSError:
+        pass
 
 
 def append_session_trace(message):
@@ -620,6 +679,7 @@ _AUTH_ERROR_MARKERS = (
     "has_token=false",
     "has_valid_auth=false",
     "hasvalidauth=false",
+    "get_auth_status valid=false",
 )
 
 _NET_ERROR_MARKERS = (
@@ -704,10 +764,13 @@ def _parse_ag2_stages(session_lines, ls_lines):
             ls_key_lines.append(f"[{ts or '--'}] {body[:200]}")
         elif "[auth-status]" in low:
             ls_key_lines.append(f"[{ts or '--'}] {body[:200]}")
-            if "has_token=true" in low:
+            if "get_auth_status valid=true" in low:
+                if by_id["ag2_auth_result"]["status"] != "error":
+                    by_id["ag2_auth_result"].update(status="ok", time=ts, detail="Доступ подтверждён (get_auth_status valid=true)")
+            elif "has_token=true" in low:
                 if by_id["ag2_auth_result"]["status"] != "error":
                     by_id["ag2_auth_result"].update(status="ok", time=ts, detail="Auth token активен (has_token=true)")
-            elif any(m in low for m in ("has_token=false", "failure_details", "ineligible", "not_eligible", "error")):
+            elif any(m in low for m in ("has_token=false", "valid=false", "failure_details", "ineligible", "not_eligible", "error")):
                 by_id["ag2_auth_result"].update(status="error", time=ts, detail=body[:140])
                 errors.append(f"[AG2 language_server.log] {body[:260]}")
         elif any(m in low for m in _ELIGIBILITY_ERROR_MARKERS):
@@ -1311,6 +1374,7 @@ def classify_live_log_line(source_name, raw_line):
         ("[authbootstrap]", "Загрузка окна входа (AuthBootstrap)"),
         ("serving ui bundle from embedded assets", "UI-интерфейс Antigravity загружен"),
         ("auth succeeded", "Вход успешен (Auth succeeded)"),
+        ("get_auth_status valid=true", "Доступ подтверждён (get_auth_status valid=true)"),
         ("has_token=true", "Токен авторизации подтверждён (has_token=true)"),
         ("v1internal:loadcodeassist", "CloudCode API: loadCodeAssist"),
         ("v1internal:onboarduser", "CloudCode API: onboardUser"),
@@ -1351,10 +1415,17 @@ def watch_antigravity_session(
     poll_interval=0.5,
     roots=None,
     tk_root=None,
+    use_lock=True,
+    quiet_lifecycle=False,
 ):
     """В реальном времени отслеживает этапы запуска, входа и чата Antigravity по логам.
-    Сохраняет полную хронологию в session_trace.log (переживает перезапуски Antigravity)
+    Использует межпроцессную блокировку (исключает дубли при нескольких окнах DePatch),
+    сохраняет хронологию в session_trace.log (переживает перезапуски Antigravity)
     и при обнаружении проблемы автоматически сохраняет отчёт и копирует его в буфер."""
+    lock_file = _acquire_monitor_lock() if use_lock else None
+    if use_lock and lock_file is None:
+        return {"events": [], "auto_reported": False, "already_running": True}
+
     sources = discover_antigravity_log_sources(roots=roots)
     watch_map = {}
     for key, label in (
@@ -1375,92 +1446,106 @@ def watch_antigravity_session(
     auto_reported_in_run = False
     events = []
     last_chat_stream_ts = 0.0
+    seen_recent = {}
 
-    append_guard_log(f"[Монитор входа] Запущено отслеживание логов Antigravity ({len(watch_map)} источников).")
-    append_session_trace("=== Старт живого мониторинга входа Antigravity ===")
+    if not quiet_lifecycle:
+        append_guard_log(f"[Монитор входа] Запущено отслеживание логов Antigravity ({len(watch_map)} источников).")
+        append_session_trace("=== Старт живого мониторинга входа Antigravity ===")
 
-    while True:
-        if stop_event is not None and stop_event.is_set():
-            break
-        if duration_sec is not None and (time.time() - started) >= duration_sec:
-            break
+    try:
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                break
+            if duration_sec is not None and (time.time() - started) >= duration_sec:
+                break
 
-        # Подхватываем новую папку сессии IDE или впервые созданные логи
-        fresh = discover_antigravity_log_sources(roots=roots)
-        for key, label in (
-            ("ag2_main", "AG2"),
-            ("ag2_ls", "LS"),
-            ("ide_auth", "IDE/auth"),
-            ("ide_cloudcode", "IDE/cloudcode"),
-            ("ide_main", "IDE/main"),
-        ):
-            p = fresh.get(key)
-            if p and os.path.isfile(p):
-                if label not in watch_map or watch_map[label]["path"] != p:
-                    watch_map[label] = {"path": p, "offset": 0}
+            # Подхватываем новую папку сессии IDE или впервые созданные логи
+            fresh = discover_antigravity_log_sources(roots=roots)
+            for key, label in (
+                ("ag2_main", "AG2"),
+                ("ag2_ls", "LS"),
+                ("ide_auth", "IDE/auth"),
+                ("ide_cloudcode", "IDE/cloudcode"),
+                ("ide_main", "IDE/main"),
+            ):
+                p = fresh.get(key)
+                if p and os.path.isfile(p):
+                    if label not in watch_map or watch_map[label]["path"] != p:
+                        watch_map[label] = {"path": p, "offset": 0}
 
-        for label, meta in list(watch_map.items()):
-            path = meta["path"]
-            try:
-                size = os.path.getsize(path)
-                if size < meta["offset"]:
-                    # Antigravity перезапустился и пересоздал/обнулил лог-файл
-                    meta["offset"] = 0
-                    auto_reported_in_run = False
-                if size == meta["offset"]:
-                    continue
-                with open(path, "rb") as f:
-                    f.seek(meta["offset"])
-                    chunk = f.read(size - meta["offset"])
-                meta["offset"] = size
-            except OSError:
-                continue
-
-            for raw_line in chunk.decode("utf-8", errors="replace").splitlines():
-                ev = classify_live_log_line(label, raw_line)
-                if not ev:
-                    continue
-
-                # Сброс флага авто-отчёта при новом запуске Antigravity
-                if ev["title"] == "Старт Antigravity 2.0":
-                    auto_reported_in_run = False
-
-                # Не спамим в журнал десятками одинаковых событий streamGenerateContent каждую секунду
-                now = time.time()
-                if ev["title"] == "Чат активен (ответ модели)":
-                    if (now - last_chat_stream_ts) < 15.0:
+            for label, meta in list(watch_map.items()):
+                path = meta["path"]
+                try:
+                    size = os.path.getsize(path)
+                    if size < meta["offset"]:
+                        # Antigravity перезапустился и пересоздал/обнулил лог-файл
+                        meta["offset"] = 0
+                        auto_reported_in_run = False
+                    if size == meta["offset"]:
                         continue
-                    last_chat_stream_ts = now
+                    with open(path, "rb") as f:
+                        f.seek(meta["offset"])
+                        chunk = f.read(size - meta["offset"])
+                    meta["offset"] = size
+                except OSError:
+                    continue
 
-                events.append(ev)
-                if ev["kind"] == "error":
-                    log_line = f"[Монитор · {label}] {ev['title']}: {ev['line'][:160]}"
-                else:
-                    log_line = f"[Монитор · {label}] {ev['title']}"
-                append_guard_log(log_line)
-                append_session_trace(f"[{ev['kind'].upper()} · {label}] {ev['title']} | {ev['line'][:180]}")
+                for raw_line in chunk.decode("utf-8", errors="replace").splitlines():
+                    ev = classify_live_log_line(label, raw_line)
+                    if not ev:
+                        continue
 
-                if on_event:
-                    try:
-                        on_event(ev)
-                    except Exception:
-                        pass
+                    now = time.time()
+                    # Сброс флага авто-отчёта при новом запуске Antigravity
+                    if ev["title"] == "Старт Antigravity 2.0":
+                        auto_reported_in_run = False
 
-                if ev["kind"] == "error" and not auto_reported_in_run:
-                    auto_reported_in_run = True
-                    rep = export_diagnostic_report(
-                        trigger_reason=f"Авто-перехват проблемы при запуске/входе ({label}): {ev['line'][:140]}",
-                        copy_clipboard=True,
-                        tk_root=tk_root,
-                    )
-                    if on_error_report:
+                    # Дедупликация одинаковых событий в коротком окне (3 сек)
+                    dedup_key = (label, ev["title"], ev["line"][:120])
+                    if (now - seen_recent.get(dedup_key, 0.0)) < 3.0:
+                        continue
+                    seen_recent[dedup_key] = now
+                    if len(seen_recent) > 200:
+                        seen_recent = {k: v for k, v in seen_recent.items() if (now - v) < 10.0}
+
+                    # Не спамим в журнал десятками одинаковых событий streamGenerateContent каждую секунду
+                    if ev["title"] == "Чат активен (ответ модели)":
+                        if (now - last_chat_stream_ts) < 15.0:
+                            continue
+                        last_chat_stream_ts = now
+
+                    events.append(ev)
+                    if ev["kind"] == "error":
+                        log_line = f"[Монитор · {label}] {ev['title']}: {ev['line'][:160]}"
+                    else:
+                        log_line = f"[Монитор · {label}] {ev['title']}"
+                    append_guard_log(log_line)
+                    append_session_trace(f"[{ev['kind'].upper()} · {label}] {ev['title']} | {ev['line'][:180]}")
+
+                    if on_event:
                         try:
-                            on_error_report(rep, ev)
+                            on_event(ev)
                         except Exception:
                             pass
 
-        time.sleep(poll_interval)
+                    if ev["kind"] == "error" and not auto_reported_in_run:
+                        auto_reported_in_run = True
+                        rep = export_diagnostic_report(
+                            trigger_reason=f"Авто-перехват проблемы при запуске/входе ({label}): {ev['line'][:140]}",
+                            copy_clipboard=True,
+                            tk_root=tk_root,
+                        )
+                        if on_error_report:
+                            try:
+                                on_error_report(rep, ev)
+                            except Exception:
+                                pass
 
-    append_guard_log(f"[Монитор входа] Остановлен (событий: {len(events)}).")
-    append_session_trace(f"=== Мониторинг остановлен (событий: {len(events)}) ===")
-    return {"events": events, "auto_reported": auto_reported_in_run}
+            time.sleep(poll_interval)
+    finally:
+        _release_monitor_lock(lock_file)
+
+    if not quiet_lifecycle:
+        append_guard_log(f"[Монитор входа] Остановлен (событий: {len(events)}).")
+        append_session_trace(f"=== Мониторинг остановлен (событий: {len(events)}) ===")
+    return {"events": events, "auto_reported": auto_reported_in_run, "already_running": False}

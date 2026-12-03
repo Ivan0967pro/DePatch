@@ -93,7 +93,7 @@ def _config_path():
 
 def load_config():
     p = _config_path()
-    default = {"paths": {}, "guard_interval_sec": 15, "guard_opt_out": False}
+    default = {"paths": {}, "guard_interval_sec": 15, "guard_opt_out": False, "monitor_opt_out": False}
     if not os.path.isfile(p):
         return dict(default, paths={})
     try:
@@ -104,6 +104,7 @@ def load_config():
         data.setdefault("paths", {})
         data.setdefault("guard_interval_sec", 15)
         data.setdefault("guard_opt_out", False)
+        data.setdefault("monitor_opt_out", False)
         return data
     except Exception:
         return dict(default, paths={})

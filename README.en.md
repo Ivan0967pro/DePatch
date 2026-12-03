@@ -1,4 +1,4 @@
-# DePatch (`v2.4.0`)
+# DePatch (`v2.4.1`)
 
 [Русский](README.md) | **English**
 
@@ -43,7 +43,7 @@ curl -fsSL https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/qu
 - **Survives updates (`Update Guard`):** Lightweight background watcher restores only the components you selected.
 - **Safe & reversible:** Local backups before every write, atomic POSIX replacement, 1-click restore.
 - **Native desktop app + CLI:** No browser tabs, no local ports, no telemetry.
-- **Smart diagnostics & logs:** DNS/network check, live launch/sign-in/chat tracker, 1-click report copy/save/clear with automatic token, email, and username redaction.
+- **Smart diagnostics & logs (on by default):** Automatically tracks launch, sign-in, chat, and errors locally (opt-out anytime via **Disable logs**), with 1-click copy/save/clear and automatic token, email, and username redaction.
 
 ---
 

@@ -33,7 +33,7 @@ class DummyGate:
 class TestConstantsAndAtomic(unittest.TestCase):
     def test_versions(self):
         self.assertEqual(constants.APP_NAME, "DePatch")
-        self.assertEqual(constants.VERSION, "2.4.0")
+        self.assertEqual(constants.VERSION, "2.4.1")
         self.assertEqual(constants.MIN_AG_VERSION, "2.5.5")
         self.assertEqual(constants.MIN_ANTIGRAVITY_VERSION, "2.15.0")
 
@@ -309,7 +309,7 @@ class TestUpdateGuardAndLocalization(unittest.TestCase):
         self.assertIn("DePatch/{VERSION}", src)
         self.assertNotIn("OpenAGPatcher", src)
         self.assertNotIn("Open Antigravity Patcher", src)
-        self.assertEqual(update_utils._parse_version("v2.4.0"), (2, 4, 0))
+        self.assertEqual(update_utils._parse_version("v2.4.1"), (2, 4, 1))
 
     def test_network_diagnostics_reports_dns_failure(self):
         with mock.patch.object(engine.socket, "getaddrinfo", side_effect=engine.socket.gaierror("no such host")):
@@ -544,6 +544,18 @@ class TestSmartDiagnostics(unittest.TestCase):
         self.assertIsNotNone(ev4)
         self.assertEqual(ev4["kind"], "error")
 
+        ev5 = diagnostics.classify_live_log_line(
+            "LS", "ERROR: logging before google.Init: I1203 06:00:10.100 10 auth_status_telemetry.go:58] [auth-status] rpc=get_auth_status valid=true"
+        )
+        self.assertIsNotNone(ev5)
+        self.assertEqual(ev5["kind"], "stage")
+
+        ev6 = diagnostics.classify_live_log_line(
+            "LS", "ERROR: logging before google.Init: I1203 06:00:10.100 10 auth_status_telemetry.go:58] [auth-status] rpc=get_auth_status valid=false"
+        )
+        self.assertIsNotNone(ev6)
+        self.assertEqual(ev6["kind"], "error")
+
         ev_noise = diagnostics.classify_live_log_line(
             "LS", "ERROR: logging before google.Init: W1203 05:37:38.304036 1 defaults.go:713] failed to get cs path: cs path /usr/bin/cs invalid"
         )
@@ -596,6 +608,7 @@ class TestSmartDiagnostics(unittest.TestCase):
                 time.sleep(0.15)
                 with open(main_log, "a", encoding="utf-8") as f:
                     f.write("[2026-12-03 05:00:01] [info] Starting app (v2.37.0)\n")
+                    f.write("[2026-12-03 05:00:01] [info] Starting app (v2.37.0)\n")
                     f.write("[2026-12-03 05:00:02] [error] HTTP 400 User location is not supported\n")
                 time.sleep(0.25)
                 stop_ev.set()
@@ -617,12 +630,20 @@ class TestSmartDiagnostics(unittest.TestCase):
                     stop_event=stop_ev,
                     poll_interval=0.05,
                     roots=roots,
+                    use_lock=False,
                 )
             t.join(timeout=2)
             self.assertTrue(res["auto_reported"])
             self.assertEqual(mock_exp.call_count, 1)
             self.assertEqual(len(seen_reports), 1)
-            self.assertGreaterEqual(len(seen_events), 2)
+            # Duplicate identical 'Starting app' lines within 3s must be deduplicated to 1!
+            self.assertEqual(len(seen_events), 2)
+
+    def test_monitor_enabled_by_default_and_opt_out(self):
+        with mock.patch.object(diagnostics, "load_config", return_value={"monitor_opt_out": False}):
+            self.assertTrue(diagnostics.is_monitor_enabled())
+        with mock.patch.object(diagnostics, "load_config", return_value={"monitor_opt_out": True}):
+            self.assertFalse(diagnostics.is_monitor_enabled())
 
 
 if __name__ == "__main__":

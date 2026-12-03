@@ -36,6 +36,8 @@ from patcher.core.diagnostics import (
     clear_diagnostic_logs,
     copy_to_clipboard,
     export_diagnostic_report,
+    is_monitor_enabled,
+    set_monitor_enabled,
     watch_antigravity_session,
 )
 
@@ -384,6 +386,7 @@ def run_gui(skip_update_check=False):
             self._target_widgets = {}
             self._all_buttons = []
             self._watch_stop = None
+            self._watch_thread = None
             self._watch_active = False
 
             self._build_ui()
@@ -592,12 +595,24 @@ def run_gui(skip_update_check=False):
             # ── Компактный журнал и умная диагностика ───────────────────────
             log_head = tk.Frame(body, bg=THEME["bg"])
             log_head.pack(fill="x", pady=(10, 4))
+
+            log_title_wrap = tk.Frame(log_head, bg=THEME["bg"])
+            log_title_wrap.pack(side="left")
             tk.Label(
-                log_head, text="ЖУРНАЛ И УМНЫЕ ЛОГИ", bg=THEME["bg"], fg=THEME["text_muted"], font=fonts["section"]
+                log_title_wrap, text="УМНЫЕ ЛОГИ", bg=THEME["bg"], fg=THEME["text_muted"], font=fonts["section"]
             ).pack(side="left")
+            self._log_state_lbl = tk.Label(
+                log_title_wrap, text="· активны", bg=THEME["bg"], fg=THEME["ok"], font=fonts["small"]
+            )
+            self._log_state_lbl.pack(side="left", padx=(6, 0))
 
             log_btns = tk.Frame(log_head, bg=THEME["bg"])
             log_btns.pack(side="right")
+
+            self._btn_watch = FlatButton(
+                log_btns, "Выкл. логи", command=self._on_toggle_watch, variant="secondary", padx=8, pady=2
+            )
+            self._btn_watch.pack(side="right", padx=(6, 0))
 
             self._btn_clear_logs = FlatButton(
                 log_btns, "Очистить", command=self._on_clear_logs, variant="secondary", padx=8, pady=2
@@ -614,13 +629,8 @@ def run_gui(skip_update_check=False):
             self._btn_report = FlatButton(
                 log_btns, "Копировать отчёт", command=self._on_export_report, variant="secondary", padx=9, pady=2
             )
-            self._btn_report.pack(side="right", padx=(6, 0))
+            self._btn_report.pack(side="right")
             self._all_buttons.append(self._btn_report)
-
-            self._btn_watch = FlatButton(
-                log_btns, "Отследить вход", command=self._on_toggle_watch, variant="secondary", padx=9, pady=2
-            )
-            self._btn_watch.pack(side="right")
 
             log_border = tk.Frame(body, bg=THEME["border"], padx=1, pady=1)
             log_border.pack(fill="both", expand=True, pady=(0, 10))
@@ -713,6 +723,10 @@ def run_gui(skip_update_check=False):
                     self._set_status(f"Готово. Найдено компонентов: {found_cnt}.", THEME["text_sec"])
                 if not skip_update_check:
                     threading.Thread(target=self._bg_update_check, daemon=True).start()
+                if is_monitor_enabled():
+                    self._start_watch(silent=True)
+                else:
+                    self._sync_watch_ui(active=False)
 
             self._run_async("Сканирование компонентов и проверка Update Guard...", _work, _done)
 
@@ -1191,24 +1205,26 @@ def run_gui(skip_update_check=False):
 
             self._run_async("Очистка журнала...", _work, _done)
 
-        def _on_toggle_watch(self):
+        def _sync_watch_ui(self, active):
+            self._watch_active = bool(active)
             if self._watch_active:
-                if self._watch_stop is not None:
-                    self._watch_stop.set()
-                self._watch_active = False
-                self._btn_watch.set_text("Отследить вход")
+                self._log_state_lbl.configure(text="· активны", fg=THEME["ok"])
+                self._btn_watch.set_text("Выкл. логи")
                 self._btn_watch.set_variant("secondary")
-                self._set_status("Мониторинг входа Antigravity остановлен.", THEME["text_sec"])
+            else:
+                self._log_state_lbl.configure(text="· выключены", fg=THEME["text_muted"])
+                self._btn_watch.set_text("Логи выкл.")
+                self._btn_watch.set_variant("secondary")
+
+        def _start_watch(self, silent=False):
+            if self._watch_thread is not None and self._watch_thread.is_alive():
+                self._sync_watch_ui(True)
                 return
 
             self._watch_stop = threading.Event()
-            self._watch_active = True
-            self._btn_watch.set_text("Стоп монитор")
-            self._btn_watch.set_variant("danger")
-            self._set_status(
-                "Отслеживаю запуск и вход Antigravity — запустите приложение. При ошибке отчёт скопируется сам.",
-                THEME["ok"],
-            )
+            self._sync_watch_ui(True)
+            if not silent:
+                self._set_status("Умные логи включены — отслеживаю запуск и вход Antigravity.", THEME["ok"])
 
             def _on_event(ev):
                 def _ui():
@@ -1224,33 +1240,36 @@ def run_gui(skip_update_check=False):
                     self._render_logs(read_guard_logs(limit=40))
                     tail = "скопирован в буфер (Ctrl+V)" if copied else "сохранён в ~/.depatch/reports/"
                     self._set_status(
-                        f"Поймана проблема ({ev['source']}) — умный отчёт автоматически {tail}!",
+                        f"Поймана проблема ({ev['source']}) — отчёт автоматически {tail}!",
                         THEME["err"],
                     )
 
                 self.root.after(0, _ui)
 
             def _runner():
-                try:
-                    watch_antigravity_session(
-                        on_event=_on_event,
-                        on_error_report=_on_error_report,
-                        stop_event=self._watch_stop,
-                        poll_interval=0.8,
-                    )
-                finally:
-                    def _reset():
-                        self._watch_active = False
-                        self._btn_watch.set_text("Отследить вход")
-                        self._btn_watch.set_variant("secondary")
-                        self._render_logs(read_guard_logs(limit=40))
+                watch_antigravity_session(
+                    on_event=_on_event,
+                    on_error_report=_on_error_report,
+                    stop_event=self._watch_stop,
+                    poll_interval=0.5,
+                    use_lock=True,
+                    quiet_lifecycle=True,
+                )
 
-                    try:
-                        self.root.after(0, _reset)
-                    except Exception:
-                        pass
+            self._watch_thread = threading.Thread(target=_runner, daemon=True)
+            self._watch_thread.start()
 
-            threading.Thread(target=_runner, daemon=True).start()
+        def _on_toggle_watch(self):
+            if self._watch_active:
+                set_monitor_enabled(False)
+                if self._watch_stop is not None:
+                    self._watch_stop.set()
+                self._sync_watch_ui(False)
+                self._set_status("Умные логи отключены (локальные файлы не отслеживаются).", THEME["text_sec"])
+                return
+
+            set_monitor_enabled(True)
+            self._start_watch(silent=False)
 
         def _on_close(self):
             if self._watch_stop is not None:
