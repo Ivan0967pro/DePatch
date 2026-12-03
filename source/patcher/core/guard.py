@@ -1,12 +1,15 @@
 import os
 import sys
 import time
+import re
 import signal
 import tempfile
 import subprocess
-from xml.sax.saxutils import escape as _xml_escape
+from xml.sax.saxutils import escape as _xml_escape, unescape as _xml_unescape
 
+from patcher.constants import VERSION
 from patcher.core.engine import (
+    cleanup_stale_swap_files,
     get_state_dir,
     discover_all,
     resolve_watch_paths,
@@ -261,6 +264,14 @@ def _build_windows_task_xml(cmd):
     )
 
 
+def _record_update_trace(msg):
+    try:
+        from patcher.core.diagnostics import append_session_trace
+        append_session_trace(msg)
+    except Exception:
+        pass
+
+
 def run_guard_once(auto_close=False, quiet_errors=False):
     """Проверяет ТОЛЬКО защищённые пользователем цели и восстанавливает их после обновлений."""
     targets = discover_all()
@@ -283,20 +294,52 @@ def run_guard_once(auto_close=False, quiet_errors=False):
             "checked_at": time.strftime("%H:%M:%S"),
         }
 
+    cfg = load_config()
+    known_versions = dict(cfg.get("last_versions") or {})
+    versions_changed = False
+
     for item in targets:
-        if not item["found"] or item["id"] not in protected_set:
+        if not item.get("found") or item["id"] not in protected_set:
             continue
-        if item["status"] == "unpatched":
+        t_path = item.get("path")
+        if t_path:
+            cleanup_stale_swap_files(t_path)
+
+        ver = item.get("version") or ""
+        prev_ver = known_versions.get(item["id"], "")
+        if ver and prev_ver and ver != prev_ver:
+            upd_msg = f"[Обновление] {item['name']} обновился: v{prev_ver} → v{ver}"
+            append_guard_log(upd_msg)
+            _record_update_trace(f"[UPDATE · Guard] {upd_msg}")
+            known_versions[item["id"]] = ver
+            versions_changed = True
+        elif ver and not prev_ver:
+            known_versions[item["id"]] = ver
+            versions_changed = True
+
+        if item["status"] in ("unknown", "locked"):
+            # Файл может быть в процессе перезаписи установщиком обновления — отметим на повторную проверку
+            errors.append({"id": item["id"], "name": item["name"], "message": f"временное состояние: {item['status']}"})
+        elif item["status"] == "unpatched":
+            ver_note = f" (v{ver})" if ver else ""
+            append_guard_log(f"[Обновление] {item['name']}{ver_note} сброшен после обновления — восстанавливаю доступ...")
+            _record_update_trace(f"[UPDATE · Guard] Обнаружен сброс {item['name']}{ver_note} — авто-восстановление")
             res = patch_target(item["id"], auto_close=auto_close)
             if res.get("ok") and res.get("changed"):
-                msg = f"Авто-восстановление патча после обновления: {item['name']} — {res['message']}"
+                msg = f"Авто-восстановление после обновления: {item['name']}{ver_note} — {res['message']}"
                 append_guard_log(msg)
+                _record_update_trace(f"[STAGE · Guard] {msg}")
                 repatched.append({"id": item["id"], "name": item["name"], "message": res["message"]})
             elif not res.get("ok"):
                 msg = f"Не удалось авто-обновить {item['name']}: {res.get('message', '')}"
                 if not quiet_errors:
                     append_guard_log(msg)
+                    _record_update_trace(f"[ERROR · Guard] {msg}")
                 errors.append({"id": item["id"], "name": item["name"], "message": res.get("message", "")})
+
+    if versions_changed:
+        cfg["last_versions"] = known_versions
+        save_config(cfg)
 
     if not repatched and not errors and not quiet_errors:
         append_guard_log("Проверка Update Guard: защищённые компоненты актуальны.")
@@ -323,13 +366,20 @@ def _stat_fingerprint(paths):
 
 
 def run_guard_loop(interval=None, max_iterations=None):
-    """Лёгкий фоновый сторож: отслеживает только защищённые цели через os.stat()."""
+    """Лёгкий фоновый сторож: отслеживает только защищённые цели через os.stat() каждые 3 сек."""
     if interval is None:
-        interval = max(5, int(load_config().get("guard_interval_sec", 15)))
+        cfg = load_config()
+        raw_interval = int(cfg.get("guard_interval_sec", 3))
+        if raw_interval == 15:
+            # Мигрируем старое медленное значение по умолчанию (15 сек) на быстрое (3 сек)
+            raw_interval = 3
+            cfg["guard_interval_sec"] = 3
+            save_config(cfg)
+        interval = max(2, raw_interval)
 
     my_pid = os.getpid()
     _write_guard_pid(my_pid)
-    append_guard_log(f"DePatch Update Guard запущен (PID {my_pid}, интервал проверки: {interval} сек).")
+    append_guard_log(f"DePatch Update Guard v{VERSION} запущен (PID {my_pid}, интервал проверки: {interval} сек).")
 
     try:
         init_res = run_guard_once(auto_close=False)
@@ -349,8 +399,14 @@ def run_guard_loop(interval=None, max_iterations=None):
                 changed = (cur_fp != last_fp) or (next_protected != cur_protected)
                 if next_protected and (changed or pending_retry):
                     if cur_fp != last_fp:
-                        # Даём установщику обновления 2 секунды закончить запись файлов
-                        time.sleep(2)
+                        # Ждём стабилизации размера/mtime, чтобы установщик обновления завершил запись файла
+                        prev_check = cur_fp
+                        for _ in range(5):
+                            time.sleep(0.5)
+                            now_check = _stat_fingerprint(resolve_watch_paths(only_targets=next_protected))
+                            if now_check == prev_check:
+                                break
+                            prev_check = now_check
                     res = run_guard_once(auto_close=False, quiet_errors=(pending_retry and not changed))
                     pending_retry = not bool(res and res.get("ok", True))
                     next_protected = get_protected_targets() or []
@@ -432,14 +488,49 @@ def _set_guard_opt_out(opted_out):
     save_config(cfg)
 
 
+def _get_windows_task_command():
+    """Читает путь исполняемого файла из зарегистрированной задачи Планировщика Windows."""
+    if os.name != "nt":
+        return ""
+    try:
+        r = subprocess.run(
+            ["schtasks", "/Query", "/TN", WINDOWS_TASK_NAME, "/XML"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=8,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        )
+        if r.returncode != 0 or not r.stdout:
+            return ""
+        m = re.search(r"<Command>(.*?)</Command>", r.stdout, re.DOTALL)
+        return _xml_unescape(m.group(1)).strip().strip('"') if m else ""
+    except Exception:
+        return ""
+
+
 def _needs_autostart_upgrade(status):
-    """Проверяет, устарела ли запись автозапуска (например, старый .vbs вместо Планировщика)."""
+    """Проверяет, устарела ли запись автозапуска: старый .vbs, старый путь к .exe или старая версия Guard."""
     if not status.get("enabled"):
         return False
+    cfg = load_config()
+    cur_cmd = _guard_launch_command()
+    cur_exe = os.path.abspath(cur_cmd[0]) if cur_cmd else ""
+
     if os.name == "nt":
         vbs = _windows_startup_vbs()
         if is_admin() and vbs and os.path.isfile(vbs):
             return True
+        task_exe = _get_windows_task_command()
+        if task_exe:
+            if not os.path.isfile(task_exe):
+                return True
+            if getattr(sys, "frozen", False) and cur_exe:
+                if os.path.normcase(os.path.abspath(task_exe)) != os.path.normcase(cur_exe):
+                    return True
+
+    if getattr(sys, "frozen", False) and cfg.get("guard_version") != VERSION:
+        return True
     return False
 
 
@@ -469,6 +560,11 @@ def ensure_guard_enabled_by_default():
 def install_autostart():
     """Включает фоновую авто-защиту Update Guard для Windows, Ubuntu/Linux или macOS."""
     _set_guard_opt_out(False)
+    cfg = load_config()
+    cfg["guard_version"] = VERSION
+    if cfg.get("guard_interval_sec") == 15:
+        cfg["guard_interval_sec"] = 3
+    save_config(cfg)
     cmd = _guard_launch_command()
 
     if os.name == "nt":

@@ -12,15 +12,22 @@ from patcher.utils.update import (
     RELEASES_URL,
     check_for_updates,
     get_last_update_result,
+    get_last_release_info,
+    perform_self_update,
+    cleanup_stale_update_files,
 )
 from patcher.core.engine import (
     discover_all,
     load_config,
     get_protected_targets,
+    get_auto_launch_enabled,
+    set_auto_launch_enabled,
     set_custom_path,
     patch_target,
     restore_target,
     patch_all,
+    launch_target_app,
+    is_target_app_running,
     check_network_diagnostics,
 )
 from patcher.core.guard import (
@@ -88,6 +95,27 @@ STATUS_LABELS = {
     "not_found": ("Не найден", THEME["dim"]),
     "unknown": ("Неизвестная сборка", THEME["err"]),
 }
+
+
+def compute_card_loading_states(target_ids, active_targets, action_label="Обработка", anim_step=0):
+    """Вычисляет состояние индикатора загрузки строго для каждой карточки отдельно (без ложного лоадера на соседях)."""
+    active = set(active_targets or ())
+    dots = "." * ((int(anim_step) % 3) + 1)
+    states = {}
+    for tid in target_ids:
+        if tid in active:
+            states[tid] = {
+                "loading": True,
+                "dots": dots,
+                "label": f"{action_label}{dots}",
+            }
+        else:
+            states[tid] = {
+                "loading": False,
+                "dots": "",
+                "label": "",
+            }
+    return states
 
 
 def has_gui_support():
@@ -319,11 +347,12 @@ def run_gui(skip_update_check=False):
     class FlatCheckbox(tk.Frame):
         """Аккуратный плоский чекбокс в тёмной теме без стандартных белых рамок Tk."""
 
-        def __init__(self, master, text, variable, bg=None):
+        def __init__(self, master, text, variable, bg=None, on_change=None):
             bg = bg or THEME["bg"]
             super().__init__(master, bg=bg, cursor="hand2")
             self._var = variable
             self._bg = bg
+            self._on_change = on_change
 
             self._box = tk.Canvas(self, width=16, height=16, bg=bg, highlightthickness=0, bd=0, cursor="hand2")
             self._box.pack(side="left", padx=(0, 7))
@@ -335,8 +364,14 @@ def run_gui(skip_update_check=False):
             self._draw()
 
         def _toggle(self, _e=None):
-            self._var.set(not self._var.get())
+            new_val = not self._var.get()
+            self._var.set(new_val)
             self._draw()
+            if self._on_change:
+                try:
+                    self._on_change(bool(new_val))
+                except Exception:
+                    pass
 
         def _draw(self):
             self._box.delete("all")
@@ -383,8 +418,15 @@ def run_gui(skip_update_check=False):
             self._busy = False
             self._state = None
             self._auto_close_var = tk.BooleanVar(value=True)
+            self._auto_launch_var = tk.BooleanVar(value=get_auto_launch_enabled())
             self._target_widgets = {}
             self._all_buttons = []
+            self._active_targets = set()
+            self._active_action_label = "Обработка"
+            self._anim_after_id = None
+            self._anim_step = 0
+            self._updating_self = False
+            self._upd_tag = ""
             self._watch_stop = None
             self._watch_thread = None
             self._watch_active = False
@@ -446,7 +488,7 @@ def run_gui(skip_update_check=False):
             self._upd_label.pack(side="left")
             self._upd_url = RELEASES_URL
             self._upd_btn = FlatButton(
-                upd_inner, "Скачать", command=lambda: webbrowser.open(self._upd_url), variant="secondary", padx=10, pady=3
+                upd_inner, "Обновить", command=self._on_self_update, variant="primary", padx=12, pady=3
             )
             self._upd_btn.pack(side="right")
 
@@ -489,7 +531,7 @@ def run_gui(skip_update_check=False):
             link_gh.bind("<Leave>", lambda _e: link_gh.configure(fg=THEME["text_sec"]))
 
             # ── Панель общих действий ───────────────────────────────────────
-            toolbar = tk.Frame(self.root, bg=THEME["bg"], padx=20, pady=10)
+            toolbar = tk.Frame(self.root, bg=THEME["bg"], padx=20, pady=(10, 4))
             toolbar.pack(fill="x")
 
             self._btn_patch_all = FlatButton(
@@ -499,15 +541,27 @@ def run_gui(skip_update_check=False):
             self._all_buttons.append(self._btn_patch_all)
 
             self._btn_refresh = FlatButton(
-                toolbar, "Обновить", command=lambda: self._reload_state(toast="Статус обновлён."), variant="secondary", padx=12, pady=5
+                toolbar, "Обновить статус", command=lambda: self._reload_state(toast="Статус обновлён."), variant="secondary", padx=12, pady=5
             )
             self._btn_refresh.pack(side="left", padx=(8, 0))
             self._all_buttons.append(self._btn_refresh)
 
-            self._chk_autoclose = FlatCheckbox(
-                toolbar, "Закрывать процессы при блокировке файла", self._auto_close_var, bg=THEME["bg"]
+            opts_row = tk.Frame(self.root, bg=THEME["bg"], padx=20, pady=(2, 6))
+            opts_row.pack(fill="x")
+
+            self._chk_autolaunch = FlatCheckbox(
+                opts_row,
+                "Автозапуск Antigravity после обработки",
+                self._auto_launch_var,
+                bg=THEME["bg"],
+                on_change=set_auto_launch_enabled,
             )
-            self._chk_autoclose.pack(side="right")
+            self._chk_autolaunch.pack(side="left", padx=(0, 18))
+
+            self._chk_autoclose = FlatCheckbox(
+                opts_row, "Закрывать процессы при блокировке файла", self._auto_close_var, bg=THEME["bg"]
+            )
+            self._chk_autoclose.pack(side="left")
 
             # ── Основная область ────────────────────────────────────────────
             body = tk.Frame(self.root, bg=THEME["bg"], padx=20)
@@ -660,19 +714,64 @@ def run_gui(skip_update_check=False):
         def _set_status(self, text, color=None):
             self._status_lbl.configure(text=text, fg=color or THEME["text_sec"])
 
-        def _set_busy(self, busy, status_text=None):
+        def _stop_busy_anim(self):
+            if self._anim_after_id is not None:
+                try:
+                    self.root.after_cancel(self._anim_after_id)
+                except Exception:
+                    pass
+                self._anim_after_id = None
+
+        def _apply_card_loading_states(self):
+            states = compute_card_loading_states(
+                list(self._target_widgets.keys()),
+                self._active_targets,
+                action_label=self._active_action_label,
+                anim_step=self._anim_step,
+            )
+            for tid, row in self._target_widgets.items():
+                st = states.get(tid) or {"loading": False, "dots": "", "label": ""}
+                row["set_loading"](st["loading"], self._active_action_label, st["dots"])
+
+        def _tick_busy_anim(self):
+            self._anim_after_id = None
+            if not self._busy or not self._active_targets:
+                return
+            self._anim_step = (self._anim_step + 1) % 3
+            self._apply_card_loading_states()
+            self._anim_after_id = self.root.after(320, self._tick_busy_anim)
+
+        def _restore_controls_idle(self):
+            for btn in self._all_buttons:
+                btn.set_enabled(True)
+            if not self._updating_self:
+                self._upd_btn.set_enabled(True)
+            self._apply_card_loading_states()
+
+        def _set_busy(self, busy, status_text=None, active_targets=None, action_label="Обработка"):
+            self._stop_busy_anim()
             self._busy = busy
             if status_text is not None:
                 self._set_status(status_text, THEME["text_sec"])
             for btn in self._all_buttons:
                 btn.set_enabled(not busy)
-            for row in self._target_widgets.values():
-                row["set_busy"](busy)
+            if not self._updating_self:
+                self._upd_btn.set_enabled(not busy)
+            if busy:
+                self._active_targets = set(active_targets or ())
+                self._active_action_label = action_label
+                self._anim_step = 0
+                self._apply_card_loading_states()
+                if self._active_targets:
+                    self._anim_after_id = self.root.after(320, self._tick_busy_anim)
+            else:
+                self._active_targets = set()
+                self._apply_card_loading_states()
 
-        def _run_async(self, status_text, work_fn, done_fn=None):
+        def _run_async(self, status_text, work_fn, done_fn=None, active_targets=None, action_label="Обработка"):
             if self._busy:
                 return
-            self._set_busy(True, status_text)
+            self._set_busy(True, status_text, active_targets=active_targets, action_label=action_label)
 
             def _worker():
                 err_exc = None
@@ -683,12 +782,16 @@ def run_gui(skip_update_check=False):
                     err_exc = e
 
                 def _finish():
-                    self._set_busy(False)
+                    self._stop_busy_anim()
+                    self._busy = False
+                    self._active_targets = set()
                     if err_exc is not None:
+                        self._restore_controls_idle()
                         self._set_status(f"Ошибка: {err_exc}", THEME["err"])
                         return
                     if done_fn:
                         done_fn(result)
+                    self._restore_controls_idle()
 
                 self.root.after(0, _finish)
 
@@ -706,6 +809,7 @@ def run_gui(skip_update_check=False):
 
         def _startup_init(self):
             def _work():
+                cleanup_stale_update_files()
                 guard_init = ensure_guard_enabled_by_default()
                 st = self._collect_state()
                 st["guard_auto_installed"] = guard_init.get("auto_installed", False)
@@ -736,10 +840,15 @@ def run_gui(skip_update_check=False):
             self.root.after(0, lambda: self._render_update_banner(res))
 
         def _render_update_banner(self, res):
+            if self._updating_self:
+                return
             if isinstance(res, tuple) and res[0] == "update_available":
                 _, tag, url = res
+                self._upd_tag = tag
                 self._upd_url = url or RELEASES_URL
                 self._upd_label.configure(text=f"Доступна новая версия DePatch {tag} (текущая v{VERSION})")
+                self._upd_btn.set_text("Обновить")
+                self._upd_btn.set_enabled(not self._busy)
                 if not self._upd_wrap.winfo_ismapped():
                     self._upd_wrap.pack(fill="x", after=self._header_divider)
             else:
@@ -801,9 +910,9 @@ def run_gui(skip_update_check=False):
                     low = ln.lower()
                     if any(w in low for w in ("ошибка", "не удалось", "нет доступа", "заблокирован", "сбой", "отказ по региону")):
                         tag = "err"
-                    elif any(w in low for w in ("вход успешен", "чат загружен", "чат активен", "список моделей получен", "успешно", "восстановлен", "актуальны", "включена", "установлена", "в порядке", "очищен")):
+                    elif any(w in low for w in ("вход успешен", "доступ подтверждён", "чат загружен", "чат активен", "список моделей получен", "успешно", "восстановлен", "актуальны", "включена", "установлена", "в порядке", "очищен", "автозапуск", "самообновление")):
                         tag = "ok"
-                    elif any(w in low for w in ("предупреждени", "монитор", "диагностик")):
+                    elif any(w in low for w in ("обновлени", "предупреждени", "монитор", "диагностик")):
                         tag = "warn"
                     if tag:
                         self._log_text.insert("end", ln + "\n", (tag,))
@@ -815,9 +924,9 @@ def run_gui(skip_update_check=False):
         def _build_target_row(self, item, idx, custom_paths):
             tid = item["id"]
             is_primary = bool(item.get("featured"))
-            border_col = THEME["border_strong"] if is_primary else THEME["border"]
+            base_border = THEME["border_strong"] if is_primary else THEME["border"]
 
-            outer = tk.Frame(self._targets_frame, bg=border_col, padx=1, pady=1)
+            outer = tk.Frame(self._targets_frame, bg=base_border, padx=1, pady=1)
             outer.pack(fill="x", pady=(0 if idx == 0 else 5, 0))
             card = tk.Frame(outer, bg=THEME["surface"], padx=14, pady=7)
             card.pack(fill="x")
@@ -858,9 +967,10 @@ def run_gui(skip_update_check=False):
                     font=fonts["small"],
                 ).pack(side="left", padx=(8, 0))
 
-            tk.Label(
+            status_lbl = tk.Label(
                 top, text=st_text, bg=THEME["surface"], fg=st_col, font=fonts["body"]
-            ).pack(side="right")
+            )
+            status_lbl.pack(side="right")
 
             # Нижняя строка: путь/размер слева + компактные кнопки справа
             bottom = tk.Frame(card, bg=THEME["surface"])
@@ -927,14 +1037,54 @@ def run_gui(skip_update_check=False):
             btn_patch.set_enabled(bool(item["found"]))
             btn_patch.pack(side="right")
 
-            def _set_row_busy(busy, it=item, bp=btn_patch, br=btn_restore, bpath=btn_path, bres=btn_reset):
-                bp.set_enabled(not busy and bool(it["found"]))
-                br.set_enabled(not busy and bool(it.get("has_backup")))
-                bpath.set_enabled(not busy)
-                if bres is not None:
-                    bres.set_enabled(not busy)
+            def _set_row_loading(
+                loading,
+                action_label="Обработка",
+                dots="...",
+                it=item,
+                out=outer,
+                b_col=base_border,
+                d_cnv=dot,
+                s_lbl=status_lbl,
+                s_txt=st_text,
+                s_col=st_col,
+                bp=btn_patch,
+                p_lbl=patch_lbl,
+                br=btn_restore,
+                bpath=btn_path,
+                bres=btn_reset,
+            ):
+                if loading:
+                    # Показываем загрузку ТОЛЬКО на активной карточке (соседние карточки визуально не меняются)
+                    out.configure(bg=THEME["accent"])
+                    d_cnv.delete("all")
+                    d_cnv.create_oval(1, 1, 9, 9, fill=THEME["accent"], outline="")
+                    s_lbl.configure(text=f"{action_label}{dots}", fg=THEME["accent"])
+                    if action_label == "Откат":
+                        br.set_text(f"Откат{dots}")
+                        bp.set_text(p_lbl)
+                    else:
+                        bp.set_text(f"{action_label}{dots}")
+                        br.set_text("Откатить")
+                    bp.set_enabled(False)
+                    br.set_enabled(False)
+                    bpath.set_enabled(False)
+                    if bres is not None:
+                        bres.set_enabled(False)
+                else:
+                    out.configure(bg=b_col)
+                    d_cnv.delete("all")
+                    d_cnv.create_oval(1, 1, 9, 9, fill=s_col, outline="")
+                    s_lbl.configure(text=s_txt, fg=s_col)
+                    bp.set_text(p_lbl)
+                    br.set_text("Откатить")
+                    bp.set_enabled(bool(it["found"]))
+                    br.set_enabled(bool(it.get("has_backup")))
+                    bpath.set_enabled(True)
+                    if bres is not None:
+                        bres.set_enabled(True)
 
-            self._target_widgets[tid] = {"set_busy": _set_row_busy}
+            self._target_widgets[tid] = {"set_loading": _set_row_loading}
 
         def _reload_state(self, toast=None, toast_color=None):
             def _done(st):
@@ -945,23 +1095,38 @@ def run_gui(skip_update_check=False):
             self._run_async("Сканирование...", self._collect_state, _done)
 
         def _on_patch_one(self, item):
+            if self._busy:
+                return
             tid = item["id"]
             force = item["status"] == "patched"
             auto_close = bool(self._auto_close_var.get())
+            auto_launch = bool(self._auto_launch_var.get())
 
             def _work():
                 res = patch_target(tid, force=force, auto_close=auto_close)
                 append_guard_log(f"[{item['name']}] {res.get('message', '')}")
+                launch_note = ""
+                if res.get("ok") and auto_launch:
+                    if res.get("hot_swapped") and is_target_app_running(tid):
+                        append_guard_log(f"[Автозапуск] {item['name']} уже открыт — language_server перезапущен автоматически.")
+                        launch_note = " Окно обновится автоматически."
+                    else:
+                        lres = launch_target_app(tid, target_path=item.get("path", ""), skip_if_running=True)
+                        if lres.get("launched"):
+                            append_guard_log(f"[Автозапуск] Запущен {item['name']} ({os.path.basename(lres.get('path', ''))}).")
+                            launch_note = f" {item['name']} запущен."
+                        elif lres.get("already_running"):
+                            launch_note = " Приложение уже запущено."
                 auto_rep = None
                 if not res.get("ok"):
                     auto_rep = export_diagnostic_report(
                         trigger_reason=f"Ошибка обработки {item['name']}: {res.get('message', '')}",
                         copy_clipboard=False,
                     )
-                return res, self._collect_state(), auto_rep
+                return res, self._collect_state(), auto_rep, launch_note
 
             def _done(payload):
-                res, st, auto_rep = payload
+                res, st, auto_rep, launch_note = payload
                 self._render_state(st)
                 if auto_rep is not None:
                     copied = copy_to_clipboard(auto_rep["report_text"], tk_root=self.root)
@@ -969,11 +1134,19 @@ def run_gui(skip_update_check=False):
                     self._set_status(f"{res.get('message', 'Ошибка.')}{tail}", THEME["err"])
                 else:
                     col = THEME["ok"] if res.get("ok") else THEME["err"]
-                    self._set_status(res.get("message", "Готово."), col)
+                    self._set_status(f"{res.get('message', 'Готово.')}{launch_note}", col)
 
-            self._run_async(f"Обработка {item['name']}...", _work, _done)
+            self._run_async(
+                f"Обработка {item['name']}...",
+                _work,
+                _done,
+                active_targets={tid},
+                action_label="Обработка",
+            )
 
         def _on_restore_one(self, item):
+            if self._busy:
+                return
             ok_confirm = messagebox.askyesno(
                 "Откат изменений",
                 f"Восстановить оригинальный файл «{item['name']}» из резервной копии?",
@@ -994,36 +1167,72 @@ def run_gui(skip_update_check=False):
                 col = THEME["ok"] if res.get("ok") else THEME["err"]
                 self._set_status(res.get("message", "Откат выполнен."), col)
 
-            self._run_async(f"Восстановление {item['name']}...", _work, _done)
+            self._run_async(
+                f"Восстановление {item['name']}...",
+                _work,
+                _done,
+                active_targets={tid},
+                action_label="Откат",
+            )
 
         def _on_patch_all(self):
+            if self._busy:
+                return
             auto_close = bool(self._auto_close_var.get())
+            auto_launch = bool(self._auto_launch_var.get())
+            pending_ids = {
+                t["id"]
+                for t in ((self._state or {}).get("targets") or [])
+                if t.get("found") and t.get("status") != "patched"
+            }
 
             def _work():
                 res = patch_all(auto_close=auto_close)
                 append_guard_log(f"[Все компоненты] {res.get('message', '')}")
+                launched_names = []
+                if res.get("ok") and auto_launch:
+                    for item_res in res.get("results") or []:
+                        tid = item_res.get("id")
+                        if not item_res.get("ok") or not item_res.get("changed") or tid not in ("manager", "ide"):
+                            continue
+                        if item_res.get("hot_swapped") and is_target_app_running(tid):
+                            append_guard_log(f"[Автозапуск] {item_res['name']} уже открыт — language_server перезапущен автоматически.")
+                            continue
+                        lres = launch_target_app(tid, target_path=item_res.get("path", ""), skip_if_running=True)
+                        if lres.get("launched"):
+                            launched_names.append(item_res["name"])
+                            append_guard_log(f"[Автозапуск] Запущен {item_res['name']}.")
                 auto_rep = None
                 if not res.get("ok"):
                     auto_rep = export_diagnostic_report(
                         trigger_reason=f"Ошибка пакетной обработки: {res.get('message', '')}",
                         copy_clipboard=False,
                     )
-                return res, self._collect_state(), auto_rep
+                return res, self._collect_state(), auto_rep, launched_names
 
             def _done(payload):
-                res, st, auto_rep = payload
+                res, st, auto_rep, launched_names = payload
                 self._render_state(st)
+                launch_note = f" Запущено: {', '.join(launched_names)}." if launched_names else ""
                 if auto_rep is not None:
                     copied = copy_to_clipboard(auto_rep["report_text"], tk_root=self.root)
                     tail = " Умный отчёт скопирован в буфер." if copied else ""
                     self._set_status(f"{res.get('message', 'Есть ошибки.')}{tail}", THEME["warn"])
                 else:
                     col = THEME["ok"] if res.get("ok") else THEME["warn"]
-                    self._set_status(res.get("message", "Готово."), col)
+                    self._set_status(f"{res.get('message', 'Готово.')}{launch_note}", col)
 
-            self._run_async("Применение ко всем найденным компонентам...", _work, _done)
+            self._run_async(
+                "Применение ко всем найденным компонентам...",
+                _work,
+                _done,
+                active_targets=pending_ids,
+                action_label="Обработка",
+            )
 
         def _on_pick_path(self, item):
+            if self._busy:
+                return
             tid = item["id"]
             init_dir = os.path.dirname(item["path"]) if item.get("path") else os.path.expanduser("~")
             ftypes_map = {
@@ -1055,9 +1264,12 @@ def run_gui(skip_update_check=False):
                 col = THEME["ok"] if res.get("ok") else THEME["err"]
                 self._set_status(res.get("message", ""), col)
 
-            self._run_async("Проверка пути...", _work, _done)
+            self._run_async("Проверка пути...", _work, _done, active_targets={tid}, action_label="Проверка")
 
         def _on_reset_path(self, tid):
+            if self._busy:
+                return
+
             def _work():
                 res = set_custom_path(tid, "")
                 return res, self._collect_state()
@@ -1067,7 +1279,7 @@ def run_gui(skip_update_check=False):
                 self._render_state(st)
                 self._set_status(res.get("message", "Автопоиск восстановлен."), THEME["text_sec"])
 
-            self._run_async("Сброс пути...", _work, _done)
+            self._run_async("Сброс пути...", _work, _done, active_targets={tid}, action_label="Сброс")
 
         def _on_guard_toggle(self):
             enabled = bool(self._state and self._state.get("guard", {}).get("enabled"))
@@ -1159,6 +1371,8 @@ def run_gui(skip_update_check=False):
             self._run_async("Сбор умной диагностики и логов входа Antigravity...", _work, _done)
 
         def _on_save_report_as(self):
+            if self._busy:
+                return
             import time as _time
             init_dir = os.path.join(os.path.expanduser("~"), "Downloads")
             if not os.path.isdir(init_dir):
@@ -1205,6 +1419,20 @@ def run_gui(skip_update_check=False):
 
             self._run_async("Очистка журнала...", _work, _done)
 
+        def _refresh_state_quiet(self):
+            """Тихо обновляет карточки целей в фоне (например, после обновления Antigravity)."""
+            if self._busy or self._updating_self:
+                return
+
+            def _bg():
+                try:
+                    st = self._collect_state()
+                    self.root.after(0, lambda: self._render_state(st) if not self._busy else None)
+                except Exception:
+                    pass
+
+            threading.Thread(target=_bg, daemon=True).start()
+
         def _sync_watch_ui(self, active):
             self._watch_active = bool(active)
             if self._watch_active:
@@ -1229,8 +1457,10 @@ def run_gui(skip_update_check=False):
             def _on_event(ev):
                 def _ui():
                     self._render_logs(read_guard_logs(limit=40))
-                    col = THEME["err"] if ev["kind"] == "error" else THEME["ok"]
+                    col = THEME["err"] if ev["kind"] == "error" else (THEME["warn"] if ev["kind"] == "update" else THEME["ok"])
                     self._set_status(f"[{ev['source']}] {ev['title']}", col)
+                    if ev["kind"] == "update" or ev["title"] == "Старт Antigravity 2.0":
+                        self._refresh_state_quiet()
 
                 self.root.after(0, _ui)
 
@@ -1272,9 +1502,75 @@ def run_gui(skip_update_check=False):
             self._start_watch(silent=False)
 
         def _on_close(self):
+            self._stop_busy_anim()
             if self._watch_stop is not None:
                 self._watch_stop.set()
             self.root.destroy()
+
+        def _on_self_update(self):
+            if self._busy or self._updating_self:
+                return
+            self._updating_self = True
+            tag = self._upd_tag or "новую версию"
+            self._upd_btn.set_text("Обновление...")
+            self._upd_btn.set_enabled(False)
+            self._upd_label.configure(text=f"Загрузка обновления DePatch {tag} с GitHub...")
+
+            def _on_progress(downloaded, total):
+                def _ui():
+                    if total and total > 0:
+                        pct = min(100, int(downloaded * 100 / total))
+                        dl_mb = downloaded / (1024 * 1024)
+                        tot_mb = total / (1024 * 1024)
+                        msg = f"Скачивание DePatch {tag}: {pct}% ({dl_mb:.1f} / {tot_mb:.1f} МБ)"
+                    else:
+                        dl_mb = downloaded / (1024 * 1024)
+                        msg = f"Скачивание DePatch {tag}: {dl_mb:.1f} МБ..."
+                    self._upd_label.configure(text=msg)
+                    self._set_status(msg, THEME["text_sec"])
+
+                self.root.after(0, _ui)
+
+            def _on_status(msg):
+                def _ui():
+                    self._upd_label.configure(text=msg)
+                    self._set_status(msg, THEME["text_sec"])
+
+                self.root.after(0, _ui)
+
+            def _work():
+                return perform_self_update(
+                    release_info=get_last_release_info(),
+                    on_progress=_on_progress,
+                    on_status=_on_status,
+                )
+
+            def _done(res):
+                if res.get("ok") and res.get("restart_required"):
+                    msg = res.get("message", "Обновление установлено — перезапуск...")
+                    self._upd_label.configure(text=msg)
+                    self._set_status(msg, THEME["ok"])
+                    self.root.after(350, self._on_close)
+                    return
+
+                self._updating_self = False
+                self._upd_btn.set_text("Обновить")
+                self._upd_btn.set_enabled(True)
+                if res.get("ok"):
+                    self._render_update_banner(get_last_update_result())
+                    self._set_status(res.get("message", "Установлена актуальная версия."), THEME["ok"])
+                else:
+                    self._upd_label.configure(text=f"Доступна новая версия DePatch {tag} (текущая v{VERSION})")
+                    err_msg = res.get("message", "Не удалось выполнить самообновление.")
+                    self._set_status(err_msg, THEME["err"])
+                    if messagebox.askyesno(
+                        "Ошибка самообновления",
+                        f"{err_msg}\n\nОткрыть страницу релизов GitHub в браузере?",
+                        parent=self.root,
+                    ):
+                        webbrowser.open(self._upd_url)
+
+            self._run_async(f"Обновление DePatch до {tag}...", _work, _done, active_targets=set())
 
         def _on_check_updates(self):
             def _work():
@@ -1284,7 +1580,7 @@ def run_gui(skip_update_check=False):
             def _done(res):
                 self._render_update_banner(res)
                 if isinstance(res, tuple) and res[0] == "update_available":
-                    self._set_status(f"Доступна новая версия DePatch {res[1]}.", THEME["ok"])
+                    self._set_status(f"Доступна новая версия DePatch {res[1]} — нажмите «Обновить» выше.", THEME["ok"])
                 elif res == "up_to_date":
                     self._set_status(f"Установлена актуальная версия DePatch v{VERSION}.", THEME["ok"])
                 else:

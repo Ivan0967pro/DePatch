@@ -5,6 +5,21 @@
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-03
+
+### Added
+- **Самообновление DePatch в 1 клик прямо из GUI:** при выходе новой версии кнопка **«Обновить»** в верхнем баннере скачивает релиз с GitHub с индикацией прогресса, проверяет SHA-256 (по `SHA256SUMS.txt`), безопасно заменяет бинарник/файлы (Windows, Linux, macOS) и автоматически перезапускает приложение.
+- **Автозапуск Antigravity после обработки:** новая опция `Автозапуск Antigravity после обработки` (включена по умолчанию, сохраняется в `~/.depatch/config.json`) автоматически запускает обработанный клиент (Antigravity 2.0 / IDE) без прав администратора, а при горячей замене `language_server.exe` позволяет Electron обновить открытое окно на лету.
+- **Отслеживание обновлений Antigravity в умных логах и отчётах:** фиксируются события `[AutoUpdater]` (доступно обновление, скачивание, скачано) и смена версий `vX → vY` в `guard.log`, `session_trace.log` и разделе «История обновлений Antigravity 2.0» диагностического отчёта.
+- **Горячая замена занятого `language_server.exe` на Windows:** NTFS rename + перезапуск только `language_server` (Electron `[Auto-Restart]` сам перезагружает окно) — `Update Guard` теперь восстанавливает доступ сразу после обновления даже при открытом Antigravity 2.0.
+
+### Changed
+- Интервал фоновой проверки `Update Guard` ускорен с 15 до 3 секунд (с ожиданием стабилизации файла во время записи обновления и автоматической миграцией старых задач Планировщика Windows).
+
+### Fixed
+- **Исправлен визуальный баг состояния загрузки карточек в GUI:** при нажатии кнопки обработки/отката на одном компоненте анимируется и переходит в состояние загрузки **только выбранная карточка**, а соседние карточки больше не выглядят загружающимися одновременно.
+- Улучшена классификация ошибок в умных отчётах: `reason=ineligible` и `get_auth_status valid=false` отнесены к региональным ограничениям, а старые ошибки из `session_trace.log` не дают ложных предупреждений после успешного входа.
+
 ## [2.4.1] - 2026-12-03
 
 ### Changed
@@ -97,7 +112,8 @@
 ### Added
 - Кроссплатформенные лаунчеры (`run_windows.bat`, `run_ubuntu.sh`, `run_linux.sh`, `run_macos.command`), набор юнит-тестов и GitHub Actions CI/CD для Windows, Linux и macOS.
 
-[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v2.4.1...HEAD
+[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v2.5.0...HEAD
+[2.5.0]: https://github.com/Ivan0967pro/DePatch/compare/v2.4.1...v2.5.0
 [2.4.1]: https://github.com/Ivan0967pro/DePatch/compare/v2.4.0...v2.4.1
 [2.4.0]: https://github.com/Ivan0967pro/DePatch/compare/v2.3.1...v2.4.0
 [2.3.1]: https://github.com/Ivan0967pro/DePatch/compare/v2.3.0...v2.3.1

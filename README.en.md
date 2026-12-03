@@ -1,4 +1,4 @@
-# DePatch (`v2.4.1`)
+# DePatch (`v2.5.0`)
 
 [Русский](README.md) | **English**
 
@@ -40,10 +40,12 @@ curl -fsSL https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/qu
 ## Highlights
 
 - **Full Google Antigravity lineup:** Antigravity 2.0, Antigravity IDE, CLI (`agy`), and VS Code extension (x64 & ARM64, including Rudex).
-- **Survives updates (`Update Guard`):** Lightweight background watcher restores only the components you selected.
+- **Survives updates (`Update Guard`):** Lightweight 3-second background watcher with Windows hot-swap for locked `language_server.exe` and automatic task migration.
+- **1-click self-update in GUI:** Click **Update** in the banner to download the latest GitHub release, verify SHA-256, replace files, and relaunch automatically.
+- **Auto-launch after processing:** Automatically opens Antigravity right after processing completes (toggleable in the UI).
 - **Safe & reversible:** Local backups before every write, atomic POSIX replacement, 1-click restore.
 - **Native desktop app + CLI:** No browser tabs, no local ports, no telemetry.
-- **Smart diagnostics & logs (on by default):** Automatically tracks launch, sign-in, chat, and errors locally (opt-out anytime via **Disable logs**), with 1-click copy/save/clear and automatic token, email, and username redaction.
+- **Smart diagnostics & logs (on by default):** Tracks launch, sign-in, chat, Antigravity auto-updates/version changes, and errors locally (opt-out anytime via **Disable logs**), with 1-click copy/save/clear and automatic token, email, and username redaction.
 
 ---
 

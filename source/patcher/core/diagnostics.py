@@ -660,7 +660,9 @@ _ELIGIBILITY_ERROR_MARKERS = (
     "user location is not supported",
     "location is not supported",
     "ineligible_reason",
+    "reason=ineligible",
     "not eligible for antigravity",
+    "get_auth_status valid=false",
 )
 
 _AUTH_ERROR_MARKERS = (
@@ -679,7 +681,6 @@ _AUTH_ERROR_MARKERS = (
     "has_token=false",
     "has_valid_auth=false",
     "hasvalidauth=false",
-    "get_auth_status valid=false",
 )
 
 _NET_ERROR_MARKERS = (
@@ -731,7 +732,19 @@ def _parse_ag2_stages(session_lines, ls_lines):
         elif "[autoupdater]" in low:
             if "[error]" in low or "failed" in low:
                 by_id["ag2_updater"].update(status="warn", time=ts, detail=ln[-120:])
-            else:
+            elif "update downloaded:" in low:
+                m_ver = re.search(r"Update downloaded:\s*([0-9A-Za-z._-]+)", ln)
+                ver_s = f"v{m_ver.group(1)}" if m_ver else ""
+                by_id["ag2_updater"].update(status="warn", time=ts, detail=f"обновление {ver_s} скачано (ждёт перезапуска)".strip())
+            elif "update available:" in low:
+                m_ver = re.search(r"Update available:\s*([0-9A-Za-z._-]+)", ln)
+                ver_s = f"v{m_ver.group(1)}" if m_ver else ""
+                by_id["ag2_updater"].update(status="warn", time=ts, detail=f"доступно обновление {ver_s}".strip())
+            elif "up to date" in low:
+                m_ver = re.search(r"Up to date\s*\(([^)]+)\)", ln)
+                ver_s = f"v{m_ver.group(1)}" if m_ver else ""
+                by_id["ag2_updater"].update(status="ok", time=ts, detail=f"актуальная версия {ver_s}".strip())
+            elif by_id["ag2_updater"]["status"] == "pending":
                 by_id["ag2_updater"].update(status="ok", time=ts, detail="активен")
 
         if "[error]" in low or "fatal" in low or "panic:" in low or "exited with code" in low:
@@ -890,11 +903,41 @@ def _parse_ide_stages(auth_lines, cloudcode_lines, main_lines, net_lines):
     return stages, errors
 
 
+def _extract_ag2_update_history(raw_main_lines):
+    """Извлекает историю обновлений Antigravity 2.0 из main.log (скачивания и смены версий)."""
+    events = []
+    last_ver = ""
+    for raw in raw_main_lines:
+        ln = sanitize_text(raw).strip()
+        if not ln:
+            continue
+        low = ln.lower()
+        ts = _extract_timestamp(ln)
+        if "starting app (" in low:
+            m = re.search(r"Starting app\s*\(v?([^)]+)\)", ln)
+            if m:
+                ver = m.group(1).strip()
+                if last_ver and ver != last_ver:
+                    events.append(f"[{ts or '--'}] Смена версии Antigravity 2.0: v{last_ver} → v{ver}")
+                last_ver = ver
+        elif "[autoupdater] update available:" in low:
+            m = re.search(r"Update available:\s*([0-9A-Za-z._-]+)", ln)
+            if m:
+                events.append(f"[{ts or '--'}] Найдено обновление Antigravity: v{m.group(1)}")
+        elif "[autoupdater] update downloaded:" in low:
+            m = re.search(r"Update downloaded:\s*([0-9A-Za-z._-]+)", ln)
+            if m:
+                events.append(f"[{ts or '--'}] Обновление v{m.group(1)} скачано (установка при перезапуске)")
+    return events[-12:]
+
+
 def classify_problems(targets, network_res, ag2_stages, ide_stages, recent_errors, recent_crashes=0, session_trace=None):
     """Классифицирует найденные сбои и формирует точные причины + рекомендации."""
     problems = []
-    combined_lines = list(recent_errors or []) + list(session_trace or [])
-    joined_errors = "\n".join(combined_lines).lower()
+    cur_err_text = "\n".join(recent_errors or []).lower()
+    trace_text = "\n".join(session_trace or []).lower()
+    ag2_auth_ok = any(s.get("id") == "ag2_auth_result" and s.get("status") == "ok" for s in (ag2_stages or []))
+    joined_errors = cur_err_text if ag2_auth_ok else (cur_err_text + "\n" + trace_text)
 
     for t in targets:
         if not t.get("found"):
@@ -976,6 +1019,7 @@ def analyze_antigravity_launch(roots=None, targets=None, check_network=True):
     network_res = check_network_diagnostics(timeout=3.0) if check_network else None
 
     ag2_raw = _read_tail_lines(sources["ag2_main"], max_lines=500) if sources["ag2_main"] else []
+    ag2_update_history = _extract_ag2_update_history(ag2_raw) if ag2_raw else []
     ag2_session = _slice_last_ag2_session(ag2_raw) if ag2_raw else []
     ag2_ls_raw = _read_tail_lines(sources["ag2_ls"], max_lines=400) if sources["ag2_ls"] else []
     ag2_stages, ag2_errors, ag2_ls_events = (
@@ -1027,6 +1071,7 @@ def analyze_antigravity_launch(roots=None, targets=None, check_network=True):
         "guard": get_autostart_status(),
         "protected": get_protected_targets() or [],
         "ag2_stages": ag2_stages,
+        "ag2_update_history": ag2_update_history,
         "ide_stages": ide_stages,
         "ag2_ls_events": ag2_ls_events,
         "ag2_session_tail": [sanitize_text(ln) for ln in ag2_session[-20:]],
@@ -1126,6 +1171,10 @@ def build_diagnostic_report(analysis=None, trigger_reason="", extra_notes=None):
             t_part = f" ({s['time']})" if s.get("time") else ""
             d_part = f" — {s['detail']}" if s.get("detail") else ""
             lines.append(f"    [{st_icon.get(s['status'], '--')}] {s['label']}{t_part}{d_part}")
+    if analysis.get("ag2_update_history"):
+        lines.append("  [История обновлений Antigravity 2.0]")
+        for u_ln in analysis["ag2_update_history"][-8:]:
+            lines.append(f"    · {u_ln}")
     lines.append("")
 
     # 4. Сеть и DNS
@@ -1364,6 +1413,23 @@ def classify_live_log_line(source_name, raw_line):
     if any(k in low for k in _AUTH_ERROR_MARKERS):
         return {"kind": "error", "source": source_name, "title": "Ошибка авторизации / лицензии", "line": ln[:240]}
 
+    # 1.5 События обновления Antigravity (AutoUpdater)
+    if "[autoupdater] update available:" in low:
+        m_ver = re.search(r"Update available:\s*([0-9A-Za-z._-]+)", ln)
+        ver_s = f" v{m_ver.group(1)}" if m_ver else ""
+        return {"kind": "update", "source": source_name, "title": f"Найдено обновление Antigravity{ver_s}", "line": ln[:240]}
+    if "downloading update from" in low:
+        return {"kind": "update", "source": source_name, "title": "Скачивание обновления Antigravity", "line": ln[:240]}
+    if "[autoupdater] update downloaded:" in low:
+        m_ver = re.search(r"Update downloaded:\s*([0-9A-Za-z._-]+)", ln)
+        ver_s = f" v{m_ver.group(1)}" if m_ver else ""
+        return {
+            "kind": "update",
+            "source": source_name,
+            "title": f"Обновление Antigravity{ver_s} скачано (установится при перезапуске)",
+            "line": ln[:240],
+        }
+
     # 2. Этапы запуска, авторизации, CloudCode и загрузки чата
     stage_rules = [
         ("starting app (", "Старт Antigravity 2.0"),
@@ -1446,6 +1512,14 @@ def watch_antigravity_session(
     auto_reported_in_run = False
     events = []
     last_chat_stream_ts = 0.0
+    last_load_assist_ts = 0.0
+    last_seen_ag2_ver = ""
+    if sources.get("ag2_main") and os.path.isfile(sources["ag2_main"]):
+        for _ln in reversed(_read_tail_lines(sources["ag2_main"], max_lines=200)):
+            _m = re.search(r"Starting app\s*\(v?([^)]+)\)", _ln)
+            if _m:
+                last_seen_ag2_ver = _m.group(1).strip()
+                break
     seen_recent = {}
 
     if not quiet_lifecycle:
@@ -1496,9 +1570,28 @@ def watch_antigravity_session(
                         continue
 
                     now = time.time()
-                    # Сброс флага авто-отчёта при новом запуске Antigravity
+                    # Сброс флага авто-отчёта и отслеживание смены версии при новом запуске Antigravity
                     if ev["title"] == "Старт Antigravity 2.0":
                         auto_reported_in_run = False
+                        m_ver = re.search(r"Starting app\s*\(v?([^)]+)\)", ev["line"])
+                        if m_ver:
+                            cur_ver = m_ver.group(1).strip()
+                            if last_seen_ag2_ver and cur_ver != last_seen_ag2_ver:
+                                upd_ev = {
+                                    "kind": "update",
+                                    "source": label,
+                                    "title": f"Antigravity 2.0 обновился: v{last_seen_ag2_ver} → v{cur_ver}",
+                                    "line": ev["line"],
+                                }
+                                events.append(upd_ev)
+                                append_guard_log(f"[Обновление · {label}] {upd_ev['title']}")
+                                append_session_trace(f"[UPDATE · {label}] {upd_ev['title']}")
+                                if on_event:
+                                    try:
+                                        on_event(upd_ev)
+                                    except Exception:
+                                        pass
+                            last_seen_ag2_ver = cur_ver
 
                     # Дедупликация одинаковых событий в коротком окне (3 сек)
                     dedup_key = (label, ev["title"], ev["line"][:120])
@@ -1508,15 +1601,21 @@ def watch_antigravity_session(
                     if len(seen_recent) > 200:
                         seen_recent = {k: v for k, v in seen_recent.items() if (now - v) < 10.0}
 
-                    # Не спамим в журнал десятками одинаковых событий streamGenerateContent каждую секунду
+                    # Не спамим в журнал частыми одинаковыми запросами streamGenerateContent и loadCodeAssist
                     if ev["title"] == "Чат активен (ответ модели)":
                         if (now - last_chat_stream_ts) < 15.0:
                             continue
                         last_chat_stream_ts = now
+                    elif ev["title"] == "CloudCode API: loadCodeAssist":
+                        if (now - last_load_assist_ts) < 12.0:
+                            continue
+                        last_load_assist_ts = now
 
                     events.append(ev)
                     if ev["kind"] == "error":
                         log_line = f"[Монитор · {label}] {ev['title']}: {ev['line'][:160]}"
+                    elif ev["kind"] == "update":
+                        log_line = f"[Обновление · {label}] {ev['title']}"
                     else:
                         log_line = f"[Монитор · {label}] {ev['title']}"
                     append_guard_log(log_line)

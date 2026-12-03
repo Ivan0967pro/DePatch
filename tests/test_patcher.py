@@ -33,7 +33,7 @@ class DummyGate:
 class TestConstantsAndAtomic(unittest.TestCase):
     def test_versions(self):
         self.assertEqual(constants.APP_NAME, "DePatch")
-        self.assertEqual(constants.VERSION, "2.4.1")
+        self.assertEqual(constants.VERSION, "2.5.0")
         self.assertEqual(constants.MIN_AG_VERSION, "2.5.5")
         self.assertEqual(constants.MIN_ANTIGRAVITY_VERSION, "2.15.0")
 
@@ -309,7 +309,7 @@ class TestUpdateGuardAndLocalization(unittest.TestCase):
         self.assertIn("DePatch/{VERSION}", src)
         self.assertNotIn("OpenAGPatcher", src)
         self.assertNotIn("Open Antigravity Patcher", src)
-        self.assertEqual(update_utils._parse_version("v2.4.1"), (2, 4, 1))
+        self.assertEqual(update_utils._parse_version("v2.5.0"), (2, 5, 0))
 
     def test_network_diagnostics_reports_dns_failure(self):
         with mock.patch.object(engine.socket, "getaddrinfo", side_effect=engine.socket.gaierror("no such host")):
@@ -644,6 +644,207 @@ class TestSmartDiagnostics(unittest.TestCase):
             self.assertTrue(diagnostics.is_monitor_enabled())
         with mock.patch.object(diagnostics, "load_config", return_value={"monitor_opt_out": True}):
             self.assertFalse(diagnostics.is_monitor_enabled())
+
+    def test_antigravity_update_tracking_in_live_logs_and_history(self):
+        ev_avail = diagnostics.classify_live_log_line(
+            "AG2", "[2026-12-03 06:00:01] [info] [AutoUpdater] Update available: 2.38.0"
+        )
+        self.assertIsNotNone(ev_avail)
+        self.assertEqual(ev_avail["kind"], "update")
+        self.assertIn("2.38.0", ev_avail["title"])
+
+        ev_dl = diagnostics.classify_live_log_line(
+            "AG2", "[2026-12-03 06:00:05] [info] [AutoUpdater] Update downloaded: 2.38.0"
+        )
+        self.assertIsNotNone(ev_dl)
+        self.assertEqual(ev_dl["kind"], "update")
+        self.assertIn("2.38.0", ev_dl["title"])
+
+        hist = diagnostics._extract_ag2_update_history([
+            "[2026-12-03 05:00:00] [info] Starting app (v2.36.0) with dynamic port",
+            "[2026-12-03 05:10:00] [info] [AutoUpdater] Update available: 2.37.0",
+            "[2026-12-03 05:11:00] [info] [AutoUpdater] Update downloaded: 2.37.0",
+            "[2026-12-03 05:15:00] [info] Starting app (v2.37.0) with dynamic port",
+        ])
+        self.assertTrue(any("v2.36.0 → v2.37.0" in ln for ln in hist))
+        self.assertTrue(any("2.37.0" in ln and "скачано" in ln for ln in hist))
+
+    def test_watch_session_detects_version_change_from_seeded_log(self):
+        import threading
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ag2_logs = root / "ag2" / "logs"
+            ag2_logs.mkdir(parents=True)
+            main_log = ag2_logs / "main.log"
+            main_log.write_text("[2026-12-03 05:00:00] [info] Starting app (v2.36.0)\n", encoding="utf-8")
+            roots = {"ag2": str(root / "ag2"), "ide": str(root / "ide"), "gemini": str(root / "gemini")}
+
+            seen = []
+            stop_ev = threading.Event()
+
+            def _writer():
+                import time
+                time.sleep(0.12)
+                with open(main_log, "a", encoding="utf-8") as f:
+                    f.write("[2026-12-03 05:05:00] [info] Starting app (v2.37.0)\n")
+                time.sleep(0.20)
+                stop_ev.set()
+
+            t = threading.Thread(target=_writer, daemon=True)
+            t.start()
+            with (
+                mock.patch.object(diagnostics, "append_guard_log"),
+                mock.patch.object(diagnostics, "append_session_trace"),
+            ):
+                diagnostics.watch_antigravity_session(
+                    on_event=seen.append,
+                    stop_event=stop_ev,
+                    poll_interval=0.05,
+                    roots=roots,
+                    use_lock=False,
+                )
+            t.join(timeout=2)
+            self.assertTrue(any(ev["kind"] == "update" and "v2.36.0 → v2.37.0" in ev["title"] for ev in seen))
+
+
+class TestV250Features(unittest.TestCase):
+    def test_compute_card_loading_states_targets_only_selected(self):
+        ids = ["manager", "ide", "agy", "vscode"]
+        st = gui_app.compute_card_loading_states(ids, {"manager"}, action_label="Обработка", anim_step=0)
+        self.assertTrue(st["manager"]["loading"])
+        self.assertEqual(st["manager"]["label"], "Обработка.")
+        for other in ("ide", "agy", "vscode"):
+            self.assertFalse(st[other]["loading"])
+            self.assertEqual(st[other]["label"], "")
+
+        st2 = gui_app.compute_card_loading_states(ids, {"ide"}, action_label="Откат", anim_step=2)
+        self.assertTrue(st2["ide"]["loading"])
+        self.assertEqual(st2["ide"]["label"], "Откат...")
+        self.assertFalse(st2["manager"]["loading"])
+
+        st_none = gui_app.compute_card_loading_states(ids, set(), action_label="Обработка", anim_step=1)
+        self.assertTrue(all(not v["loading"] for v in st_none.values()))
+
+    def test_self_update_asset_selection_sha256_and_zip_apply(self):
+        import zipfile
+        self.assertEqual(update_utils.get_expected_asset_name("win32", "AMD64"), "DePatch_Windows_x64.exe")
+        self.assertEqual(update_utils.get_expected_asset_name("win32", "ARM64"), "DePatch_Windows_arm64.exe")
+        self.assertEqual(update_utils.get_expected_asset_name("linux", "x86_64"), "DePatch_Linux_x64")
+        self.assertEqual(update_utils.get_expected_asset_name("linux", "aarch64"), "DePatch_Linux_arm64")
+        self.assertEqual(update_utils.get_expected_asset_name("darwin", "arm64"), "DePatch_macOS")
+
+        rel = {
+            "tag": "v2.6.0",
+            "html_url": "https://example.com/v2.6.0",
+            "assets": [
+                {"name": "DePatch_Windows_x64.exe", "url": "https://example.com/win.exe", "size": 2000000},
+                {"name": "SHA256SUMS.txt", "url": "https://example.com/SHA256SUMS.txt", "size": 128},
+            ],
+        }
+        asset, sums_url = update_utils.select_release_asset(rel, expected_name="DePatch_Windows_x64.exe")
+        self.assertEqual(asset["url"], "https://example.com/win.exe")
+        self.assertEqual(sums_url, "https://example.com/SHA256SUMS.txt")
+
+        digest = "a" * 64
+        self.assertEqual(
+            update_utils._parse_sha256sums(f"{digest}  DePatch_Windows_x64.exe\n", "DePatch_Windows_x64.exe"),
+            digest,
+        )
+
+        # Up-to-date check does not download anything
+        res_same = update_utils.perform_self_update(release_info={"tag": f"v{constants.VERSION}", "assets": []})
+        self.assertTrue(res_same["ok"])
+        self.assertFalse(res_same["updated"])
+        self.assertFalse(res_same["restart_required"])
+
+        # Source archive update + zip-slip safety
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj = root / "proj"
+            (proj / "source" / "patcher").mkdir(parents=True)
+            (proj / "source" / "patcher" / "constants.py").write_text('VERSION = "2.4.1"\n', encoding="utf-8")
+
+            good_zip = root / "good.zip"
+            with zipfile.ZipFile(good_zip, "w") as zf:
+                zf.writestr("DePatch-2.6.0/source/patcher/constants.py", 'VERSION = "2.6.0"\n')
+                zf.writestr("DePatch-2.6.0/README.md", "# DePatch v2.6.0\n")
+            cnt = update_utils._apply_source_zip_update(str(good_zip), str(proj))
+            self.assertEqual(cnt, 2)
+            self.assertIn("2.6.0", (proj / "source" / "patcher" / "constants.py").read_text(encoding="utf-8"))
+
+            bad_zip = root / "bad.zip"
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.writestr("../escape.txt", "bad")
+            with self.assertRaises(ValueError):
+                update_utils._apply_source_zip_update(str(bad_zip), str(proj))
+
+    def test_auto_launch_discovery_and_behavior(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_root = root / "antigravity"
+            bin_dir = app_root / "resources" / "bin"
+            bin_dir.mkdir(parents=True)
+            ls_exe = bin_dir / ("language_server.exe" if os.name == "nt" else "language_server")
+            ls_exe.write_bytes(b"stub")
+
+            if os.name == "nt":
+                ag_exe = app_root / "Antigravity.exe"
+                ag_exe.write_bytes(b"stub")
+                found = engine.find_target_app_executable("manager", target_path=str(ls_exe))
+                self.assertEqual(os.path.normcase(found), os.path.normcase(str(ag_exe)))
+
+                with (
+                    mock.patch.object(engine, "is_target_app_running", return_value=True),
+                    mock.patch.object(engine.subprocess, "Popen") as mock_popen,
+                ):
+                    r_run = engine.launch_target_app("manager", target_path=str(ls_exe), skip_if_running=True)
+                    self.assertTrue(r_run["ok"])
+                    self.assertFalse(r_run["launched"])
+                    self.assertTrue(r_run["already_running"])
+                    mock_popen.assert_not_called()
+
+                with (
+                    mock.patch.object(engine, "is_target_app_running", return_value=False),
+                    mock.patch.object(engine.subprocess, "Popen") as mock_popen2,
+                ):
+                    r_go = engine.launch_target_app("manager", target_path=str(ls_exe), skip_if_running=True)
+                    self.assertTrue(r_go["ok"])
+                    self.assertTrue(r_go["launched"])
+                    mock_popen2.assert_called_once()
+
+            r_cli = engine.launch_target_app("agy")
+            self.assertFalse(r_cli["launched"])
+            self.assertTrue(r_cli.get("skipped"))
+
+    def test_windows_hot_swap_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_path = Path(tmp) / "language_server.exe"
+            bin_path.write_bytes(b"0123456789")
+            old_path = engine._swap_locked_windows_binary(str(bin_path), [(2, DummyGate(b"AB"))])
+            self.assertEqual(bin_path.read_bytes(), b"01AB456789")
+            self.assertTrue(os.path.isfile(old_path))
+            removed = engine.cleanup_stale_swap_files(str(bin_path))
+            self.assertGreaterEqual(removed, 1)
+            self.assertFalse(os.path.exists(old_path))
+
+    def test_guard_tracks_version_change_and_retries_transient_unknown(self):
+        fake_targets = [
+            {"id": "manager", "name": "Antigravity 2.0", "found": True, "status": "unknown", "version": "2.38.0", "path": ""},
+        ]
+        cfg_store = {"last_versions": {"manager": "2.37.0"}}
+        with (
+            mock.patch.object(guard, "discover_all", return_value=fake_targets),
+            mock.patch.object(guard, "get_protected_targets", return_value=["manager"]),
+            mock.patch.object(guard, "load_config", return_value=dict(cfg_store)),
+            mock.patch.object(guard, "save_config") as mock_save,
+            mock.patch.object(guard, "append_guard_log") as mock_log,
+            mock.patch.object(guard, "_record_update_trace") as mock_trace,
+        ):
+            res = guard.run_guard_once(auto_close=False)
+            self.assertFalse(res["ok"])
+            self.assertTrue(any("v2.37.0 → v2.38.0" in str(c) for c in mock_log.call_args_list))
+            self.assertTrue(any("v2.37.0 → v2.38.0" in str(c) for c in mock_trace.call_args_list))
+            mock_save.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ import errno
 import socket
 import shutil
 import filecmp
+import subprocess
 
 from patcher.utils.file import (
     file_hash,
@@ -18,7 +19,7 @@ from patcher.utils.file import (
     resign_macos_binary,
 )
 from patcher.utils.atomic import atomic_replace_posix, apply_patches_to_data
-from patcher.utils.admin import terminate_processes
+from patcher.utils.admin import is_admin, terminate_processes
 
 from patcher.manager.discovery import (
     find_manager_binary,
@@ -93,7 +94,13 @@ def _config_path():
 
 def load_config():
     p = _config_path()
-    default = {"paths": {}, "guard_interval_sec": 15, "guard_opt_out": False, "monitor_opt_out": False}
+    default = {
+        "paths": {},
+        "guard_interval_sec": 3,
+        "guard_opt_out": False,
+        "monitor_opt_out": False,
+        "auto_launch_after_patch": True,
+    }
     if not os.path.isfile(p):
         return dict(default, paths={})
     try:
@@ -102,12 +109,25 @@ def load_config():
         if not isinstance(data, dict):
             return dict(default, paths={})
         data.setdefault("paths", {})
-        data.setdefault("guard_interval_sec", 15)
+        data.setdefault("guard_interval_sec", 3)
         data.setdefault("guard_opt_out", False)
         data.setdefault("monitor_opt_out", False)
+        data.setdefault("auto_launch_after_patch", True)
         return data
     except Exception:
         return dict(default, paths={})
+
+
+def get_auto_launch_enabled():
+    """Возвращает True, если включён автозапуск Antigravity после обработки."""
+    return bool(load_config().get("auto_launch_after_patch", True))
+
+
+def set_auto_launch_enabled(enabled):
+    cfg = load_config()
+    cfg["auto_launch_after_patch"] = bool(enabled)
+    save_config(cfg)
+    return bool(enabled)
 
 
 def save_config(cfg):
@@ -186,6 +206,69 @@ def _backup_if_needed(path, bak_ext):
             raise
     fix_posix_permissions(bak)
     return bak, True
+
+
+def cleanup_stale_swap_files(path):
+    """Удаляет оставшиеся после горячей замены временные файлы .depatch_old.* / .depatch_new."""
+    if not path:
+        return 0
+    parent = os.path.dirname(path)
+    base = os.path.basename(path)
+    if not parent or not os.path.isdir(parent):
+        return 0
+    removed = 0
+    prefixes = (base + ".depatch_old", base + ".depatch_new")
+    try:
+        for name in os.listdir(parent):
+            if any(name.startswith(pref) for pref in prefixes):
+                fp = os.path.join(parent, name)
+                try:
+                    os.remove(fp)
+                    removed += 1
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return removed
+
+
+def _swap_locked_windows_binary(path, patches):
+    """Горячая замена занятого .exe на Windows (NTFS разрешает rename запущенного образа):
+    копирует -> правит копию -> переименовывает старый в .depatch_old -> ставит новый на место."""
+    file_len = os.path.getsize(path)
+    for off, g in patches:
+        if off < 0 or off + len(g.fix) > file_len:
+            raise ValueError(f"Смещение за пределами файла: 0x{off:x}")
+
+    stamp = f"{os.getpid()}_{int(time.time() * 1000) % 100000}"
+    new_path = f"{path}.depatch_new.{stamp}"
+    old_path = f"{path}.depatch_old.{stamp}"
+
+    try:
+        shutil.copy2(path, new_path)
+        with open(new_path, "r+b") as f:
+            for off, g in patches:
+                f.seek(off)
+                f.write(g.fix)
+            f.flush()
+            os.fsync(f.fileno())
+
+        os.rename(path, old_path)
+        try:
+            os.rename(new_path, path)
+        except Exception:
+            try:
+                os.rename(old_path, path)
+            except OSError:
+                pass
+            raise
+        return old_path
+    finally:
+        if os.path.isfile(new_path):
+            try:
+                os.remove(new_path)
+            except OSError:
+                pass
 
 
 def _write_binary_patches(path, patches):
@@ -475,9 +558,38 @@ def _patch_manager_core(path, force=False, auto_close=False):
             "details": [f"{matched_gate.desc} @ 0x{off:x}"],
         }
 
+    cleanup_stale_swap_files(path)
     hash_before = file_hash(path)
+    hot_swapped = False
     for attempt in range(2):
-        if is_mgr_locked(path):
+        locked = is_mgr_locked(path)
+        if locked and os.name == "nt":
+            # На Windows занятый language_server.exe можно атомарно подменить через rename + мягкий перезапуск
+            # только language_server (Electron [Auto-Restart] сам поднимет его обратно без закрытия окна!).
+            try:
+                if kind == "unpatched":
+                    _backup_if_needed(path, MGR_BAK_EXT)
+                old_swap = _swap_locked_windows_binary(path, [(off, matched_gate)])
+                hot_swapped = True
+                terminate_processes(["language_server"])
+                time.sleep(0.8)
+                try:
+                    os.remove(old_swap)
+                except OSError:
+                    pass
+                break
+            except Exception:
+                if attempt == 0 and auto_close:
+                    terminate_processes(["Antigravity", "Antigravity IDE", "antigravity", "antigravity-ide", "language_server"])
+                    time.sleep(1.5)
+                    continue
+                return {
+                    "ok": False,
+                    "changed": False,
+                    "status": "locked",
+                    "message": "Файл занят запущенным Antigravity 2.0. Закройте приложение или включите авто-закрытие.",
+                }
+        elif locked:
             if attempt == 0 and auto_close:
                 terminate_processes(["Antigravity", "Antigravity IDE", "antigravity", "antigravity-ide", "language_server"])
                 time.sleep(1.5)
@@ -527,6 +639,19 @@ def _patch_manager_core(path, force=False, auto_close=False):
                     ensure_macos_writable(path)
                     time.sleep(0.5)
                     continue
+                if os.name == "nt":
+                    try:
+                        old_swap = _swap_locked_windows_binary(path, [(off, matched_gate)])
+                        hot_swapped = True
+                        terminate_processes(["language_server"])
+                        time.sleep(0.8)
+                        try:
+                            os.remove(old_swap)
+                        except OSError:
+                            pass
+                        break
+                    except Exception:
+                        pass
                 if auto_close:
                     terminate_processes(["Antigravity", "Antigravity IDE", "antigravity", "antigravity-ide", "language_server"])
                     time.sleep(1.5)
@@ -538,11 +663,13 @@ def _patch_manager_core(path, force=False, auto_close=False):
     resign_macos_bundle(path)
     resign_macos_binary(path)
     hash_after = file_hash(path)
+    swap_note = ", горячая замена + перезапуск language_server" if hot_swapped else ""
     return {
         "ok": True,
         "changed": True,
+        "hot_swapped": hot_swapped,
         "status": "patched",
-        "message": f"Antigravity 2.0 успешно пропатчен ({matched_gate.desc} @ 0x{off:x}).",
+        "message": f"Antigravity 2.0 успешно пропатчен ({matched_gate.desc} @ 0x{off:x}{swap_note}).",
         "details": [f"{matched_gate.desc} @ 0x{off:x}"],
         "hash_before": hash_before,
         "hash_after": hash_after,
@@ -874,8 +1001,10 @@ def patch_all(auto_close=False):
             results.append({
                 "id": item["id"],
                 "name": item["name"],
+                "path": item.get("path", ""),
                 "ok": True,
                 "changed": False,
+                "hot_swapped": False,
                 "message": "Уже пропатчен",
             })
             continue
@@ -885,8 +1014,10 @@ def patch_all(auto_close=False):
         results.append({
             "id": item["id"],
             "name": item["name"],
+            "path": item.get("path", ""),
             "ok": r.get("ok", False),
             "changed": r.get("changed", False),
+            "hot_swapped": bool(r.get("hot_swapped", False)),
             "message": r.get("message", ""),
         })
     return {
@@ -898,6 +1029,220 @@ def patch_all(auto_close=False):
             if results else "Установленные продукты Antigravity не найдены."
         ),
     }
+
+
+def find_target_app_executable(target_id, target_path=""):
+    """Находит исполняемый файл (или .app на macOS) для автозапуска указанного компонента Antigravity."""
+    if target_id == "agy":
+        return ""
+
+    if not target_path:
+        target_path = _resolve_target_paths().get(target_id, "")
+
+    def _walk_parents(start_path, depth=5):
+        if not start_path:
+            return []
+        cur = os.path.abspath(start_path)
+        if os.path.isfile(cur):
+            cur = os.path.dirname(cur)
+        dirs = []
+        for _ in range(depth):
+            if not cur:
+                break
+            dirs.append(cur)
+            nxt = os.path.dirname(cur)
+            if nxt == cur:
+                break
+            cur = nxt
+        return dirs
+
+    parents = _walk_parents(target_path, depth=5)
+
+    if sys.platform == "darwin":
+        for d in parents:
+            if d.lower().endswith(".app") and os.path.isdir(d):
+                return d
+        if target_id == "manager":
+            for cand in ("/Applications/Antigravity.app", os.path.expanduser("~/Applications/Antigravity.app")):
+                if os.path.isdir(cand):
+                    return cand
+        elif target_id == "ide":
+            for cand in ("/Applications/Antigravity IDE.app", os.path.expanduser("~/Applications/Antigravity IDE.app")):
+                if os.path.isdir(cand):
+                    return cand
+        elif target_id == "vscode":
+            if os.path.isdir("/Applications/Visual Studio Code.app"):
+                return "/Applications/Visual Studio Code.app"
+            return shutil.which("code") or ""
+        return ""
+
+    if os.name == "nt":
+        names_map = {
+            "manager": ("Antigravity.exe", "antigravity.exe"),
+            "ide": ("Antigravity IDE.exe", "Antigravity.exe"),
+            "vscode": ("Code.exe",),
+        }
+        names = names_map.get(target_id, ())
+        for d in parents:
+            for nm in names:
+                cand = os.path.join(d, nm)
+                if os.path.isfile(cand):
+                    return cand
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if target_id == "manager" and local_app:
+            cand = os.path.join(local_app, "Programs", "antigravity", "Antigravity.exe")
+            if os.path.isfile(cand):
+                return cand
+        elif target_id == "ide" and local_app:
+            cand = os.path.join(local_app, "Programs", "Antigravity IDE", "Antigravity IDE.exe")
+            if os.path.isfile(cand):
+                return cand
+        elif target_id == "vscode":
+            if local_app:
+                cand = os.path.join(local_app, "Programs", "Microsoft VS Code", "Code.exe")
+                if os.path.isfile(cand):
+                    return cand
+            return shutil.which("code") or ""
+        return ""
+
+    # Linux / POSIX
+    bin_map = {
+        "manager": ("antigravity", "Antigravity"),
+        "ide": ("antigravity-ide", "Antigravity IDE"),
+        "vscode": ("code",),
+    }
+    names = bin_map.get(target_id, ())
+    for d in parents:
+        for nm in names:
+            cand = os.path.join(d, nm)
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+    for nm in names:
+        w = shutil.which(nm)
+        if w:
+            return w
+    return ""
+
+
+def is_target_app_running(target_id):
+    """Проверяет, запущен ли уже GUI-процесс целевого приложения."""
+    if target_id == "agy":
+        return False
+    if os.name == "nt":
+        proc_map = {
+            "manager": ("antigravity.exe",),
+            "ide": ("antigravity ide.exe",),
+            "vscode": ("code.exe",),
+        }
+        wanted = proc_map.get(target_id, ())
+        if not wanted:
+            return False
+        try:
+            r = subprocess.run(
+                ["tasklist", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=6,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            )
+            if r.returncode != 0:
+                return False
+            for line in (r.stdout or "").splitlines():
+                line = line.strip()
+                if not line.startswith('"'):
+                    continue
+                img = line.split('"', 2)[1].lower()
+                if img in wanted:
+                    return True
+        except Exception:
+            return False
+        return False
+
+    proc_map = {
+        "manager": ("Antigravity", "antigravity"),
+        "ide": ("Antigravity IDE", "antigravity-ide"),
+        "vscode": ("code",),
+    }
+    for nm in proc_map.get(target_id, ()):
+        try:
+            r = subprocess.run(["pgrep", "-x", nm], capture_output=True, timeout=4)
+            if r.returncode == 0 and (r.stdout or b"").strip():
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def launch_target_app(target_id, target_path="", skip_if_running=True):
+    """Запускает целевое приложение Antigravity после обработки (без прав root/admin, где это возможно)."""
+    if target_id == "agy":
+        return {"ok": False, "launched": False, "skipped": True, "message": "CLI-утилита запускается из терминала."}
+
+    if skip_if_running and is_target_app_running(target_id):
+        return {"ok": True, "launched": False, "already_running": True, "message": "Приложение уже запущено."}
+
+    app_path = find_target_app_executable(target_id, target_path=target_path)
+    if not app_path:
+        return {"ok": False, "launched": False, "message": "Исполняемый файл приложения не найден."}
+
+    try:
+        if os.name == "nt":
+            if is_admin() and app_path.lower().endswith(".exe") and os.path.isfile(app_path):
+                # explorer.exe запускает приложение с обычным Medium IL токеном пользователя, а не от имени админа
+                try:
+                    subprocess.Popen(
+                        ["explorer.exe", app_path],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    return {
+                        "ok": True,
+                        "launched": True,
+                        "path": app_path,
+                        "message": f"Запущен {os.path.basename(app_path)}.",
+                    }
+                except Exception:
+                    pass
+            flags = (
+                getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            )
+            wd = os.path.dirname(app_path) if os.path.isfile(app_path) else None
+            subprocess.Popen(
+                [app_path],
+                cwd=wd,
+                creationflags=flags,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return {
+                "ok": True,
+                "launched": True,
+                "path": app_path,
+                "message": f"Запущен {os.path.basename(app_path)}.",
+            }
+
+        cmd = ["open", "-a", app_path] if (sys.platform == "darwin" and app_path.endswith(".app")) else [app_path]
+        sudo_user = os.environ.get("SUDO_USER")
+        if hasattr(os, "geteuid") and os.geteuid() == 0 and sudo_user:
+            cmd = ["sudo", "-u", sudo_user] + cmd
+        wd = os.path.dirname(app_path) if os.path.isfile(app_path) else None
+        subprocess.Popen(
+            cmd,
+            cwd=wd,
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return {
+            "ok": True,
+            "launched": True,
+            "path": app_path,
+            "message": f"Запущен {os.path.basename(app_path)}.",
+        }
+    except Exception as e:
+        return {"ok": False, "launched": False, "path": app_path, "message": f"Не удалось запустить приложение: {e}"}
 
 
 def check_network_diagnostics(timeout=3.5):
