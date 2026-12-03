@@ -5,6 +5,16 @@
 
 ## [Unreleased]
 
+## [2.5.2] - 2026-12-03
+
+### Added
+- **Глубокая диагностика DNS / `hosts` / прокси-DNS:** `check_network_diagnostics` теперь выводит системные DNS-серверы, проверяет файл `hosts` на переопределения `googleapis.com` и точно определяет сломанный сторонний DNS-прокси (например, когда `cloudcode-pa.googleapis.com` уходит на не-Google IP, а `daily-cloudcode-pa.googleapis.com` падает с `no such host`).
+
+### Fixed
+- **Убран ложный авто-отчёт при собственной горячей замене:** во время планового перезапуска `language_server.exe` ставится короткая метка (`hotswap.ts`), поэтому живой монитор больше не воспринимает свой же перезапуск как аварию и не перезатирает буфер обмена.
+- **Точная классификация `[auth-status] ... valid=false`:** разделены сетевые ошибки (`net_error=dns reason=transient` → DNS/сеть), отказы `http_status=403` (`API_HTTP_403_BLOCK`) и реальные региональные блокировки (`reason=ineligible`).
+- **Убран шум из логов и отчётов:** отфильтрованы `wsl.exe --list --verbose` на Windows 10 без WSL, штатное состояние до входа (`You are not logged into Antigravity`, `has_token=false`, `admin controls not applicable`) и устаревшие логи удалённой `Antigravity IDE` (когда `status=not_found`).
+
 ## [2.5.1] - 2026-12-03
 
 ### Fixed
@@ -118,7 +128,8 @@
 ### Added
 - Кроссплатформенные лаунчеры (`run_windows.bat`, `run_ubuntu.sh`, `run_linux.sh`, `run_macos.command`), набор юнит-тестов и GitHub Actions CI/CD для Windows, Linux и macOS.
 
-[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v2.5.1...HEAD
+[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v2.5.2...HEAD
+[2.5.2]: https://github.com/Ivan0967pro/DePatch/compare/v2.5.1...v2.5.2
 [2.5.1]: https://github.com/Ivan0967pro/DePatch/compare/v2.5.0...v2.5.1
 [2.5.0]: https://github.com/Ivan0967pro/DePatch/compare/v2.4.1...v2.5.0
 [2.4.1]: https://github.com/Ivan0967pro/DePatch/compare/v2.4.0...v2.4.1

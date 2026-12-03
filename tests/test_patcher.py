@@ -33,7 +33,7 @@ class DummyGate:
 class TestConstantsAndAtomic(unittest.TestCase):
     def test_versions(self):
         self.assertEqual(constants.APP_NAME, "DePatch")
-        self.assertEqual(constants.VERSION, "2.5.1")
+        self.assertEqual(constants.VERSION, "2.5.2")
         self.assertEqual(constants.MIN_AG_VERSION, "2.5.5")
         self.assertEqual(constants.MIN_ANTIGRAVITY_VERSION, "2.15.0")
 
@@ -899,6 +899,119 @@ class TestV250Features(unittest.TestCase):
         self.assertEqual(checked["targets_rendered"], ["ide", "manager"])
         self.assertEqual(checked["active_targets"], {"manager"})
         self.assertEqual(checked["upd_btn_text"], "Обновить")
+
+    def test_v252_diagnostics_dns_vs_403_noise_filters_and_hotswap(self):
+        # 1. net_error=dns valid=false must classify as DNS/network, NOT region eligibility!
+        ev_dns = diagnostics.classify_live_log_line(
+            "LS",
+            "ERROR: logging before google.Init: I1203 10:52:31.100 10 auth.go:58] [auth-status] ms=46 net_error=dns reason=transient rpc=get_auth_status valid=false",
+        )
+        self.assertEqual(ev_dns["kind"], "error")
+        self.assertIn("DNS", ev_dns["title"])
+
+        # 2. http_status=403 reason=other must classify as HTTP 403, NOT region eligibility!
+        ev_403 = diagnostics.classify_live_log_line(
+            "LS",
+            "ERROR: logging before google.Init: I1203 10:51:36.100 10 auth.go:58] [auth-status] http_status=403 ms=471 reason=other rpc=get_auth_status valid=false",
+        )
+        self.assertEqual(ev_403["kind"], "error")
+        self.assertIn("403", ev_403["title"])
+
+        # 3. Pre-login noise and Windows 10 WSL noise must not trigger errors
+        self.assertIsNone(diagnostics.classify_live_log_line(
+            "AG2", "[2026-12-03 10:52:30.250] [error] Failed to list WSL distros: Error: wsl.exe --list --verbose failed"
+        ))
+        self.assertIsNone(diagnostics.classify_live_log_line(
+            "LS", "ERROR: logging before google.Init: W1203 15:35:36.100 10 a.go:1] error getting token source: You are not logged into Antigravity."
+        ))
+        self.assertIsNone(diagnostics.classify_live_log_line(
+            "LS", "ERROR: logging before google.Init: W1203 15:36:14.100 10 a.go:1] Failed to refresh cache in background: admin controls not applicable"
+        ))
+        ev_unauth = diagnostics.classify_live_log_line(
+            "LS", "ERROR: logging before google.Init: I1203 15:36:00.100 10 auth.go:58] [auth-status] rpc=has_auth_token has_token=false"
+        )
+        self.assertEqual(ev_unauth["kind"], "stage")
+
+        # 4. classify_problems separates DNS, 403, and eligibility cleanly
+        probs_dns = diagnostics.classify_problems(
+            targets=[],
+            network_res=None,
+            ag2_stages=[],
+            ide_stages=[],
+            recent_errors=["[AG2 language_server.log] [auth-status] ms=46 net_error=dns reason=transient rpc=get_auth_status valid=false"],
+        )
+        codes_dns = {p["code"] for p in probs_dns}
+        self.assertIn("LOG_NETWORK_ERROR", codes_dns)
+        self.assertNotIn("REGION_OR_ELIGIBILITY_BLOCK", codes_dns)
+
+        probs_403 = diagnostics.classify_problems(
+            targets=[],
+            network_res=None,
+            ag2_stages=[],
+            ide_stages=[],
+            recent_errors=["[AG2 language_server.log] [auth-status] http_status=403 ms=471 reason=other rpc=get_auth_status valid=false"],
+        )
+        codes_403 = {p["code"] for p in probs_403}
+        self.assertIn("API_HTTP_403_BLOCK", codes_403)
+        self.assertNotIn("REGION_OR_ELIGIBILITY_BLOCK", codes_403)
+
+        # 5. Stale IDE logs ignored when IDE target is not_found
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ide_sess = root / "ide" / "logs" / "20261016T112105"
+            ide_sess.mkdir(parents=True)
+            (ide_sess / "auth.log").write_text("2026-10-16 11:21:05 [info] [Auth] Auth state changed to: validatingLogin\n", encoding="utf-8")
+            fake_targets = [{"id": "ide", "name": "Antigravity IDE", "found": False, "status": "not_found"}]
+            roots = {"ag2": str(root / "ag2"), "ide": str(root / "ide"), "gemini": str(root / "gemini")}
+            with (
+                mock.patch.object(diagnostics, "get_autostart_status", return_value={"enabled": True, "method": "test"}),
+                mock.patch.object(diagnostics, "get_protected_targets", return_value=[]),
+                mock.patch.object(diagnostics, "_list_running_antigravity_processes", return_value={}),
+                mock.patch.object(diagnostics, "read_guard_logs", return_value=[]),
+                mock.patch.object(diagnostics, "read_session_trace", return_value=[]),
+            ):
+                an = diagnostics.analyze_antigravity_launch(roots=roots, targets=fake_targets, check_network=False)
+            self.assertEqual(an["ide_stages"], [])
+            self.assertEqual(an["problems"], [])
+
+        # 6. Proxy-DNS mismatch detection + hosts file inspection
+        with tempfile.TemporaryDirectory() as tmp:
+            hosts_f = Path(tmp) / "hosts"
+            hosts_f.write_text("# comment\n147.45.157.50 cloudcode-pa.googleapis.com\n", encoding="utf-8")
+            ov = engine._inspect_hosts_file_overrides(str(hosts_f))
+            self.assertEqual(ov, ["147.45.157.50 cloudcode-pa.googleapis.com"])
+
+        def _fake_getaddrinfo(host, port, type=0):
+            if host == "cloudcode-pa.googleapis.com":
+                return [(0, 0, 0, "", ("147.45.157.50", 443))]
+            if host == "daily-cloudcode-pa.googleapis.com":
+                raise engine.socket.gaierror("no such host")
+            return [(0, 0, 0, "", ("172.217.119.4", 443))]
+
+        class _DummySock:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        with (
+            mock.patch.object(engine.socket, "getaddrinfo", side_effect=_fake_getaddrinfo),
+            mock.patch.object(engine.socket, "create_connection", return_value=_DummySock()),
+            mock.patch.object(engine, "_inspect_hosts_file_overrides", return_value=[]),
+            mock.patch.object(engine, "_get_system_dns_servers", return_value=["147.45.157.50"]),
+        ):
+            net = engine.check_network_diagnostics(timeout=1.0)
+            self.assertFalse(net["ok"])
+            self.assertTrue(net["suspected_proxy_dns"])
+            self.assertIn("147.45.157.50", net["message"])
+            self.assertIn("daily-cloudcode-pa.googleapis.com", net["message"])
+
+        # 7. Hot-swap window marker suppresses false crash reports
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(engine, "get_state_dir", return_value=tmp):
+                self.assertFalse(engine.is_hotswap_window(grace_sec=8.0))
+                engine.mark_hotswap_restart()
+                self.assertTrue(engine.is_hotswap_window(grace_sec=8.0))
 
 
 if __name__ == "__main__":

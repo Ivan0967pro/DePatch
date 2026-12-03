@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "depatch"
-version = "2.5.1"
+version = "2.5.2"
 description = "Unlocks regional access for Google Antigravity (2.0, IDE, CLI, VS Code) with Update Guard and smart diagnostics"
 readme = "README.md"
 license = { text = "GPL-3.0-or-later" }

@@ -16,6 +16,7 @@ from patcher.core.engine import (
     discover_all,
     get_protected_targets,
     get_state_dir,
+    is_hotswap_window,
     load_config,
     save_config,
 )
@@ -574,14 +575,47 @@ def parse_glog_line(raw_line):
 
 
 def _is_benign_ls_noise(src_file, body):
-    """Отсекает заведомо безвредный системный шум language_server.log."""
+    """Отсекает заведомо безвредный системный шум language_server.log и состояние до входа в аккаунт."""
     low_src = (src_file or "").lower()
     low_body = (body or "").lower()
     if "cs path /usr/bin/cs invalid" in low_body or "failed to get cs path" in low_body:
         return True
+    if "admin controls not applicable" in low_body:
+        return True
+    if "you are not logged into antigravity" in low_body:
+        return True
     if any(n in low_src for n in ("llm_monitor.go", "monitor_config_manager", "monitoring.go", "runner.go")):
         return True
     return False
+
+
+def _is_benign_main_noise(line):
+    """Отсекает безвредный системный шум Electron main.log (например, отсутствие WSL на Windows 10)."""
+    low = (line or "").lower()
+    if any(k in low for k in ("failed to list wsl distros", "wsl:get-state failed", "wsl.exe --list --verbose")):
+        return True
+    return False
+
+
+def _classify_auth_status_line(low_line):
+    """Точно классифицирует строку `[auth-status]`, разделяя DNS, HTTP 403, регион и состояние до входа."""
+    if "[auth-status]" not in low_line:
+        return None
+    if "get_auth_status valid=true" in low_line:
+        return "ok_access"
+    if "has_token=true" in low_line:
+        return "ok_token"
+    if "has_token=false" in low_line:
+        return "unauthenticated"
+    if "valid=false" in low_line or "failure_details" in low_line or "ineligible" in low_line or "not_eligible" in low_line:
+        if "net_error=dns" in low_line or "net_error=" in low_line or "reason=transient" in low_line:
+            return "dns"
+        if "reason=ineligible" in low_line or "not_eligible" in low_line or "ineligible" in low_line:
+            return "eligibility"
+        if "http_status=403" in low_line:
+            return "http_403"
+        return "auth_error"
+    return None
 
 
 def _slice_last_ag2_session(lines):
@@ -662,7 +696,6 @@ _ELIGIBILITY_ERROR_MARKERS = (
     "ineligible_reason",
     "reason=ineligible",
     "not eligible for antigravity",
-    "get_auth_status valid=false",
 )
 
 _AUTH_ERROR_MARKERS = (
@@ -678,7 +711,6 @@ _AUTH_ERROR_MARKERS = (
     "permission denied",
     "failure_details",
     "auth failed",
-    "has_token=false",
     "has_valid_auth=false",
     "hasvalidauth=false",
 )
@@ -749,7 +781,7 @@ def _parse_ag2_stages(session_lines, ls_lines):
 
         if "[error]" in low or "fatal" in low or "panic:" in low or "exited with code" in low:
             cleaned = ln.strip()
-            if cleaned and not cleaned.endswith("[error]"):
+            if cleaned and not cleaned.endswith("[error]") and not _is_benign_main_noise(cleaned):
                 errors.append(f"[AG2 main.log] {cleaned[:260]}")
 
     for raw in ls_lines[-400:]:
@@ -777,13 +809,22 @@ def _parse_ag2_stages(session_lines, ls_lines):
             ls_key_lines.append(f"[{ts or '--'}] {body[:200]}")
         elif "[auth-status]" in low:
             ls_key_lines.append(f"[{ts or '--'}] {body[:200]}")
-            if "get_auth_status valid=true" in low:
-                if by_id["ag2_auth_result"]["status"] != "error":
-                    by_id["ag2_auth_result"].update(status="ok", time=ts, detail="Доступ подтверждён (get_auth_status valid=true)")
-            elif "has_token=true" in low:
+            auth_cls = _classify_auth_status_line(low)
+            if auth_cls == "ok_access":
+                by_id["ag2_auth_result"].update(status="ok", time=ts, detail="Доступ подтверждён (get_auth_status valid=true)")
+            elif auth_cls == "ok_token":
                 if by_id["ag2_auth_result"]["status"] != "error":
                     by_id["ag2_auth_result"].update(status="ok", time=ts, detail="Auth token активен (has_token=true)")
-            elif any(m in low for m in ("has_token=false", "valid=false", "failure_details", "ineligible", "not_eligible", "error")):
+            elif auth_cls == "unauthenticated":
+                if by_id["ag2_auth_result"]["status"] == "pending":
+                    by_id["ag2_auth_result"].update(status="warn", time=ts, detail="Ожидание входа (has_token=false)")
+            elif auth_cls == "dns":
+                by_id["ag2_auth_result"].update(status="error", time=ts, detail=f"Ошибка DNS/сети ({body[:120]})")
+                errors.append(f"[AG2 language_server.log] {body[:260]}")
+            elif auth_cls == "http_403":
+                by_id["ag2_auth_result"].update(status="error", time=ts, detail=f"Отказ Google API HTTP 403 ({body[:110]})")
+                errors.append(f"[AG2 language_server.log] {body[:260]}")
+            elif auth_cls in ("eligibility", "auth_error"):
                 by_id["ag2_auth_result"].update(status="error", time=ts, detail=body[:140])
                 errors.append(f"[AG2 language_server.log] {body[:260]}")
         elif any(m in low for m in _ELIGIBILITY_ERROR_MARKERS):
@@ -830,6 +871,10 @@ def _parse_ag2_stages(session_lines, ls_lines):
                 errors.append(tag)
             if any(k in low for k in ("cloudcode", "loadcodeassist", "onboarduser", "fetchavailablemodels", "streamgeneratecontent")):
                 by_id["ag2_cloudcode"].update(status="error", time=ts, detail=body[:140])
+
+    if by_id["ag2_auth_result"]["status"] == "ok":
+        # После успешного перезапуска и входа (например, горячей замены) плановый exit code 1 уже не актуален
+        errors = [e for e in errors if "language server crashed: exited with code 1" not in e.lower()]
 
     if by_id["ag2_start"]["status"] == "ok" and by_id["ag2_ls_spawn"]["status"] == "pending":
         by_id["ag2_ls_spawn"].update(status="error", detail="language_server не зафиксирован после старта")
@@ -974,6 +1019,14 @@ def classify_problems(targets, network_res, ag2_stages, ide_stages, recent_error
             "hint": "Проверьте, что нужный компонент обработан в DePatch и перезапущен. Если ошибка остаётся на обработанном клиенте, проверьте DNS/VPN или аккаунт.",
         })
 
+    if "http_status=403" in joined_errors:
+        problems.append({
+            "code": "API_HTTP_403_BLOCK",
+            "severity": "error",
+            "title": "Отказ Google API (HTTP 403) в логах Antigravity",
+            "hint": "Сервер Google отклонил запрос по IP/региону или через общий DNS-прокси. Попробуйте чистый VPN или другой DNS (1.1.1.1 / 8.8.8.8).",
+        })
+
     if "#3501" in joined_errors or "do not have a valid license" in joined_errors or "failed to fetchlicenses" in joined_errors:
         problems.append({
             "code": "LICENSE_ERROR_3501",
@@ -982,12 +1035,12 @@ def classify_problems(targets, network_res, ag2_stages, ide_stages, recent_error
             "hint": "Серверная ошибка на стороне аккаунта Google API — попробуйте войти под другим аккаунтом.",
         })
 
-    if any(k in joined_errors for k in ("err_name_not_resolved", "no such host", "err_ssl_protocol_error", "err_connection_refused", "x509:")):
+    if any(k in joined_errors for k in ("err_name_not_resolved", "no such host", "net_error=dns", "err_ssl_protocol_error", "err_connection_refused", "x509:")):
         problems.append({
             "code": "LOG_NETWORK_ERROR",
             "severity": "warn",
-            "title": "Сетевые или SSL/прокси-ошибки в логах Antigravity",
-            "hint": "В логах зафиксированы разрывы DNS/SSL/соединения. Проверьте VPN, системный прокси или DNS.",
+            "title": "Сетевые или DNS/SSL-ошибки в логах Antigravity",
+            "hint": "В логах зафиксированы сбои DNS/SSL/соединения. Проверьте файл hosts, системный DNS (1.1.1.1 / 8.8.8.8) или VPN.",
         })
 
     for st in ag2_stages + ide_stages:
@@ -1026,10 +1079,12 @@ def analyze_antigravity_launch(roots=None, targets=None, check_network=True):
         _parse_ag2_stages(ag2_session, ag2_ls_raw) if (ag2_session or ag2_ls_raw) else ([], [], [])
     )
 
-    ide_auth = _read_tail_lines(sources["ide_auth"], max_lines=150) if sources["ide_auth"] else []
-    ide_cc = _read_tail_lines(sources["ide_cloudcode"], max_lines=150) if sources["ide_cloudcode"] else []
-    ide_main = _read_tail_lines(sources["ide_main"], max_lines=120) if sources["ide_main"] else []
-    ide_net = _read_tail_lines(sources["ide_network"], max_lines=80) if sources["ide_network"] else []
+    ide_target = next((t for t in targets if t.get("id") == "ide"), None)
+    ide_installed = True if ide_target is None else bool(ide_target.get("found"))
+    ide_auth = _read_tail_lines(sources["ide_auth"], max_lines=150) if (ide_installed and sources["ide_auth"]) else []
+    ide_cc = _read_tail_lines(sources["ide_cloudcode"], max_lines=150) if (ide_installed and sources["ide_cloudcode"]) else []
+    ide_main = _read_tail_lines(sources["ide_main"], max_lines=120) if (ide_installed and sources["ide_main"]) else []
+    ide_net = _read_tail_lines(sources["ide_network"], max_lines=80) if (ide_installed and sources["ide_network"]) else []
     has_ide_logs = bool(ide_auth or ide_cc or ide_main)
     ide_stages, ide_errors = _parse_ide_stages(ide_auth, ide_cc, ide_main, ide_net) if has_ide_logs else ([], [])
 
@@ -1404,7 +1459,27 @@ def classify_live_log_line(source_name, raw_line):
         return None
 
     ln = body if sev else cleaned
+    if _is_benign_main_noise(ln):
+        return None
     low = ln.lower()
+
+    # 0.5 Точная классификация строк [auth-status] (DNS vs HTTP 403 vs регион vs до входа)
+    if "[auth-status]" in low:
+        auth_cls = _classify_auth_status_line(low)
+        if auth_cls == "ok_access":
+            return {"kind": "stage", "source": source_name, "title": "Доступ подтверждён (get_auth_status valid=true)", "line": ln[:240]}
+        if auth_cls == "ok_token":
+            return {"kind": "stage", "source": source_name, "title": "Токен авторизации подтверждён (has_token=true)", "line": ln[:240]}
+        if auth_cls == "unauthenticated":
+            return {"kind": "stage", "source": source_name, "title": "Ожидание входа (не авторизован)", "line": ln[:240]}
+        if auth_cls == "dns":
+            return {"kind": "error", "source": source_name, "title": "Ошибка DNS / сети при проверке доступа", "line": ln[:240]}
+        if auth_cls == "http_403":
+            return {"kind": "error", "source": source_name, "title": "Отказ Google API (HTTP 403 — IP/VPN/DNS-прокси)", "line": ln[:240]}
+        if auth_cls == "eligibility":
+            return {"kind": "error", "source": source_name, "title": "Отказ по региону / eligibility", "line": ln[:240]}
+        if auth_cls == "auth_error":
+            return {"kind": "error", "source": source_name, "title": "Ошибка авторизации / лицензии", "line": ln[:240]}
 
     # 1. Критические ошибки региона / eligibility / лицензии / авторизации (проверяем ПЕРВЫМИ!)
     if any(k in low for k in _ELIGIBILITY_ERROR_MARKERS):
@@ -1568,6 +1643,25 @@ def watch_antigravity_session(
                     ev = classify_live_log_line(label, raw_line)
                     if not ev:
                         continue
+
+                    # Во время плановой горячей замены language_server не считаем собственный перезапуск аварией
+                    if ev["kind"] == "error" and is_hotswap_window(grace_sec=8.0):
+                        low_ev = ev["line"].lower()
+                        if "language server crashed" in low_ev or "exited with code" in low_ev:
+                            ev = {
+                                "kind": "stage",
+                                "source": label,
+                                "title": "Перезапуск language_server после горячей замены",
+                                "line": ev["line"],
+                            }
+                        elif "reason=ineligible" in low_ev:
+                            # Короткий отказ необработанного процесса прямо в момент авто-восстановления Guard
+                            ev = {
+                                "kind": "update",
+                                "source": label,
+                                "title": "Временный отказ до завершения горячей замены",
+                                "line": ev["line"],
+                            }
 
                     now = time.time()
                     # Сброс флага авто-отчёта и отслеживание смены версии при новом запуске Antigravity

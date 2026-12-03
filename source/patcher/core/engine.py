@@ -88,6 +88,30 @@ def get_state_dir():
     return d
 
 
+def mark_hotswap_restart():
+    """Ставит короткую метку времени плановой горячей замены language_server, чтобы монитор не считал её сбоем."""
+    try:
+        p = os.path.join(get_state_dir(), "hotswap.ts")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(f"{time.time():.3f}")
+        fix_posix_permissions(p)
+    except OSError:
+        pass
+
+
+def is_hotswap_window(grace_sec=8.0):
+    """Возвращает True, если в последние grace_sec секунд выполнялась плановая горячая замена language_server."""
+    try:
+        p = os.path.join(get_state_dir(), "hotswap.ts")
+        if not os.path.isfile(p):
+            return False
+        with open(p, "r", encoding="utf-8") as f:
+            ts = float((f.read() or "0").strip())
+        return (time.time() - ts) <= float(grace_sec)
+    except Exception:
+        return False
+
+
 def _config_path():
     return os.path.join(get_state_dir(), "config.json")
 
@@ -571,6 +595,7 @@ def _patch_manager_core(path, force=False, auto_close=False):
                     _backup_if_needed(path, MGR_BAK_EXT)
                 old_swap = _swap_locked_windows_binary(path, [(off, matched_gate)])
                 hot_swapped = True
+                mark_hotswap_restart()
                 terminate_processes(["language_server"])
                 time.sleep(0.8)
                 try:
@@ -1245,8 +1270,85 @@ def launch_target_app(target_id, target_path="", skip_if_running=True):
         return {"ok": False, "launched": False, "path": app_path, "message": f"Не удалось запустить приложение: {e}"}
 
 
+_GOOGLE_IP_PREFIXES = (
+    "142.250.", "142.251.", "172.217.", "172.253.",
+    "216.58.", "74.125.", "64.233.", "209.85.", "108.177.",
+    "2607:f8b0:", "2a00:1450:", "2800:3f0:",
+)
+
+
+def _is_likely_google_ip(ip):
+    """Проверяет, принадлежит ли IP-адрес известным диапазонам Google API."""
+    s = (ip or "").strip().lower()
+    return any(s.startswith(p) for p in _GOOGLE_IP_PREFIXES)
+
+
+def _inspect_hosts_file_overrides(hosts_path=None):
+    """Ищет активные (незакомментированные) записи для хостов Antigravity/Google API в файле hosts."""
+    if hosts_path is None:
+        if os.name == "nt":
+            sysroot = os.environ.get("SystemRoot") or r"C:\Windows"
+            hosts_path = os.path.join(sysroot, "System32", "drivers", "etc", "hosts")
+        else:
+            hosts_path = "/etc/hosts"
+    if not hosts_path or not os.path.isfile(hosts_path):
+        return []
+    needles = ("cloudcode-pa.googleapis.com", "generativelanguage.googleapis.com", "antigravity.google")
+    found = []
+    try:
+        with open(hosts_path, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = raw.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                low = line.lower()
+                if any(n in low for n in needles):
+                    found.append(" ".join(line.split()))
+    except OSError:
+        pass
+    return found[:10]
+
+
+def _get_system_dns_servers():
+    """Возвращает список текущих системных DNS-серверов (только IP, анонимно)."""
+    servers = []
+    seen = set()
+    try:
+        if os.name == "nt":
+            r = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-Command",
+                    "(Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue "
+                    "| Where-Object { $_.ServerAddresses } | Select-Object -ExpandProperty ServerAddresses) -join ','",
+                ],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=4,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            )
+            if r.returncode == 0 and r.stdout:
+                for tok in r.stdout.strip().split(","):
+                    ip = tok.strip()
+                    if ip and ip not in seen:
+                        seen.add(ip)
+                        servers.append(ip)
+        elif os.path.isfile("/etc/resolv.conf"):
+            with open("/etc/resolv.conf", "r", encoding="utf-8", errors="replace") as f:
+                for raw in f:
+                    ln = raw.split("#", 1)[0].strip()
+                    if ln.lower().startswith("nameserver "):
+                        ip = ln.split()[1].strip()
+                        if ip and ip not in seen:
+                            seen.add(ip)
+                            servers.append(ip)
+    except Exception:
+        pass
+    return servers[:6]
+
+
 def check_network_diagnostics(timeout=3.5):
-    """Быстрая диагностика DNS и TCP:443 для хостов Google Antigravity (cloudcode-pa)."""
+    """Быстрая диагностика DNS, файла hosts и TCP:443 для хостов Google Antigravity (cloudcode-pa)."""
     hosts = [
         "cloudcode-pa.googleapis.com",
         "daily-cloudcode-pa.googleapis.com",
@@ -1255,6 +1357,7 @@ def check_network_diagnostics(timeout=3.5):
     dns_failed = []
     tcp_failed = []
     details = []
+    resolved = {}
 
     for host in hosts:
         try:
@@ -1269,26 +1372,58 @@ def check_network_diagnostics(timeout=3.5):
             details.append(f"{host}: ошибка резолва ({e})")
             continue
 
+        resolved[host] = ip
+        proxy_tag = " [сторонний прокси-DNS / hosts]" if (ip and not _is_likely_google_ip(ip)) else ""
         try:
             with socket.create_connection((host, 443), timeout=timeout):
-                details.append(f"{host} ({ip}): OK")
+                details.append(f"{host} ({ip}){proxy_tag}: OK")
         except Exception as e:
             tcp_failed.append(host)
-            details.append(f"{host} ({ip}): нет соединения по TCP:443 ({e})")
+            details.append(f"{host} ({ip}){proxy_tag}: нет соединения по TCP:443 ({e})")
+
+    hosts_overrides = _inspect_hosts_file_overrides()
+    dns_servers = _get_system_dns_servers()
+    if dns_servers:
+        details.append(f"Системные DNS: {', '.join(dns_servers)}")
+    if hosts_overrides:
+        details.append(f"Записи в hosts: {'; '.join(hosts_overrides)}")
+
+    cc_ip = resolved.get("cloudcode-pa.googleapis.com", "")
+    suspected_proxy_dns = bool(
+        cc_ip
+        and not _is_likely_google_ip(cc_ip)
+        and "daily-cloudcode-pa.googleapis.com" in dns_failed
+    )
 
     if dns_failed:
+        if suspected_proxy_dns:
+            msg = (
+                f"Сторонний DNS-прокси/hosts подменяет cloudcode-pa.googleapis.com ({cc_ip}), "
+                "но не резолвит daily-cloudcode-pa.googleapis.com (no such host — нужен Antigravity 2.0). "
+                "Уберите проблемный DNS/запись в hosts или смените DNS на 1.1.1.1 / 8.8.8.8 и выполните ipconfig /flushdns."
+            )
+        else:
+            msg = (
+                f"Ошибка DNS (no such host) для {', '.join(dns_failed)}. "
+                "Проверьте VPN, файл hosts или смените DNS (1.1.1.1 / 8.8.8.8)."
+            )
         return {
             "ok": False,
             "details": details,
-            "message": (
-                f"Ошибка DNS (no such host) для {', '.join(dns_failed)}. "
-                "Проверьте VPN или смените DNS (1.1.1.1 / 8.8.8.8 / Xbox DNS / dns.malw.link)."
-            ),
+            "resolved": resolved,
+            "dns_servers": dns_servers,
+            "hosts_overrides": hosts_overrides,
+            "suspected_proxy_dns": suspected_proxy_dns,
+            "message": msg,
         }
     if tcp_failed:
         return {
             "ok": False,
             "details": details,
+            "resolved": resolved,
+            "dns_servers": dns_servers,
+            "hosts_overrides": hosts_overrides,
+            "suspected_proxy_dns": False,
             "message": (
                 f"Нет TCP-соединения с {', '.join(tcp_failed)} (порт 443). "
                 "Проверьте VPN / прокси или перезапустите Antigravity."
@@ -1297,5 +1432,9 @@ def check_network_diagnostics(timeout=3.5):
     return {
         "ok": True,
         "details": details,
+        "resolved": resolved,
+        "dns_servers": dns_servers,
+        "hosts_overrides": hosts_overrides,
+        "suspected_proxy_dns": False,
         "message": "Сеть и DNS в порядке: все серверы Google Antigravity доступны.",
     }
