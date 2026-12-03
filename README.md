@@ -2,7 +2,9 @@
 
 **Русский** | [English](README.en.md)
 
-Открывает доступ к **Google Antigravity** (2.0, IDE, CLI и VS Code) в любом регионе без VPN — в один клик и без слёта после обновлений.
+Снимает клиентскую проверку региона и экран *«Sorry, this account is ineligible»* в **Google Antigravity** (2.0, IDE, CLI и VS Code) — в один клик и без слёта после обновлений.
+
+> **Важно про VPN / DNS:** DePatch убирает **локальную проверку аккаунта/региона** в самом приложении (которая блокирует вход даже с включённым VPN). Для самих запросов моделей к серверам Google API из неподдерживаемых стран по-прежнему нужен **VPN или рабочий DNS-прокси** — иначе сервер Google вернёт `HTTP 400: User location is not supported for the API use`.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/Ivan0967pro/DePatch/build-python.yml?branch=main&style=flat-square&label=CI)](https://github.com/Ivan0967pro/DePatch/actions/workflows/build-python.yml)
 [![Release](https://img.shields.io/github/v/release/Ivan0967pro/DePatch?style=flat-square&color=2f6feb&label=Release)](https://github.com/Ivan0967pro/DePatch/releases/latest)

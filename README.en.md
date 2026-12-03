@@ -2,7 +2,9 @@
 
 [Русский](README.md) | **English**
 
-Unlocks regional access for **Google Antigravity** (2.0, IDE, CLI, and VS Code) without a VPN — one click, reversible backups, and automatic update protection.
+Removes client-side regional/eligibility blocks (*"Sorry, this account is ineligible"*) in **Google Antigravity** (2.0, IDE, CLI, and VS Code) — one click, reversible backups, and automatic update protection.
+
+> **Note about VPN / DNS:** DePatch removes the **client-side eligibility check** inside the app (which blocks sign-in even when a VPN is active). Server-side API requests from unsupported regions still require a **VPN or working DNS proxy**, otherwise Google servers return `HTTP 400: User location is not supported for the API use`.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/Ivan0967pro/DePatch/build-python.yml?branch=main&style=flat-square&label=CI)](https://github.com/Ivan0967pro/DePatch/actions/workflows/build-python.yml)
 [![Release](https://img.shields.io/github/v/release/Ivan0967pro/DePatch?style=flat-square&color=2f6feb&label=Release)](https://github.com/Ivan0967pro/DePatch/releases/latest)
