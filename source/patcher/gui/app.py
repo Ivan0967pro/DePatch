@@ -238,7 +238,7 @@ def _ui_fonts():
     }
 
 
-def run_gui(skip_update_check=False):
+def run_gui(skip_update_check=False, _test_hook=None):
     """Запускает нативное десктопное окно DePatch (без браузера)."""
     _enable_windows_dpi_awareness()
 
@@ -433,7 +433,8 @@ def run_gui(skip_update_check=False):
 
             self._build_ui()
             self.root.protocol("WM_DELETE_WINDOW", self._on_close)
-            self.root.after(40, self._startup_init)
+            if _test_hook is None:
+                self.root.after(40, self._startup_init)
 
         def _build_ui(self):
             # ── Шапка ───────────────────────────────────────────────────────
@@ -531,8 +532,8 @@ def run_gui(skip_update_check=False):
             link_gh.bind("<Leave>", lambda _e: link_gh.configure(fg=THEME["text_sec"]))
 
             # ── Панель общих действий ───────────────────────────────────────
-            toolbar = tk.Frame(self.root, bg=THEME["bg"], padx=20, pady=(10, 4))
-            toolbar.pack(fill="x")
+            toolbar = tk.Frame(self.root, bg=THEME["bg"], padx=20)
+            toolbar.pack(fill="x", pady=(10, 4))
 
             self._btn_patch_all = FlatButton(
                 toolbar, "Применить ко всем", command=self._on_patch_all, variant="primary", padx=14, pady=5
@@ -546,8 +547,8 @@ def run_gui(skip_update_check=False):
             self._btn_refresh.pack(side="left", padx=(8, 0))
             self._all_buttons.append(self._btn_refresh)
 
-            opts_row = tk.Frame(self.root, bg=THEME["bg"], padx=20, pady=(2, 6))
-            opts_row.pack(fill="x")
+            opts_row = tk.Frame(self.root, bg=THEME["bg"], padx=20)
+            opts_row.pack(fill="x", pady=(2, 6))
 
             self._chk_autolaunch = FlatCheckbox(
                 opts_row,
@@ -1592,4 +1593,12 @@ def run_gui(skip_update_check=False):
             self.root.mainloop()
 
     app = DePatchWindow()
+    if _test_hook is not None:
+        app.root.withdraw()
+        try:
+            app.root.update_idletasks()
+            _test_hook(app)
+        finally:
+            app._on_close()
+        return
     app.run()

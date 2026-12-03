@@ -33,7 +33,7 @@ class DummyGate:
 class TestConstantsAndAtomic(unittest.TestCase):
     def test_versions(self):
         self.assertEqual(constants.APP_NAME, "DePatch")
-        self.assertEqual(constants.VERSION, "2.5.0")
+        self.assertEqual(constants.VERSION, "2.5.1")
         self.assertEqual(constants.MIN_AG_VERSION, "2.5.5")
         self.assertEqual(constants.MIN_ANTIGRAVITY_VERSION, "2.15.0")
 
@@ -845,6 +845,60 @@ class TestV250Features(unittest.TestCase):
             self.assertTrue(any("v2.37.0 → v2.38.0" in str(c) for c in mock_log.call_args_list))
             self.assertTrue(any("v2.37.0 → v2.38.0" in str(c) for c in mock_trace.call_args_list))
             mock_save.assert_called_once()
+
+    def test_gui_window_builds_and_renders_cards_without_tcl_error(self):
+        if not gui_app.has_gui_support():
+            self.skipTest("No GUI display available in headless test environment")
+
+        checked = {}
+
+        def _verify(win):
+            fake_state = {
+                "targets": [
+                    {
+                        "id": "manager",
+                        "priority": 1,
+                        "featured": True,
+                        "name": "Antigravity 2.0",
+                        "path": r"C:\Users\User\AppData\Local\Programs\antigravity\resources\bin\language_server.exe",
+                        "found": True,
+                        "status": "unpatched",
+                        "version": "2.37.0",
+                        "size_human": "205.2 MB",
+                        "has_backup": True,
+                    },
+                    {
+                        "id": "ide",
+                        "priority": 2,
+                        "featured": False,
+                        "name": "Antigravity IDE",
+                        "path": r"C:\Users\User\AppData\Local\Programs\Antigravity IDE\resources\app\out\main.js",
+                        "found": True,
+                        "status": "unpatched",
+                        "version": "2.8.0",
+                        "size_human": "12.3 MB",
+                        "has_backup": True,
+                    },
+                ],
+                "guard": {"enabled": True, "method": "test"},
+                "protected": ["manager"],
+                "logs": ["[2026-12-03 06:00:00] test ok"],
+                "custom_paths": {},
+                "update": ("update_available", "v2.6.0", "https://example.com/v2.6.0"),
+            }
+            win._render_state(fake_state)
+            win._set_busy(True, "Обработка Antigravity 2.0...", active_targets={"manager"}, action_label="Обработка")
+            win.root.update_idletasks()
+            checked["targets_rendered"] = sorted(win._target_widgets.keys())
+            checked["active_targets"] = set(win._active_targets)
+            checked["upd_btn_text"] = win._upd_btn._label.cget("text")
+            win._set_busy(False)
+            win.root.update_idletasks()
+
+        gui_app.run_gui(skip_update_check=True, _test_hook=_verify)
+        self.assertEqual(checked["targets_rendered"], ["ide", "manager"])
+        self.assertEqual(checked["active_targets"], {"manager"})
+        self.assertEqual(checked["upd_btn_text"], "Обновить")
 
 
 if __name__ == "__main__":

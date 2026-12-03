@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+## [2.5.1] - 2026-12-03
+
+### Fixed
+- **Исправлен сбой запуска окна GUI (`bad screen distance "10 4"`):** кортежи вертикальных отступов `pady=(...)` перенесены из конструктора `tk.Frame` в `.pack(fill="x", pady=(...))`.
+- Добавлен автоматический UI-тест построения полного окна `DePatchWindow`, рендеринга карточек, покомпонентной загрузки и баннера обновлений.
+
 ## [2.5.0] - 2026-12-03
 
 ### Added
@@ -112,7 +118,8 @@
 ### Added
 - Кроссплатформенные лаунчеры (`run_windows.bat`, `run_ubuntu.sh`, `run_linux.sh`, `run_macos.command`), набор юнит-тестов и GitHub Actions CI/CD для Windows, Linux и macOS.
 
-[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v2.5.0...HEAD
+[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v2.5.1...HEAD
+[2.5.1]: https://github.com/Ivan0967pro/DePatch/compare/v2.5.0...v2.5.1
 [2.5.0]: https://github.com/Ivan0967pro/DePatch/compare/v2.4.1...v2.5.0
 [2.4.1]: https://github.com/Ivan0967pro/DePatch/compare/v2.4.0...v2.4.1
 [2.4.0]: https://github.com/Ivan0967pro/DePatch/compare/v2.3.1...v2.4.0
