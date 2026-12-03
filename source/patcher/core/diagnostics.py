@@ -705,6 +705,7 @@ def _count_recent_crashes(crashes_dir, max_age_sec=86400):
 _ELIGIBILITY_ERROR_MARKERS = (
     "this account is not eligible",
     "location_not_eligible",
+    "unsupported_location",
     "ccpa_ineligible",
     "account_state_invalid",
     "user location is not supported",
@@ -712,6 +713,7 @@ _ELIGIBILITY_ERROR_MARKERS = (
     "ineligible_reason",
     "reason=ineligible",
     "not eligible for antigravity",
+    "not eligible for gemini code assist",
 )
 
 _AUTH_ERROR_MARKERS = (

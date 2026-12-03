@@ -5,6 +5,13 @@
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-04
+
+### Fixed
+- **Добавлен второй гейт обхода `OnboardUser` в Antigravity 2.0 (`ONBOARD_GATE_X64`):** исправлена ошибка первичного входа *«There was an unexpected issue setting up your account / Your current account is not eligible for Gemini Code Assist for individuals»* (`PERMISSION_DENIED · UNSUPPORTED_LOCATION`). Раньше при ошибке `OnboardUser` функция `PersonalAuthValidator.Validate` перепрыгивала проверку `hasValidAuth=true` и сбрасывала OAuth-токен; теперь ошибка `OnboardUser` пропускается (`jne -> nop; nop`), сохраняется токен и переход идёт сразу к `GetUserStatus`.
+- **Сохранность чистого бэкапа `.agybak` при обновлении с 1 гейта на 2:** повторная обработка уже затронутого бинаря больше не перезаписывает исходную чистую резервную копию `.agybak`.
+- В умной диагностике добавлено распознавание `UNSUPPORTED_LOCATION` и `not eligible for Gemini Code Assist`.
+
 ## [1.0.0] - 2026-12-03
 
 Первый стабильный публичный релиз **DePatch v1.0.0** (объединяет всю функциональность ветки `2.x` с оптимизацией скорости, фоновой работой 24/7 и полным деинсталлятором).
@@ -159,7 +166,8 @@
 ### Added
 - Кроссплатформенные лаунчеры (`run_windows.bat`, `run_ubuntu.sh`, `run_linux.sh`, `run_macos.command`), набор юнит-тестов и GitHub Actions CI/CD для Windows, Linux и macOS.
 
-[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/Ivan0967pro/DePatch/releases/tag/v1.0.0
 [2.6.1]: https://github.com/Ivan0967pro/DePatch/compare/v2.6.0...v2.6.1
 [2.6.0]: https://github.com/Ivan0967pro/DePatch/compare/v2.5.2...v2.6.0

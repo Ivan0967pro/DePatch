@@ -144,6 +144,33 @@ MANAGER_GATE = MultiGate(
     desc="hasValidAuth=true",
 )
 
+# Gate 2 (x64): ValidateAndOnboardAccount — пропускает ошибку OnboardUser("free-tier")
+# (PERMISSION_DENIED / UNSUPPORTED_LOCATION при первичном входе с аккаунта неподдерживаемого региона),
+# чтобы управление не перепрыгивало hasValidAuth=true и OAuth-токен сохранялся.
+#   mov esi,9 ; xor r8d,r8d ; xor r9d,r9d ; call OnboardUser ; test rbx,rbx ; jne err ; mov rax,[rsp+...]
+#   -> заменяем 2-байтный `jne` (75 xx) на `nop; nop` (90 90).
+ONBOARD_GATE_X64 = Gate(
+    rb"\xbe\x09\x00\x00\x00\x45\x31\xc0\x45\x31\xc9\xe8....\x48\x85\xdb\x75.\x48\x8b[\x44\x84]\x24",
+    rb"\xbe\x09\x00\x00\x00\x45\x31\xc0\x45\x31\xc9\xe8....\x48\x85\xdb\x90\x90\x48\x8b[\x44\x84]\x24",
+    b"\x90\x90",
+    offset=19,
+    desc="onboardUser bypass (x64)",
+)
+
+
+def resolve_manager_gates(data):
+    """Находит обязательный гейт hasValidAuth и (если присутствует в сборке) гейт обхода ошибки OnboardUser.
+    Возвращает (overall_kind, primary_kind, matches), где matches = [(kind, off, gate), ...]."""
+    p_kind, p_off, p_gate = MANAGER_GATE.resolve(data)
+    matches = [(p_kind, p_off, p_gate)]
+    try:
+        o_kind, o_off, o_gate = ONBOARD_GATE_X64.resolve(data)
+        matches.append((o_kind, o_off, o_gate))
+    except LookupError:
+        pass
+    overall = "patched" if all(k == "patched" for k, _, _ in matches) else "unpatched"
+    return overall, p_kind, matches
+
 
 from patcher.manager.discovery import (
     find_asar_relative_to_manager,
@@ -207,8 +234,8 @@ def get_status(path):
     try:
         with _mapped(path) as d:
             try:
-                state, off, g = MANAGER_GATE.resolve(d)
-                return (state, g)
+                overall, _p_kind, matches = resolve_manager_gates(d)
+                return (overall, matches[0][2])
             except LookupError:
                 return ("unknown", None)
     except OSError:
@@ -283,8 +310,8 @@ def do_patch_manager(path):
     print()
 
     write_success = False
-    off = 0
-    matched_gate = None
+    patches_to_write = []
+    matched_desc = ""
     for attempt in range(2):
         if is_locked(path):
             if attempt == 0:
@@ -297,25 +324,31 @@ def do_patch_manager(path):
             err("Файл заблокирован — сначала закройте приложение.")
             return
 
-        matched_gate = None
+        patches_to_write = []
+        primary_kind = "unpatched"
         try:
             with _mapped(path) as d:
                 try:
-                    kind, off, matched_gate = MANAGER_GATE.resolve(d)
+                    overall, primary_kind, matches = resolve_manager_gates(d)
                 except LookupError as e:
                     err(f"{e}")
                     handle_patch_failure()
                     return
-                if kind == "patched":
+                if overall == "patched":
                     hint("Antigravity 2.0 уже пропатчен.")
                     if not confirm_with_captcha("Применить патч повторно?"):
                         return
+                    patches_to_write = [(o, g) for _k, o, g in matches]
+                else:
+                    patches_to_write = [(o, g) for k, o, g in matches if k == "unpatched"]
+                matched_desc = " + ".join(f"{g.desc} @ 0x{o:x}" for o, g in patches_to_write)
         except OSError as e:
             err(f"Ошибка чтения: {e}")
             return
 
         try:
-            _make_backup(path)
+            if primary_kind == "unpatched" or not os.path.exists(path + BAK_EXT):
+                _make_backup(path)
         except (PermissionError, OSError) as e:
             err(f"Ошибка создания бэкапа: {e}")
             if sys.platform == "darwin":
@@ -331,17 +364,19 @@ def do_patch_manager(path):
         try:
             if os.name == "nt":
                 file_len = os.path.getsize(path)
-                if off < 0 or off + len(matched_gate.fix) > file_len:
-                    raise ValueError(f"Смещение за пределами файла: 0x{off:x}")
+                for p_off, p_gate in patches_to_write:
+                    if p_off < 0 or p_off + len(p_gate.fix) > file_len:
+                        raise ValueError(f"Смещение за пределами файла: 0x{p_off:x}")
                 with open(path, "r+b") as f:
-                    f.seek(off)
-                    f.write(matched_gate.fix)
+                    for p_off, p_gate in patches_to_write:
+                        f.seek(p_off)
+                        f.write(p_gate.fix)
                     f.flush()
                     os.fsync(f.fileno())
             else:
                 with open(path, "rb") as f:
                     bdata = bytearray(f.read())
-                bdata = apply_patches_to_data(bdata, [(off, matched_gate)])
+                bdata = apply_patches_to_data(bdata, patches_to_write)
                 if sys.platform == "darwin":
                     ensure_macos_writable(path)
                 atomic_replace_posix(path, bytes(bdata))
@@ -389,11 +424,11 @@ def do_patch_manager(path):
     resign_macos_bundle(path)
     resign_macos_binary(path)
     print()
-    step("Патч бинаря Antigravity 2.0", True, matched_gate.desc)
+    step("Патч бинаря Antigravity 2.0", True, matched_desc)
     print()
     panel_rows = [
         ("Цель", os.path.basename(path)),
-        ("Сигнатура", f"{matched_gate.desc} @ 0x{off:x}"),
+        ("Сигнатура", matched_desc),
     ]
     if hash_before and hash_after:
         panel_rows.append(("До", f"{hash_before[:8]}...{hash_before[56:]}"))

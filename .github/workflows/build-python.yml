@@ -412,6 +412,7 @@ jobs:
             > **Про VPN / DNS:** DePatch убирает локальную проверку аккаунта/региона в приложении (которая мешает войти даже с VPN). Для запросов моделей к серверам Google API из неподдерживаемых регионов всё равно нужен VPN или рабочий DNS-прокси.
 
             ### Основные возможности
+            - **Двойная защита входа Antigravity 2.0 (`hasValidAuth` + `onboardUser`):** снимает и локальную проверку `Sorry, this account is ineligible`, и сбой первичной активации *«There was an unexpected issue setting up your account / Gemini Code Assist for individuals»* (`PERMISSION_DENIED · UNSUPPORTED_LOCATION`) — OAuth-токен больше не сбрасывается.
             - **Все компоненты Google Antigravity:** Antigravity 2.0 (`language_server`, x64/ARM64), Antigravity IDE, CLI (`agy`) и расширение VS Code (совместимо с Rudex).
             - **Фоновая работа 24/7 (даже при закрытом окне):** `Update Guard` отслеживает обновления каждые 3 секунды, восстанавливает доступ через горячую замену `language_server.exe` без закрытия Antigravity и параллельно ведёт **умные логи** в фоне (`guard.log` и `session_trace.log`).
             - **Безопасное исправление DNS / `hosts` в 1 клик:** автоматически выявляет `no such host` / сломанные прокси-DNS, аккуратно правит конфликтующие записи (с бэкапом, автооткатом при сбое и кнопкой **«Вернуть мой DNS»**) и перезапускает `language_server` для мгновенной загрузки моделей.

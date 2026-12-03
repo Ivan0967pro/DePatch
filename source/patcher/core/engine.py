@@ -31,6 +31,7 @@ from patcher.manager.discovery import (
 from patcher.manager.patcher import (
     BAK_EXT as MGR_BAK_EXT,
     MANAGER_GATE,
+    resolve_manager_gates,
     _mapped as _mgr_mapped,
     get_status as get_mgr_status,
     is_locked as is_mgr_locked,
@@ -607,7 +608,7 @@ def _patch_manager_core(path, force=False, auto_close=False, compute_hash=False)
     try:
         with _mgr_mapped(path) as d:
             try:
-                kind, off, matched_gate = MANAGER_GATE.resolve(d)
+                overall, primary_kind, matches = resolve_manager_gates(d)
             except LookupError as e:
                 return {
                     "ok": False,
@@ -618,15 +619,17 @@ def _patch_manager_core(path, force=False, auto_close=False, compute_hash=False)
     except OSError as e:
         return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка чтения: {e}"}
 
-    if kind == "patched" and not force:
+    all_desc = " + ".join(f"{g.desc} @ 0x{o:x}" for _k, o, g in matches)
+    if overall == "patched" and not force:
         return {
             "ok": True,
             "changed": False,
             "status": "patched",
-            "message": f"Antigravity 2.0 уже пропатчен ({matched_gate.desc} @ 0x{off:x}).",
-            "details": [f"{matched_gate.desc} @ 0x{off:x}"],
+            "message": f"Antigravity 2.0 уже пропатчен ({all_desc}).",
+            "details": [f"{g.desc} @ 0x{o:x}" for _k, o, g in matches],
         }
 
+    patches_to_write = [(o, g) for _k, o, g in matches] if force else [(o, g) for k, o, g in matches if k == "unpatched"]
     cleanup_stale_swap_files(path)
     hash_before = file_hash(path) if compute_hash else ""
     hot_swapped = False
@@ -636,9 +639,9 @@ def _patch_manager_core(path, force=False, auto_close=False, compute_hash=False)
             # На Windows занятый language_server.exe можно атомарно подменить через rename + мягкий перезапуск
             # только language_server (Electron [Auto-Restart] сам поднимет его обратно без закрытия окна!).
             try:
-                if kind == "unpatched":
+                if primary_kind == "unpatched" or not os.path.isfile(path + MGR_BAK_EXT):
                     _backup_if_needed(path, MGR_BAK_EXT)
-                old_swap = _swap_locked_windows_binary(path, [(off, matched_gate)])
+                old_swap = _swap_locked_windows_binary(path, patches_to_write)
                 hot_swapped = True
                 mark_hotswap_restart()
                 terminate_processes(["language_server"])
@@ -675,7 +678,7 @@ def _patch_manager_core(path, force=False, auto_close=False, compute_hash=False)
             try:
                 with _mgr_mapped(path) as d:
                     try:
-                        kind, off, matched_gate = MANAGER_GATE.resolve(d)
+                        overall, primary_kind, matches = resolve_manager_gates(d)
                     except LookupError as e:
                         return {
                             "ok": False,
@@ -686,23 +689,25 @@ def _patch_manager_core(path, force=False, auto_close=False, compute_hash=False)
             except OSError as e:
                 return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка чтения: {e}"}
 
-            if kind == "patched" and not force:
+            all_desc = " + ".join(f"{g.desc} @ 0x{o:x}" for _k, o, g in matches)
+            if overall == "patched" and not force:
                 return {
                     "ok": True,
                     "changed": False,
                     "status": "patched",
-                    "message": f"Antigravity 2.0 уже пропатчен ({matched_gate.desc} @ 0x{off:x}).",
-                    "details": [f"{matched_gate.desc} @ 0x{off:x}"],
+                    "message": f"Antigravity 2.0 уже пропатчен ({all_desc}).",
+                    "details": [f"{g.desc} @ 0x{o:x}" for _k, o, g in matches],
                 }
+            patches_to_write = [(o, g) for _k, o, g in matches] if force else [(o, g) for k, o, g in matches if k == "unpatched"]
 
         try:
-            if kind == "unpatched":
+            if primary_kind == "unpatched" or not os.path.isfile(path + MGR_BAK_EXT):
                 _backup_if_needed(path, MGR_BAK_EXT)
         except Exception as e:
             return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка создания бэкапа: {e}"}
 
         try:
-            _write_binary_patches(path, [(off, matched_gate)])
+            _write_binary_patches(path, patches_to_write)
             break
         except PermissionError as e:
             if attempt == 0:
@@ -712,7 +717,7 @@ def _patch_manager_core(path, force=False, auto_close=False, compute_hash=False)
                     continue
                 if os.name == "nt":
                     try:
-                        old_swap = _swap_locked_windows_binary(path, [(off, matched_gate)])
+                        old_swap = _swap_locked_windows_binary(path, patches_to_write)
                         hot_swapped = True
                         mark_hotswap_restart()
                         terminate_processes(["language_server"])
@@ -736,14 +741,15 @@ def _patch_manager_core(path, force=False, auto_close=False, compute_hash=False)
     resign_macos_binary(path)
     invalidate_scan_cache(path)
     hash_after = file_hash(path) if compute_hash else ""
+    applied_desc = " + ".join(f"{g.desc} @ 0x{o:x}" for o, g in patches_to_write)
     swap_note = ", горячая замена + перезапуск language_server" if hot_swapped else ""
     return {
         "ok": True,
         "changed": True,
         "hot_swapped": hot_swapped,
         "status": "patched",
-        "message": f"Antigravity 2.0 успешно пропатчен ({matched_gate.desc} @ 0x{off:x}{swap_note}).",
-        "details": [f"{matched_gate.desc} @ 0x{off:x}"],
+        "message": f"Antigravity 2.0 успешно пропатчен ({applied_desc}{swap_note}).",
+        "details": [f"{g.desc} @ 0x{o:x}" for o, g in patches_to_write],
         "hash_before": hash_before,
         "hash_after": hash_after,
     }

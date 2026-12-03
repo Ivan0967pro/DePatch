@@ -33,7 +33,7 @@ class DummyGate:
 class TestConstantsAndAtomic(unittest.TestCase):
     def test_versions(self):
         self.assertEqual(constants.APP_NAME, "DePatch")
-        self.assertEqual(constants.VERSION, "1.0.0")
+        self.assertEqual(constants.VERSION, "1.0.1")
         self.assertEqual(constants.MIN_AG_VERSION, "2.5.5")
         self.assertEqual(constants.MIN_ANTIGRAVITY_VERSION, "2.15.0")
 
@@ -1255,6 +1255,55 @@ class TestV250Features(unittest.TestCase):
             self.assertIn("Удаление", dlg_checked["title"])
             self.assertFalse(dlg_checked["restore_default"])
             self.assertTrue(dlg_checked["has_link"])
+
+    def test_v101_onboard_user_second_gate_and_clean_backup_preservation(self):
+        # Gate 1 (hasValidAuth x64) + Gate 2 (OnboardUser error bypass x64) in one binary
+        g1_orig = b"\x80\x78\x08\x00\x74\x41\x48\x8b\x54\x24\x70\x48\x89\x50\x60"
+        g2_orig = b"\xbe\x09\x00\x00\x00\x45\x31\xc0\x45\x31\xc9\xe8\x99\xb5\xb7\xff\x48\x85\xdb\x75\x68\x48\x8b\x84\x24"
+        blob = b"\x90" * 32 + g1_orig + b"\xcc" * 32 + g2_orig + b"\x90" * 32
+
+        overall, p_kind, matches = mgr_patcher.resolve_manager_gates(blob)
+        self.assertEqual(overall, "unpatched")
+        self.assertEqual(p_kind, "unpatched")
+        self.assertEqual(len(matches), 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_path = Path(tmp) / "language_server.exe"
+            bak_path = Path(tmp) / ("language_server.exe" + mgr_patcher.BAK_EXT)
+            bin_path.write_bytes(blob)
+
+            # Simulate upgrading from v1.0.0 (Gate 1 already patched, original clean backup exists)
+            bak_path.write_bytes(blob)
+            g1_patched = b"\xc6\x40\x08\x01\x90\x90\x48\x8b\x54\x24\x70\x48\x89\x50\x60"
+            partially_patched = b"\x90" * 32 + g1_patched + b"\xcc" * 32 + g2_orig + b"\x90" * 32
+            bin_path.write_bytes(partially_patched)
+
+            # get_status must report unpatched so Update Guard / GUI applies Gate 2 automatically
+            st, _ = mgr_patcher.get_status(str(bin_path))
+            self.assertEqual(st, "unpatched")
+
+            res = engine._patch_manager_core(str(bin_path), force=False, auto_close=False)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["changed"])
+            self.assertIn("onboardUser bypass", res["message"])
+
+            # After patching, both gates are patched and original clean backup was NOT overwritten!
+            st_after, _ = mgr_patcher.get_status(str(bin_path))
+            self.assertEqual(st_after, "patched")
+            self.assertEqual(bak_path.read_bytes(), blob)
+
+            # Idempotent repeat call does nothing
+            res2 = engine._patch_manager_core(str(bin_path), force=False, auto_close=False)
+            self.assertTrue(res2["ok"])
+            self.assertFalse(res2["changed"])
+
+        # Diagnostic classifier recognizes UNSUPPORTED_LOCATION on onboardUser
+        ev = diagnostics.classify_live_log_line(
+            "LS",
+            "E1204 01:13:46.000 1 a.go:1] API Error: Your current account is not eligible for Gemini Code Assist for individuals. Reason:UNSUPPORTED_LOCATION",
+        )
+        self.assertEqual(ev["kind"], "error")
+        self.assertIn("региону", ev["title"].lower())
 
 
 if __name__ == "__main__":
