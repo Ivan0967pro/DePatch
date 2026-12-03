@@ -1,0 +1,31 @@
+DePatch
+Copyright (C) 2026 Ivan0967pro and contributors
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+See the LICENSE file in this repository for the full GNU GPLv3 text.
+
+========================================================================
+Third-Party & Upstream Attributions
+========================================================================
+
+1. Open AG Patcher (AvenCores)
+   - Original open-source cross-platform codebase foundation (GPL-3.0).
+
+2. eligibility-antigravity-patcher (QNIX-Dev)
+   - Source: https://github.com/QNIX-Dev/eligibility-antigravity-patcher
+   - License: MIT License
+   - Upstream inspiration and open signature research base.
+
+3. packaging (PyPA)
+   - Source: https://github.com/pypa/packaging
+   - License: Apache-2.0 OR BSD-2-Clause
+   - Runtime optional/primary dependency for PEP 440 version comparison.
+
+4. PyInstaller
+   - Source: https://github.com/pyinstaller/pyinstaller
+   - License: GPL-2.0-or-later WITH Bootloader-exception
+   - Used as a build-time tool in CI/release scripts to produce standalone binaries.

@@ -41,6 +41,7 @@ try {
         --hidden-import=patcher.gui.app `
         --hidden-import=patcher.core.engine `
         --hidden-import=patcher.core.guard `
+        --hidden-import=patcher.core.diagnostics `
         --version-file=version.txt `
         main.py
 } finally {

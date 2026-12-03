@@ -1,0 +1,73 @@
+name: Сообщить об ошибке (Bug Report)
+description: Сообщить о сбое, ошибке интерфейса, автозапуска или скрипта установки
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо за отчёт! Перед созданием issue проверьте, актуальна ли ваша версия DePatch в разделе [Releases](https://github.com/Ivan0967pro/DePatch/releases/latest).
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Операционная система и архитектура
+      options:
+        - Windows 10 / 11 (x64)
+        - Windows 11 (ARM64)
+        - Ubuntu / Debian / Linux (x64)
+        - Ubuntu / Linux (ARM64)
+        - macOS (Apple Silicon / ARM64)
+        - macOS (Intel / x64)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Затронутый компонент
+      options:
+        - Antigravity 2.0 (language_server)
+        - Antigravity IDE (main.js)
+        - Antigravity CLI (agy)
+        - Расширение VS Code (google.google-antigravity)
+        - Update Guard (авто-защита)
+        - GUI / CLI интерфейс
+        - Скрипт 1-click установки / сборки
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Версия DePatch
+      description: Укажите вывод `depatch --version` или тег релиза.
+      placeholder: "v2.2.1"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Описание проблемы
+      description: Что пошло не так и какого поведения вы ожидали?
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Шаги воспроизведения
+      placeholder: |
+        1. Запустил DePatch ...
+        2. Нажал ...
+        3. Получил ошибку ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Логи и вывод диагностики
+      description: Приложите вывод `depatch --status --no-color` или последние строки `~/.depatch/guard.log` (удалив личные пути, если нужно).
+      render: text

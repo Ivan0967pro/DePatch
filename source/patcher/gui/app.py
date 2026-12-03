@@ -32,6 +32,11 @@ from patcher.core.guard import (
     read_guard_logs,
     append_guard_log,
 )
+from patcher.core.diagnostics import (
+    copy_to_clipboard,
+    export_diagnostic_report,
+    watch_antigravity_session,
+)
 
 # Сдержанная нейтральная палитра без неоновых градиентов и визуального шума
 THEME = {
@@ -377,8 +382,11 @@ def run_gui(skip_update_check=False):
             self._auto_close_var = tk.BooleanVar(value=True)
             self._target_widgets = {}
             self._all_buttons = []
+            self._watch_stop = None
+            self._watch_active = False
 
             self._build_ui()
+            self.root.protocol("WM_DELETE_WINDOW", self._on_close)
             self.root.after(40, self._startup_init)
 
         def _build_ui(self):
@@ -580,15 +588,26 @@ def run_gui(skip_update_check=False):
             self._btn_guard_toggle.pack(side="right")
             self._all_buttons.append(self._btn_guard_toggle)
 
-            # ── Компактный журнал ───────────────────────────────────────────
+            # ── Компактный журнал и умная диагностика ───────────────────────
             log_head = tk.Frame(body, bg=THEME["bg"])
             log_head.pack(fill="x", pady=(10, 4))
             tk.Label(
-                log_head, text="ЖУРНАЛ", bg=THEME["bg"], fg=THEME["text_muted"], font=fonts["section"]
+                log_head, text="ЖУРНАЛ И УМНЫЕ ЛОГИ", bg=THEME["bg"], fg=THEME["text_muted"], font=fonts["section"]
             ).pack(side="left")
-            tk.Label(
-                log_head, text="~/.depatch/guard.log", bg=THEME["bg"], fg=THEME["text_muted"], font=fonts["small"]
-            ).pack(side="right")
+
+            log_btns = tk.Frame(log_head, bg=THEME["bg"])
+            log_btns.pack(side="right")
+
+            self._btn_report = FlatButton(
+                log_btns, "Умный отчёт", command=self._on_export_report, variant="secondary", padx=9, pady=2
+            )
+            self._btn_report.pack(side="right", padx=(6, 0))
+            self._all_buttons.append(self._btn_report)
+
+            self._btn_watch = FlatButton(
+                log_btns, "Отследить вход", command=self._on_toggle_watch, variant="secondary", padx=9, pady=2
+            )
+            self._btn_watch.pack(side="right")
 
             log_border = tk.Frame(body, bg=THEME["border"], padx=1, pady=1)
             log_border.pack(fill="both", expand=True, pady=(0, 10))
@@ -611,6 +630,7 @@ def run_gui(skip_update_check=False):
                 state="disabled",
             )
             self._log_text.tag_configure("ok", foreground=THEME["ok"])
+            self._log_text.tag_configure("warn", foreground=THEME["warn"])
             self._log_text.tag_configure("err", foreground=THEME["err"])
             self._log_text.pack(side="left", fill="both", expand=True)
 
@@ -739,7 +759,11 @@ def run_gui(skip_update_check=False):
                 self._btn_guard_toggle.set_variant("primary")
 
             # Журнал
-            logs = state.get("logs") or []
+            self._render_logs(state.get("logs") or [])
+
+            self._render_update_banner(state.get("update"))
+
+        def _render_logs(self, logs):
             self._log_text.configure(state="normal")
             self._log_text.delete("1.0", "end")
             if not logs:
@@ -748,18 +772,18 @@ def run_gui(skip_update_check=False):
                 for ln in logs:
                     tag = None
                     low = ln.lower()
-                    if any(w in low for w in ("успешно", "восстановлен", "актуальны", "включена", "установлена")):
-                        tag = "ok"
-                    elif any(w in low for w in ("ошибка", "не удалось", "нет доступа", "заблокирован")):
+                    if any(w in low for w in ("ошибка", "не удалось", "нет доступа", "заблокирован", "сбой")):
                         tag = "err"
+                    elif any(w in low for w in ("предупреждени", "монитор", "диагностик")):
+                        tag = "warn"
+                    elif any(w in low for w in ("успешно", "восстановлен", "актуальны", "включена", "установлена", "в порядке")):
+                        tag = "ok"
                     if tag:
                         self._log_text.insert("end", ln + "\n", (tag,))
                     else:
                         self._log_text.insert("end", ln + "\n")
                 self._log_text.see("end")
             self._log_text.configure(state="disabled")
-
-            self._render_update_banner(state.get("update"))
 
         def _build_target_row(self, item, idx, custom_paths):
             tid = item["id"]
@@ -901,13 +925,24 @@ def run_gui(skip_update_check=False):
             def _work():
                 res = patch_target(tid, force=force, auto_close=auto_close)
                 append_guard_log(f"[{item['name']}] {res.get('message', '')}")
-                return res, self._collect_state()
+                auto_rep = None
+                if not res.get("ok"):
+                    auto_rep = export_diagnostic_report(
+                        trigger_reason=f"Ошибка обработки {item['name']}: {res.get('message', '')}",
+                        copy_clipboard=False,
+                    )
+                return res, self._collect_state(), auto_rep
 
             def _done(payload):
-                res, st = payload
+                res, st, auto_rep = payload
                 self._render_state(st)
-                col = THEME["ok"] if res.get("ok") else THEME["err"]
-                self._set_status(res.get("message", "Готово."), col)
+                if auto_rep is not None:
+                    copied = copy_to_clipboard(auto_rep["report_text"], tk_root=self.root)
+                    tail = " Отчёт скопирован в буфер (Ctrl+V)." if copied else f" Отчёт сохранён: {os.path.basename(auto_rep['report_path'])}"
+                    self._set_status(f"{res.get('message', 'Ошибка.')}{tail}", THEME["err"])
+                else:
+                    col = THEME["ok"] if res.get("ok") else THEME["err"]
+                    self._set_status(res.get("message", "Готово."), col)
 
             self._run_async(f"Обработка {item['name']}...", _work, _done)
 
@@ -940,13 +975,24 @@ def run_gui(skip_update_check=False):
             def _work():
                 res = patch_all(auto_close=auto_close)
                 append_guard_log(f"[Все компоненты] {res.get('message', '')}")
-                return res, self._collect_state()
+                auto_rep = None
+                if not res.get("ok"):
+                    auto_rep = export_diagnostic_report(
+                        trigger_reason=f"Ошибка пакетной обработки: {res.get('message', '')}",
+                        copy_clipboard=False,
+                    )
+                return res, self._collect_state(), auto_rep
 
             def _done(payload):
-                res, st = payload
+                res, st, auto_rep = payload
                 self._render_state(st)
-                col = THEME["ok"] if res.get("ok") else THEME["warn"]
-                self._set_status(res.get("message", "Готово."), col)
+                if auto_rep is not None:
+                    copied = copy_to_clipboard(auto_rep["report_text"], tk_root=self.root)
+                    tail = " Умный отчёт скопирован в буфер." if copied else ""
+                    self._set_status(f"{res.get('message', 'Есть ошибки.')}{tail}", THEME["warn"])
+                else:
+                    col = THEME["ok"] if res.get("ok") else THEME["warn"]
+                    self._set_status(res.get("message", "Готово."), col)
 
             self._run_async("Применение ко всем найденным компонентам...", _work, _done)
 
@@ -1041,14 +1087,115 @@ def run_gui(skip_update_check=False):
                 append_guard_log(f"[Сеть] {res['message']}")
                 for line in res.get("details", []):
                     append_guard_log(f"  · {line}")
-                return res, self._collect_state()
+                auto_rep = None
+                if not res.get("ok"):
+                    auto_rep = export_diagnostic_report(
+                        trigger_reason=f"Сбой диагностики сети: {res['message']}",
+                        copy_clipboard=False,
+                    )
+                return res, self._collect_state(), auto_rep
 
             def _done(payload):
-                res, st = payload
+                res, st, auto_rep = payload
                 self._render_state(st)
-                self._set_status(res["message"], THEME["ok"] if res["ok"] else THEME["err"])
+                if auto_rep is not None:
+                    copied = copy_to_clipboard(auto_rep["report_text"], tk_root=self.root)
+                    tail = " Отчёт скопирован в буфер (Ctrl+V)." if copied else ""
+                    self._set_status(f"{res['message']}{tail}", THEME["err"])
+                else:
+                    self._set_status(res["message"], THEME["ok"])
 
             self._run_async("Проверка DNS и подключения к серверам Google...", _work, _done)
+
+        def _on_export_report(self):
+            def _work():
+                rep = export_diagnostic_report(
+                    trigger_reason="Ручной запрос из GUI (Умный отчёт)",
+                    copy_clipboard=False,
+                )
+                return rep, self._collect_state()
+
+            def _done(payload):
+                rep, st = payload
+                self._render_state(st)
+                copied = copy_to_clipboard(rep["report_text"], tk_root=self.root)
+                sev = rep["analysis"]["severity"]
+                col = THEME["err"] if sev == "error" else (THEME["warn"] if sev == "warn" else THEME["ok"])
+                parts = []
+                if copied:
+                    parts.append("скопирован в буфер (Ctrl+V)")
+                if rep.get("saved") and rep.get("report_path"):
+                    parts.append(f"сохранён: {os.path.basename(rep['report_path'])}")
+                tail = " и ".join(parts) if parts else "готов"
+                self._set_status(f"{rep['analysis']['summary']} Отчёт {tail}.", col)
+
+            self._run_async("Сбор умной диагностики и логов входа Antigravity...", _work, _done)
+
+        def _on_toggle_watch(self):
+            if self._watch_active:
+                if self._watch_stop is not None:
+                    self._watch_stop.set()
+                self._watch_active = False
+                self._btn_watch.set_text("Отследить вход")
+                self._btn_watch.set_variant("secondary")
+                self._set_status("Мониторинг входа Antigravity остановлен.", THEME["text_sec"])
+                return
+
+            self._watch_stop = threading.Event()
+            self._watch_active = True
+            self._btn_watch.set_text("Стоп монитор")
+            self._btn_watch.set_variant("danger")
+            self._set_status(
+                "Отслеживаю запуск и вход Antigravity — запустите приложение. При ошибке отчёт скопируется сам.",
+                THEME["ok"],
+            )
+
+            def _on_event(ev):
+                def _ui():
+                    self._render_logs(read_guard_logs(limit=40))
+                    col = THEME["err"] if ev["kind"] == "error" else THEME["ok"]
+                    self._set_status(f"[{ev['source']}] {ev['title']}", col)
+
+                self.root.after(0, _ui)
+
+            def _on_error_report(rep, ev):
+                def _ui():
+                    copied = copy_to_clipboard(rep["report_text"], tk_root=self.root)
+                    self._render_logs(read_guard_logs(limit=40))
+                    tail = "скопирован в буфер (Ctrl+V)" if copied else "сохранён в ~/.depatch/reports/"
+                    self._set_status(
+                        f"Поймана проблема ({ev['source']}) — умный отчёт автоматически {tail}!",
+                        THEME["err"],
+                    )
+
+                self.root.after(0, _ui)
+
+            def _runner():
+                try:
+                    watch_antigravity_session(
+                        on_event=_on_event,
+                        on_error_report=_on_error_report,
+                        stop_event=self._watch_stop,
+                        poll_interval=0.8,
+                    )
+                finally:
+                    def _reset():
+                        self._watch_active = False
+                        self._btn_watch.set_text("Отследить вход")
+                        self._btn_watch.set_variant("secondary")
+                        self._render_logs(read_guard_logs(limit=40))
+
+                    try:
+                        self.root.after(0, _reset)
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_runner, daemon=True).start()
+
+        def _on_close(self):
+            if self._watch_stop is not None:
+                self._watch_stop.set()
+            self.root.destroy()
 
         def _on_check_updates(self):
             def _work():

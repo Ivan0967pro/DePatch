@@ -1,0 +1,82 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "depatch"
+version = "2.2.1"
+description = "Cross-platform native desktop & CLI utility for Google Antigravity 2.0, Antigravity IDE, CLI (agy) and Gemini VS Code extension with Update Guard"
+readme = "README.md"
+license = { text = "GPL-3.0-or-later" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Ivan0967pro" },
+]
+keywords = [
+    "depatch",
+    "antigravity",
+    "google-antigravity",
+    "gemini",
+    "desktop-gui",
+    "cross-platform",
+    "vscode",
+    "update-guard",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Environment :: MacOS X",
+    "Environment :: Win32 (MS Windows)",
+    "Environment :: X11 Applications",
+    "Intended Audience :: Developers",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+    "Natural Language :: Russian",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Build Tools",
+    "Topic :: Utilities",
+]
+dependencies = [
+    "packaging>=23.0",
+]
+
+[project.optional-dependencies]
+build = [
+    "pyinstaller>=6.0",
+]
+dev = [
+    "ruff>=0.4.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Ivan0967pro/DePatch"
+Repository = "https://github.com/Ivan0967pro/DePatch"
+Releases = "https://github.com/Ivan0967pro/DePatch/releases"
+Issues = "https://github.com/Ivan0967pro/DePatch/issues"
+Changelog = "https://github.com/Ivan0967pro/DePatch/blob/main/CHANGELOG.md"
+
+[project.scripts]
+depatch = "patcher.__main__:main"
+
+[tool.setuptools]
+package-dir = { "" = "source" }
+
+[tool.setuptools.packages.find]
+where = ["source"]
+include = ["patcher*"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+src = ["source", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
+ignore = ["E402", "E501"]

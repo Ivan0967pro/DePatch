@@ -39,6 +39,7 @@ cd "$SRC_DIR"
     --hidden-import=patcher.gui.app \
     --hidden-import=patcher.core.engine \
     --hidden-import=patcher.core.guard \
+    --hidden-import=patcher.core.diagnostics \
     --clean \
     main.py
 

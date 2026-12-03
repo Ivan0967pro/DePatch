@@ -19,7 +19,7 @@ from patcher.manager import discovery as mgr_discovery
 from patcher.manager import patcher as mgr_patcher
 from patcher.vscode import discovery as vs_discovery
 from patcher.vscode import patcher as vs_patcher
-from patcher.core import engine, guard
+from patcher.core import diagnostics, engine, guard
 from patcher.gui import app as gui_app
 
 
@@ -179,7 +179,7 @@ class TestEngineAndDesktopGUI(unittest.TestCase):
         self.assertTrue(callable(gui_app.run_gui))
         self.assertTrue(callable(gui_app.has_gui_support))
         self.assertTrue(gui_app._resource_path("icon.ico").endswith("icon.ico"))
-        short = gui_app._shorten_path(r"C:\Users\ivanp\AppData\Local\Programs\antigravity\resources\bin\language_server.exe", 50)
+        short = gui_app._shorten_path(r"C:\Users\User\AppData\Local\Programs\antigravity\resources\bin\language_server.exe", 50)
         self.assertLessEqual(len(short), 50)
         self.assertIn("...", short)
         self.assertTrue(short.endswith("language_server.exe"))
@@ -317,6 +317,232 @@ class TestUpdateGuardAndLocalization(unittest.TestCase):
             self.assertFalse(res["ok"])
             self.assertIn("DNS", res["message"])
             self.assertIn("cloudcode-pa.googleapis.com", res["message"])
+
+
+class TestOpenSourceMetadata(unittest.TestCase):
+    def test_required_oss_files_exist(self):
+        required = [
+            "LICENSE",
+            "NOTICE",
+            "README.md",
+            "README.en.md",
+            "CONTRIBUTING.md",
+            "CODE_OF_CONDUCT.md",
+            "SECURITY.md",
+            "CHANGELOG.md",
+            "pyproject.toml",
+            ".editorconfig",
+            "docs/ARCHITECTURE.md",
+            ".github/PULL_REQUEST_TEMPLATE.md",
+            ".github/dependabot.yml",
+            ".github/ISSUE_TEMPLATE/bug_report.yml",
+            ".github/ISSUE_TEMPLATE/new_signature.yml",
+            ".github/ISSUE_TEMPLATE/feature_request.yml",
+            ".github/ISSUE_TEMPLATE/config.yml",
+            "source/patcher/__main__.py",
+            "source/patcher/manager/__init__.py",
+        ]
+        for rel in required:
+            self.assertTrue((REPO_ROOT / rel).is_file(), f"Missing open-source file: {rel}")
+
+    def test_versions_stay_in_sync(self):
+        import re
+        version = constants.VERSION
+        pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn(f'version = "{version}"', pyproject_text)
+
+        ver_txt = (SRC_DIR / "version.txt").read_text(encoding="utf-8")
+        self.assertIn(f"StringStruct('FileVersion', '{version}')", ver_txt)
+        self.assertIn(f"StringStruct('ProductVersion', '{version}')", ver_txt)
+        parts = tuple(int(x) for x in version.split(".")) + (0,)
+        self.assertIn(f"filevers={parts}", ver_txt)
+
+        readme_ru = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        readme_en = (REPO_ROOT / "README.en.md").read_text(encoding="utf-8")
+        self.assertRegex(readme_ru, rf"# DePatch \(`v{re.escape(version)}`\)")
+        self.assertRegex(readme_en, rf"# DePatch \(`v{re.escape(version)}`\)")
+
+    def test_package_entrypoint_and_no_personal_paths(self):
+        import re
+        from patcher import __main__ as pkg_main
+        self.assertTrue(callable(pkg_main.main))
+        allowed_placeholders = {"user", "name", "username", "example", "yourname", "public", "default", "alice"}
+        pattern = re.compile(r"C:\\Users\\([A-Za-z0-9._-]+)\\", re.IGNORECASE)
+        for folder in (SRC_DIR, REPO_ROOT / "tests"):
+            for py_file in folder.rglob("*.py"):
+                text = py_file.read_text(encoding="utf-8")
+                for match in pattern.finditer(text):
+                    self.assertIn(
+                        match.group(1).lower(),
+                        allowed_placeholders,
+                        f"Personal user path leaked in {py_file}: {match.group(0)}",
+                    )
+
+
+class TestSmartDiagnostics(unittest.TestCase):
+    def test_sanitize_text_redacts_secrets_and_usernames(self):
+        raw = (
+            "User alice.dev@example.com opened C:\\Users\\SecretPerson\\AppData\\Antigravity "
+            "and /home/alice/logs and /Users/bob/Library "
+            "Authorization: Bearer ya29.a0AfH6SMB_secretToken123456 "
+            "URL https://127.0.0.1:5000/?token=abcdef123456&conversationId=9981e8a2-8e5b-4342-9eed-d50d75512b6d"
+        )
+        cleaned = diagnostics.sanitize_text(raw)
+        self.assertNotIn("alice.dev@example.com", cleaned)
+        self.assertNotIn("SecretPerson", cleaned)
+        self.assertNotIn("/home/alice/", cleaned)
+        self.assertNotIn("/Users/bob/", cleaned)
+        self.assertNotIn("ya29.a0AfH6SMB_secretToken123456", cleaned)
+        self.assertNotIn("abcdef123456", cleaned)
+        self.assertNotIn("9981e8a2-8e5b-4342-9eed-d50d75512b6d", cleaned)
+        self.assertIn("<EMAIL>", cleaned)
+        self.assertIn("<USER>", cleaned)
+        self.assertIn("<REDACTED>", cleaned)
+
+    def test_analyze_launch_stages_and_problem_detection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ag2_logs = root / "ag2" / "logs"
+            ide_sess = root / "ide" / "logs" / "20261203T050000"
+            gemini_dir = root / "gemini"
+            ag2_logs.mkdir(parents=True)
+            ide_sess.mkdir(parents=True)
+            (gemini_dir / "crashes").mkdir(parents=True)
+
+            (ag2_logs / "main.log").write_text(
+                "[2026-12-03 05:00:01.100] [info]  Starting app (v2.37.0) with dynamic port...\n"
+                "[2026-12-03 05:00:01.200] [info]  Spawning: C:\\Users\\Alice\\AppData\\language_server.exe\n"
+                "[2026-12-03 05:00:01.500] [info]  [Auto-Restart] Port changed! Reloading all windows with URL: https://127.0.0.1:58805/\n"
+                "[2026-12-03 05:00:01.700] [info]  [AuthBootstrap] Loading Hub window URL: https://127.0.0.1:58805/#t=SECRETTOKEN12345\n",
+                encoding="utf-8",
+            )
+            (ag2_logs / "language_server.log").write_text(
+                "2026-12-03 05:00:02 ERROR HTTP 400 User location is not supported for test@example.com\n",
+                encoding="utf-8",
+            )
+            (ide_sess / "main.log").write_text(
+                "2026-12-03 05:00:01.000 [info] [BrowserOnboardingClientServer] Browser onboarding server started on http://localhost:65274\n",
+                encoding="utf-8",
+            )
+            (ide_sess / "auth.log").write_text(
+                "2026-12-03 05:00:02.000 [info] [Auth] Auth state changed to: validatingLogin\n",
+                encoding="utf-8",
+            )
+            (ide_sess / "cloudcode.log").write_text(
+                "2026-12-03 05:00:03.000 [info] [CloudCode] POST v1internal:loadCodeAssist traceId: abc\n",
+                encoding="utf-8",
+            )
+
+            fake_targets = [
+                {"id": "manager", "name": "Antigravity 2.0", "found": True, "status": "unknown", "version": "2.37.0", "size_human": "205 MB", "has_backup": False, "path": r"C:\Users\Alice\language_server.exe"},
+            ]
+            roots = {"ag2": str(root / "ag2"), "ide": str(root / "ide"), "gemini": str(gemini_dir)}
+
+            with (
+                mock.patch.object(diagnostics, "get_autostart_status", return_value={"enabled": True, "method": "test"}),
+                mock.patch.object(diagnostics, "get_protected_targets", return_value=["manager"]),
+                mock.patch.object(diagnostics, "_list_running_antigravity_processes", return_value={"Antigravity.exe": 1}),
+                mock.patch.object(diagnostics, "read_guard_logs", return_value=["[2026-12-03 05:00:00] test"]),
+            ):
+                analysis = diagnostics.analyze_antigravity_launch(roots=roots, targets=fake_targets, check_network=False)
+
+            ag2_map = {s["id"]: s["status"] for s in analysis["ag2_stages"]}
+            self.assertEqual(ag2_map["ag2_start"], "ok")
+            self.assertEqual(ag2_map["ag2_ls_spawn"], "ok")
+            self.assertEqual(ag2_map["ag2_hub_port"], "ok")
+            self.assertEqual(ag2_map["ag2_auth_bootstrap"], "ok")
+
+            ide_map = {s["id"]: s["status"] for s in analysis["ide_stages"]}
+            self.assertEqual(ide_map["ide_onboarding"], "ok")
+            self.assertEqual(ide_map["ide_auth_validate"], "ok")
+            self.assertEqual(ide_map["ide_auth_signed_in"], "error")
+
+            codes = {p["code"] for p in analysis["problems"]}
+            self.assertIn("SIGNATURE_UNKNOWN", codes)
+            self.assertIn("REGION_HTTP_400", codes)
+            self.assertEqual(analysis["severity"], "error")
+
+            report_dir = root / "reports"
+            report_dir.mkdir()
+            with (
+                mock.patch.object(diagnostics, "get_reports_dir", return_value=str(report_dir)),
+                mock.patch.object(diagnostics, "copy_to_clipboard", return_value=True) as mock_clip,
+                mock.patch.object(diagnostics, "append_guard_log"),
+            ):
+                rep = diagnostics.export_diagnostic_report(analysis=analysis, trigger_reason="unit test", copy_clipboard=True)
+                self.assertTrue(rep["saved"])
+                self.assertTrue(rep["copied"])
+                mock_clip.assert_called_once()
+                saved_txt = Path(rep["report_path"]).read_text(encoding="utf-8")
+                self.assertNotIn("test@example.com", saved_txt)
+                self.assertNotIn("SECRETTOKEN12345", saved_txt)
+                self.assertNotIn("\\Alice\\", saved_txt)
+                self.assertIn("SIGNATURE_UNKNOWN", saved_txt)
+                self.assertIn("REGION_HTTP_400", saved_txt)
+
+    def test_classify_live_log_line(self):
+        ev1 = diagnostics.classify_live_log_line("AG2", "[2026-12-03 05:00:01] [info] Starting app (v2.37.0)")
+        self.assertIsNotNone(ev1)
+        self.assertEqual(ev1["kind"], "stage")
+
+        ev2 = diagnostics.classify_live_log_line("IDE/auth", "2026-12-03 05:00:05 [info] [Auth] Auth state changed to: signedIn")
+        self.assertIsNotNone(ev2)
+        self.assertEqual(ev2["kind"], "stage")
+
+        ev3 = diagnostics.classify_live_log_line("LS", "ERROR HTTP 400 User location is not supported")
+        self.assertIsNotNone(ev3)
+        self.assertEqual(ev3["kind"], "error")
+
+        ev4 = diagnostics.classify_live_log_line(
+            "LS", "ERROR: logging before google.Init: I1203 05:18:26.712360 123 llm_monitor.go:447] info"
+        )
+        self.assertIsNone(ev4)
+
+    def test_watch_session_auto_exports_on_live_error(self):
+        import threading
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ag2_logs = root / "ag2" / "logs"
+            ag2_logs.mkdir(parents=True)
+            main_log = ag2_logs / "main.log"
+            main_log.write_text("[2026-12-03 05:00:00] [info] old line\n", encoding="utf-8")
+            roots = {"ag2": str(root / "ag2"), "ide": str(root / "ide"), "gemini": str(root / "gemini")}
+
+            seen_events = []
+            seen_reports = []
+            stop_ev = threading.Event()
+
+            def _writer():
+                import time
+                time.sleep(0.15)
+                with open(main_log, "a", encoding="utf-8") as f:
+                    f.write("[2026-12-03 05:00:01] [info] Starting app (v2.37.0)\n")
+                    f.write("[2026-12-03 05:00:02] [error] HTTP 400 User location is not supported\n")
+                time.sleep(0.25)
+                stop_ev.set()
+
+            t = threading.Thread(target=_writer, daemon=True)
+            t.start()
+            with (
+                mock.patch.object(diagnostics, "append_guard_log"),
+                mock.patch.object(
+                    diagnostics,
+                    "export_diagnostic_report",
+                    return_value={"ok": True, "report_text": "demo", "report_path": "r.txt", "saved": True, "copied": True},
+                ) as mock_exp,
+            ):
+                res = diagnostics.watch_antigravity_session(
+                    on_event=seen_events.append,
+                    on_error_report=lambda rep, ev: seen_reports.append((rep, ev)),
+                    stop_event=stop_ev,
+                    poll_interval=0.05,
+                    roots=roots,
+                )
+            t.join(timeout=2)
+            self.assertTrue(res["auto_reported"])
+            self.assertEqual(mock_exp.call_count, 1)
+            self.assertEqual(len(seen_reports), 1)
+            self.assertGreaterEqual(len(seen_events), 2)
 
 
 if __name__ == "__main__":

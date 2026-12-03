@@ -113,7 +113,7 @@ def _stop_legacy_guard_processes():
         ps_cmd = (
             f"Get-CimInstance Win32_Process | Where-Object {{ "
             f"$_.CommandLine -like '*--guard*' -and "
-            f"($_.CommandLine -like '*DePatch*' -or $_.CommandLine -like '*main.py*') -and "
+            f"($_.CommandLine -like '*DePatch*' -or $_.CommandLine -like '*main.py*' -or $_.CommandLine -like '*-m patcher*') -and "
             f"$_.ProcessId -ne {my_pid} -and $_.ProcessId -ne {parent_pid} "
             f"}} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
         )
@@ -213,7 +213,9 @@ def _guard_launch_command():
         pyw = os.path.join(os.path.dirname(py), "pythonw.exe")
         if os.path.isfile(pyw):
             py = pyw
-    return [py, main_py, "--guard"]
+    if os.path.isfile(main_py):
+        return [py, main_py, "--guard"]
+    return [py, "-m", "patcher", "--guard"]
 
 
 def _build_windows_task_xml(cmd):

@@ -3,6 +3,8 @@ name: Build & Test DePatch
 on:
   workflow_dispatch:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
       - 'V*'
@@ -40,11 +42,14 @@ jobs:
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
 
-      - name: Smoke check CLI flags
+      - name: Smoke check CLI flags & pyproject metadata
         run: |
+          python -c "import tomllib, pathlib; d = tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8')); assert d['project']['name'] == 'depatch'"
           python source/main.py --version
           python source/main.py --help
           python source/main.py --status --no-color
+          PYTHONPATH=source python -m patcher --version
+        shell: bash
 
       - name: Validate POSIX shell scripts (Linux/macOS)
         if: runner.os == 'Linux'
@@ -65,7 +70,7 @@ jobs:
   build-windows:
     name: Build Windows (${{ matrix.arch }})
     needs: test
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -103,6 +108,7 @@ jobs:
           --hidden-import=patcher.gui.app
           --hidden-import=patcher.core.engine
           --hidden-import=patcher.core.guard
+          --hidden-import=patcher.core.diagnostics
           --version-file=version.txt
           main.py
         working-directory: source
@@ -117,7 +123,7 @@ jobs:
   build-windows-arm64:
     name: Build Windows (arm64)
     needs: test
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     runs-on: windows-11-arm
     timeout-minutes: 15
 
@@ -148,6 +154,7 @@ jobs:
           --hidden-import=patcher.gui.app
           --hidden-import=patcher.core.engine
           --hidden-import=patcher.core.guard
+          --hidden-import=patcher.core.diagnostics
           --version-file=version.txt
           main.py
         working-directory: source
@@ -162,7 +169,7 @@ jobs:
   build-linux-x64:
     name: Build Linux / Ubuntu (x64)
     needs: test
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
 
     steps:
@@ -205,6 +212,7 @@ jobs:
           --hidden-import=patcher.gui.app
           --hidden-import=patcher.core.engine
           --hidden-import=patcher.core.guard
+          --hidden-import=patcher.core.diagnostics
           --clean
           main.py
         working-directory: source
@@ -219,7 +227,7 @@ jobs:
   build-linux-arm64:
     name: Build Linux / Ubuntu (ARM64)
     needs: test
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
 
@@ -263,6 +271,7 @@ jobs:
           --hidden-import=patcher.gui.app
           --hidden-import=patcher.core.engine
           --hidden-import=patcher.core.guard
+          --hidden-import=patcher.core.diagnostics
           --clean
           main.py
         working-directory: source
@@ -277,7 +286,7 @@ jobs:
   build-macos:
     name: Build macOS (universal2)
     needs: test
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     runs-on: macos-latest
     timeout-minutes: 15
 
@@ -311,6 +320,7 @@ jobs:
             --hidden-import=patcher.gui.app \
             --hidden-import=patcher.core.engine \
             --hidden-import=patcher.core.guard \
+            --hidden-import=patcher.core.diagnostics \
             --clean \
             main.py || pyinstaller --onefile \
             --name="DePatch_macOS" \
@@ -322,6 +332,7 @@ jobs:
             --hidden-import=patcher.gui.app \
             --hidden-import=patcher.core.engine \
             --hidden-import=patcher.core.guard \
+            --hidden-import=patcher.core.diagnostics \
             --clean \
             main.py
 
@@ -357,14 +368,14 @@ jobs:
       - name: Package cross-platform launcher bundles
         run: |
           mkdir -p release-assets pkg_win pkg_linux pkg_macos
-          cp -r source run_windows.bat scripts LICENSE README.md pkg_win/
+          cp -r source run_windows.bat scripts LICENSE NOTICE README.md README.en.md CHANGELOG.md pyproject.toml pkg_win/
           (cd pkg_win && zip -rq ../release-assets/DePatch_Windows.zip .)
 
-          cp -r source run_ubuntu.sh run_linux.sh scripts LICENSE README.md pkg_linux/
+          cp -r source run_ubuntu.sh run_linux.sh scripts LICENSE NOTICE README.md README.en.md CHANGELOG.md pyproject.toml pkg_linux/
           chmod +x pkg_linux/run_ubuntu.sh pkg_linux/run_linux.sh pkg_linux/scripts/*.sh
           tar -czf release-assets/DePatch_Ubuntu_Linux.tar.gz -C pkg_linux .
 
-          cp -r source run_macos.command scripts LICENSE README.md pkg_macos/
+          cp -r source run_macos.command scripts LICENSE NOTICE README.md README.en.md CHANGELOG.md pyproject.toml pkg_macos/
           chmod +x pkg_macos/run_macos.command pkg_macos/scripts/*.sh
           tar -czf release-assets/DePatch_macOS.tar.gz -C pkg_macos .
 

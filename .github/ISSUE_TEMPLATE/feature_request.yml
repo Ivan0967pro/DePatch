@@ -1,0 +1,26 @@
+name: Предложение улучшения (Feature Request)
+description: Предложить новую возможность или улучшение UX/CLI/CI
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Какую задачу это решает?
+      description: Опишите сценарий использования или текущее ограничение.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Предлагаемое решение
+      description: Как, по вашему мнению, должна работать новая функция?
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Альтернативы и дополнительный контекст
+      description: Необязательно — ссылки, примеры интерфейсов или CLI-флагов.

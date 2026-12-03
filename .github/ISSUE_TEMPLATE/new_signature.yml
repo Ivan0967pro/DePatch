@@ -1,0 +1,60 @@
+name: Новая версия Antigravity / Неизвестная сборка
+description: Сообщить, если после обновления Google Antigravity сигнатура не найдена
+title: "[Signature]: "
+labels: ["signature", "compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Используйте этот шаблон, если DePatch показывает статус **«Неизвестная сборка»** или **«Сигнатура не найдена»** после обновления Antigravity.
+
+  - type: dropdown
+    id: target
+    attributes:
+      label: Продукт
+      options:
+        - Antigravity 2.0 (language_server)
+        - Antigravity IDE (main.js)
+        - Antigravity CLI (agy)
+        - Расширение VS Code (google.google-antigravity)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: ОС и архитектура
+      options:
+        - Windows (x64)
+        - Windows (ARM64)
+        - Linux (x64)
+        - Linux (ARM64)
+        - macOS (Apple Silicon / ARM64)
+        - macOS (Intel / x64)
+    validations:
+      required: true
+
+  - type: input
+    id: ag_version
+    attributes:
+      label: Версия Antigravity / расширения
+      placeholder: "например, 2.38.0"
+    validations:
+      required: true
+
+  - type: input
+    id: depatch_version
+    attributes:
+      label: Версия DePatch
+      placeholder: "v2.2.1"
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Вывод `depatch --status --no-color` и текст ошибки
+      description: Укажите размер файла и точное сообщение об ошибке из окна DePatch или терминала.
+      render: text
+    validations:
+      required: true

@@ -6,13 +6,20 @@ source/.env/
 source/.venv/
 source/.venv-build/
 
-# Python builds and caches
+# Python builds, packaging and caches
+build/
+dist/
+*.egg-info/
+source/*.egg-info/
 source/build/
 source/dist/
 source/__pycache__/
 source/patcher/**/__pycache__/
 tests/__pycache__/
 .pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 *.pyc
 source/*.spec
 *.sha256
@@ -24,8 +31,8 @@ main.js
 *.vscodebak
 app/
 app_original.asar
-dist/
 .vscode/
+.ag_buf.txt
 
 # AI agents
 .kimchi/

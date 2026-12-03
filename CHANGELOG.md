@@ -1,0 +1,78 @@
+# Changelog
+
+Все заметные изменения в **DePatch** фиксируются в этом файле.
+Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), нумерация версий следует [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+- **Умные логи и диагностика запуска/входа Antigravity (`patcher/core/diagnostics.py`):** отслеживание этапов запуска и авторизации Antigravity 2.0 и Antigravity IDE (`--diagnose`, `--watch-launch`, кнопки **«Отследить вход»** и **«Умный отчёт»** в GUI), классификация ошибок (новая сборка, HTTP 400/500/#3501, DNS/SSL, сбой этапов), автоматическое скрытие токенов, e-mail и имени пользователя ОС, сохранение в `~/.depatch/reports/` и копирование в буфер обмена (в том числе автоматически при ошибках).
+- Полноценная инфраструктура open-source репозитория для разработчиков: `pyproject.toml`, `.editorconfig`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `NOTICE`, `CHANGELOG.md`, `README.en.md` и архитектурная документация `docs/ARCHITECTURE.md`.
+- Структурированные шаблоны GitHub Issues (баг-репорт, новая сборка / сигнатура, запрос функции), шаблон Pull Request и конфигурация Dependabot.
+- Поддержка установки через `pip install .` с консольной точкой входа `depatch` и запуском через `python -m patcher`.
+- Файл `source/patcher/manager/__init__.py` для корректной упаковки всех подмодулей.
+- Дополнительные юнит-тесты целостности метаданных, синхронизации версий и чистоты исходного кода.
+
+### Changed
+- CI workflow (`build-python.yml`) теперь автоматически запускает тесты при каждом `push` в `main` (при этом сборка бинарников выполняется только на тегах и при ручном запуске).
+- Удалено упоминание локального имени пользователя из тестового примера пути в `tests/test_patcher.py`.
+
+## [2.2.1] - 2026-12-03
+
+### Added
+- Сохранение 1-click бинарников прямо в папку **Загрузки** (`Downloads`) на Windows, Linux и macOS с мгновенным повторным запуском без лишнего скачивания до выхода нового релиза.
+- Точечная запись бинарных правок по смещению на Windows (`<2 мс` вместо полной перезаписи 200 МБ файла).
+- Встроенная диагностика сети (`check_network_diagnostics`) для выявления ошибок DNS (`no such host`) и доступности TCP:443 до хостов Google API.
+
+### Fixed
+- Удалён UTF-8 BOM из `scripts/quick_install_windows.ps1` для совместимости с `irm ... | iex` в Windows PowerShell 5.1.
+
+## [2.2.0] - 2026-12-03
+
+### Added
+- Точечный `Update Guard`: защищает только выбранные и обработанные пользователем компоненты (`protected_targets`), автоматически снимая защиту при откате.
+- Определение версии Antigravity 2.0 из распакованного `resources/app/package.json` (совместимость с Rudex).
+
+### Fixed
+- Атомарная установка и обновление бинарников в POSIX-установщиках (`mv -f "$TMP_TARGET" "$TARGET"` без ошибки `ETXTBSY`).
+- Убрана зависимость PowerShell-установщика от UTF-8 BOM.
+
+## [2.1.0] - 2026-12-03
+
+### Changed
+- Браузерный Web UI полностью заменён на чистое нативное десктопное приложение на Tkinter (поддержка HiDPI, тёмный заголовок окна Windows 11, системные диалоги выбора файлов, запуск без консоли).
+- `Update Guard` включается по умолчанию при первом запуске (с уважением явного отключения `guard_opt_out`).
+
+### Fixed
+- Исправлено экранирование `BUILD_PY` в YAML Linux-задач GitHub Actions.
+
+## [2.0.1] - 2026-12-03
+
+### Added
+- Полная русская локализация интерфейса, CLI и логов.
+- Лёгкий `stat`-мониторинг в `Update Guard` (проверка `os.stat()` без лишнего чтения больших файлов).
+- Автозапуск через Планировщик задач Windows с `RunLevel=HighestAvailable` без UAC-окон.
+
+### Fixed
+- Исправлена обработка кодировок консоли Windows (CP866 / UTF-8).
+
+## [2.0.0] - 2026-12-02
+
+### Added
+- Ребрендинг проекта в **DePatch**.
+- Приоритетная поддержка **Antigravity 2.0** (`language_server`, x64 и ARM64, включая `disp32`-варианты).
+- Фоновая авто-защита от обновлений (`Update Guard`) для Windows, Linux и macOS.
+- Скрипты установки в 1 клик для Windows, Linux и macOS.
+
+## [1.3.8] - 2026-12-02
+
+### Added
+- Кроссплатформенные лаунчеры (`run_windows.bat`, `run_ubuntu.sh`, `run_linux.sh`, `run_macos.command`), набор юнит-тестов и GitHub Actions CI/CD для Windows, Linux и macOS.
+
+[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v2.2.1...HEAD
+[2.2.1]: https://github.com/Ivan0967pro/DePatch/compare/v2.2.0...v2.2.1
+[2.2.0]: https://github.com/Ivan0967pro/DePatch/compare/v2.1.0...v2.2.0
+[2.1.0]: https://github.com/Ivan0967pro/DePatch/compare/v2.0.1...v2.1.0
+[2.0.1]: https://github.com/Ivan0967pro/DePatch/compare/v2.0.0...v2.0.1
+[2.0.0]: https://github.com/Ivan0967pro/DePatch/compare/v1.3.8...v2.0.0
+[1.3.8]: https://github.com/Ivan0967pro/DePatch/releases/tag/v1.3.8

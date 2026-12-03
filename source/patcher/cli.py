@@ -68,6 +68,10 @@ from patcher.core.guard import (
     ensure_guard_enabled_by_default,
     run_guard_once,
 )
+from patcher.core.diagnostics import (
+    export_diagnostic_report,
+    watch_antigravity_session,
+)
 
 
 def pause(prompt="  Нажмите Enter, чтобы вернуться в меню..."):
@@ -380,6 +384,86 @@ def run_status():
     print()
 
 
+def run_diagnose():
+    """Запускает умную диагностику этапов запуска/входа Antigravity, сохраняет и копирует отчёт."""
+    print_banner()
+    info("Запуск умной диагностики Antigravity и сборки отчёта...")
+    rep = export_diagnostic_report(trigger_reason="Ручной запуск диагностики (--diagnose)", copy_clipboard=True)
+    an = rep["analysis"]
+
+    print()
+    print_menu_section("ЭТАПЫ ЗАПУСКА И ВХОДА ANTIGRAVITY")
+    st_map = {
+        "ok": ("OK", COLOR_GREEN),
+        "warn": ("WARN", COLOR_YELLOW),
+        "error": ("ERR", COLOR_RED),
+        "pending": ("--", COLOR_DIM),
+    }
+    if an["ag2_stages"]:
+        info("Antigravity 2.0:")
+        for s in an["ag2_stages"]:
+            lbl, col = st_map.get(s["status"], ("--", COLOR_DIM))
+            tail = f" — {s['detail']}" if s.get("detail") else ""
+            print(f"    [{color(lbl, col)}] {s['label']}{tail}")
+    else:
+        hint("Логи Antigravity 2.0 не найдены.")
+
+    if an["ide_stages"]:
+        info("Antigravity IDE:")
+        for s in an["ide_stages"]:
+            lbl, col = st_map.get(s["status"], ("--", COLOR_DIM))
+            tail = f" — {s['detail']}" if s.get("detail") else ""
+            print(f"    [{color(lbl, col)}] {s['label']}{tail}")
+
+    print()
+    print_menu_section("ОБНАРУЖЕННЫЕ ПРОБЛЕМЫ")
+    if an["problems"]:
+        for p in an["problems"]:
+            (err if p["severity"] == "error" else warn)(f"[{p['code']}] {p['title']}")
+            if p.get("hint"):
+                hint(f"  -> {p['hint']}")
+    else:
+        ok("Критических проблем не обнаружено.")
+
+    print()
+    if rep["copied"]:
+        ok("Умный отчёт скопирован в буфер обмена (можно сразу вставить Ctrl+V).")
+    if rep["saved"]:
+        ok(f"Отчёт сохранён в файл: {color(rep['report_path'], COLOR_CYAN)}")
+    hint("Все токены, e-mail и имя пользователя ОС автоматически скрыты в отчёте.")
+    return 0 if an["ok"] else 1
+
+
+def run_watch_launch():
+    """В реальном времени отслеживает запуск/вход Antigravity и авто-копирует отчёт при ошибке."""
+    print_banner()
+    info("Монитор запуска и входа Antigravity активен. Запустите Antigravity и войдите в аккаунт.")
+    hint("Нажмите Ctrl+C, чтобы остановить мониторинг. При любой ошибке отчёт скопируется сам.")
+    print()
+
+    def _on_event(ev):
+        if ev["kind"] == "error":
+            err(f"[{ev['source']}] {ev['title']}: {ev['line']}")
+        else:
+            ok(f"[{ev['source']}] {ev['title']}")
+
+    def _on_report(rep, _ev):
+        print()
+        warn("Обнаружена проблема при запуске/входе — автоматически сформирован умный отчёт!")
+        if rep.get("copied"):
+            ok("Отчёт скопирован в буфер обмена (Ctrl+V).")
+        if rep.get("saved"):
+            ok(f"Файл отчёта: {color(rep['report_path'], COLOR_CYAN)}")
+        print()
+
+    try:
+        watch_antigravity_session(on_event=_on_event, on_error_report=_on_report)
+    except KeyboardInterrupt:
+        print()
+        info("Мониторинг запуска остановлен.")
+    return 0
+
+
 def run_cli():
     ensure_guard_enabled_by_default()
     manager_path, main_js_path, agy_path, vscode_path, vscode_agy_path, searched = _discover_targets()
@@ -413,10 +497,12 @@ def run_cli():
         print_menu_row("12", "Указать путь вручную", "Antigravity 2.0 / IDE / CLI / VS Code", COLOR_CYAN)
         print_menu_row("13", "Проверить обновления DePatch", "GitHub Releases", COLOR_CYAN)
         print_menu_row("14", "О программе", "информация и GitHub", COLOR_CYAN)
+        print_menu_row("15", "Умная диагностика и отчёт", "этапы входа + копирование в файл и буфер", COLOR_GREEN)
+        print_menu_row("16", "Отследить вход Antigravity", "живой монитор логов (авто-отчёт при сбое)", COLOR_CYAN)
 
         print()
         print_menu_row("0", "Выход", "закрыть DePatch", COLOR_RED)
-        print_menu_footer("Совет: включите пункт [10] — патч не слетит после обновлений Antigravity.")
+        print_menu_footer("Совет: пункт [15] соберёт и скопирует умный отчёт, если возникла проблема.")
 
         choice = input(color("\n  Выберите пункт > ", COLOR_CYAN, COLOR_BOLD)).strip()
         print()
@@ -428,7 +514,7 @@ def run_cli():
             redraw_main_screen(manager_path, main_js_path, agy_path, vscode_path, vscode_agy_path, show_search_line=searched)
             continue
 
-        valid = {str(i) for i in range(1, 15)}
+        valid = {str(i) for i in range(1, 17)}
         if choice not in valid:
             err("Некорректный выбор")
             print()
@@ -542,6 +628,10 @@ def run_cli():
             check_for_updates(silent=False)
         elif choice == "14":
             show_about()
+        elif choice == "15":
+            run_diagnose()
+        elif choice == "16":
+            run_watch_launch()
 
         print()
         if handled:
