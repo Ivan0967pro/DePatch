@@ -29,7 +29,16 @@ from patcher.utils.file import (
 )
 from patcher.utils.update import handle_patch_failure
 from patcher.utils.admin import terminate_processes
-from patcher.utils.atomic import atomic_replace_posix, apply_patches_to_data
+from patcher.utils.atomic import (
+    atomic_patch_file_posix,
+    atomic_replace_posix,
+    apply_patches_to_data,
+)
+from patcher.utils.binary import (
+    extract_fixed_prefix_anchor,
+    find_regex_matches_in_ranges,
+    inspect_binary_layout,
+)
 
 BAK_EXT = ".agybak"
 
@@ -38,34 +47,46 @@ BAK_EXT = ".agybak"
 # Байт-сигнатурный патчинг машинного кода Go-бинаря agy/agy.exe.
 # Сигнатуры используют re.S, чтобы '.' захватывала также displacement-байт 0x0a.
 class Gate:
-    def __init__(self, sig, patched, fix, offset=0, desc=""):
+    def __init__(self, sig, patched, fix, offset=0, desc="", arch=None):
         self.sig = re.compile(sig, re.S)
         self.patched = re.compile(patched, re.S)
+        self.sig_anchor = extract_fixed_prefix_anchor(sig)
+        self.patched_anchor = extract_fixed_prefix_anchor(patched)
         self.fix = fix
         self.offset = offset
         self.desc = desc
+        if arch is not None:
+            self.arch = arch
+        else:
+            low = desc.lower()
+            self.arch = "arm64" if "arm64" in low else ("x64" if "x64" in low else None)
 
-    def find(self, data):
+    def find(self, data, ranges=None):
         """('patched'|'unpatched', [file offsets to write at]).
         LookupError, если сигнатура отсутствует (неизвестный билд).
         Несколько unpatched-вхождений допустимы — патчим все (Go может
         компилировать одну функцию в нескольких экземплярах)."""
-        patched_offsets = [m.start() + self.offset for m in self.patched.finditer(data)]
-        if patched_offsets:
-            return ("patched", patched_offsets)
-        unpatched_offsets = [m.start() + self.offset for m in self.sig.finditer(data)]
-        if not unpatched_offsets:
+        scan_ranges = ranges if ranges is not None else [(0, len(data))]
+        patched_hits = find_regex_matches_in_ranges(
+            data, self.patched, scan_ranges, prefix_anchor=self.patched_anchor
+        )
+        if patched_hits:
+            return ("patched", [h + self.offset for h in patched_hits])
+        unpatched_hits = find_regex_matches_in_ranges(
+            data, self.sig, scan_ranges, prefix_anchor=self.sig_anchor
+        )
+        if not unpatched_hits:
             raise LookupError("сигнатура гейта не найдена (возможно, неподдерживаемая версия)")
-        return ("unpatched", unpatched_offsets)
+        return ("unpatched", [h + self.offset for h in unpatched_hits])
 
-    def resolve(self, data):
+    def resolve(self, data, ranges=None):
         """(kind, [write-offsets], concrete-gate). The concrete gate carries the fix bytes
         and label to apply — so a MultiGate can hand back the arch-matching sub-gate."""
-        kind, offsets = self.find(data)
+        kind, offsets = self.find(data, ranges=ranges)
         return kind, offsets, self
 
-    def resolve_all(self, data):
-        return [self.resolve(data)]
+    def resolve_all(self, data, ranges=None):
+        return [self.resolve(data, ranges=ranges)]
 
 
 class MultiGate:
@@ -81,12 +102,19 @@ class MultiGate:
         self.gates = gates
         self.desc = desc
 
-    def resolve_all(self, data):
+    def resolve_all(self, data, layout=None, ranges=None):
+        if layout is None:
+            layout = inspect_binary_layout(data)
+        arches = layout.get("arches") or set()
+        scan_ranges = ranges if ranges is not None else (layout.get("code_ranges") or [(0, len(data))])
+
         matches = []
         err = None
         for g in self.gates:
+            if arches and g.arch and g.arch not in arches:
+                continue
             try:
-                matches.append(g.resolve(data))
+                matches.append(g.resolve(data, ranges=scan_ranges))
             except LookupError as e:
                 err = e
         if not matches:
@@ -352,20 +380,20 @@ def do_patch_agy(path):
 
         try:
             if os.name == "nt":
+                file_len = os.path.getsize(path)
+                for off, g in patches:
+                    if off < 0 or off + len(g.fix) > file_len:
+                        raise ValueError(f"Смещение за пределами файла: 0x{off:x}")
                 with open(path, "r+b") as f:
-                    bdata = bytearray(f.read())
-                    bdata = apply_patches_to_data(bdata, patches)
-                    f.seek(0)
-                    f.write(bdata)
+                    for off, g in patches:
+                        f.seek(off)
+                        f.write(g.fix)
                     f.flush()
                     os.fsync(f.fileno())
             else:
-                with open(path, "rb") as f:
-                    bdata = bytearray(f.read())
-                bdata = apply_patches_to_data(bdata, patches)
                 if sys.platform == "darwin":
                     ensure_macos_writable(path)
-                atomic_replace_posix(path, bytes(bdata))
+                atomic_patch_file_posix(path, patches)
             write_success = True
             break
         except PermissionError as e:

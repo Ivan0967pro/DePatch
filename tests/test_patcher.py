@@ -33,7 +33,7 @@ class DummyGate:
 class TestConstantsAndAtomic(unittest.TestCase):
     def test_versions(self):
         self.assertEqual(constants.APP_NAME, "DePatch")
-        self.assertEqual(constants.VERSION, "1.0.1")
+        self.assertEqual(constants.VERSION, "1.0.2")
         self.assertEqual(constants.MIN_AG_VERSION, "2.5.5")
         self.assertEqual(constants.MIN_ANTIGRAVITY_VERSION, "2.15.0")
 
@@ -227,6 +227,9 @@ class TestLauncherScriptsLineEndings(unittest.TestCase):
         ps1_text = (REPO_ROOT / "scripts" / "quick_install_windows.ps1").read_text(encoding="utf-8")
         self.assertIn("Downloads", ps1_text)
         self.assertIn("installed_release.txt", ps1_text)
+        self.assertIn("Ensure-DesktopEntry", ps1_text)
+        self.assertIn("DePatch.lnk", ps1_text)
+        self.assertIn("DePatch.exe", ps1_text)
 
     def test_posix_quick_installers_use_atomic_move(self):
         for name in ("quick_install_linux.sh", "quick_install_macos.sh"):
@@ -1304,6 +1307,261 @@ class TestV250Features(unittest.TestCase):
         )
         self.assertEqual(ev["kind"], "error")
         self.assertIn("региону", ev["title"].lower())
+
+    def test_binary_layout_pe_elf_macho_and_fast_anchor(self):
+        import struct
+        from patcher.utils import binary as bin_utils
+
+        # 1. Anchor extraction on real gates
+        self.assertEqual(mgr_patcher.MANAGER_GATE_X64.sig_anchor, b"\x80\x78\x08\x00\x74")
+        self.assertEqual(mgr_patcher.MANAGER_GATE_X64.patched_anchor, b"\xc6\x40\x08\x01\x90\x90\x48\x8b")
+        self.assertEqual(mgr_patcher.ONBOARD_GATE_X64.sig_anchor, b"\xbe\x09\x00\x00\x00\x45\x31\xc0\x45\x31\xc9\xe8")
+
+        # 2. Synthetic PE64 with .text (exec) and .rdata (non-exec):
+        # duplicate signature in .rdata MUST NOT cause non-unique collision because only .text is scanned!
+        g1_orig = b"\x80\x78\x08\x00\x74\x41\x48\x8b\x54\x24\x70\x48\x89\x50\x60"
+        pe = bytearray(0x600)
+        pe[0:2] = b"MZ"
+        struct.pack_into("<I", pe, 0x3C, 0x80)
+        # COFF header at 0x80: PE\0\0, Machine=0x8664 (x64), NumSections=2, OptHdrSize=0
+        struct.pack_into("<4sHHIIIHH", pe, 0x80, b"PE\x00\x00", 0x8664, 2, 0, 0, 0, 0, 0)
+        sec_off = 0x80 + 24
+        # sec[0] .text: raw_off=0x200, raw_sz=0x200, IMAGE_SCN_MEM_EXECUTE=0x20000000
+        struct.pack_into("<8sIIIIIIHHI", pe, sec_off, b".text\x00\x00\x00", 0x200, 0x1000, 0x200, 0x200, 0, 0, 0, 0, 0x60000020)
+        # sec[1] .rdata: raw_off=0x400, raw_sz=0x200, non-exec
+        struct.pack_into("<8sIIIIIIHHI", pe, sec_off + 40, b".rdata\x00\x00", 0x200, 0x2000, 0x200, 0x400, 0, 0, 0, 0, 0x40000040)
+        pe[0x220 : 0x220 + len(g1_orig)] = g1_orig
+        pe[0x420 : 0x420 + len(g1_orig)] = g1_orig  # noise copy inside .rdata
+
+        layout = bin_utils.inspect_binary_layout(bytes(pe))
+        self.assertEqual(layout["format"], "pe")
+        self.assertEqual(layout["arch"], "x64")
+        self.assertEqual(layout["code_ranges"], [(0x200, 0x400)])
+        self.assertEqual(layout["rodata_ranges"], [(0x400, 0x600)])
+
+        overall, p_kind, matches = mgr_patcher.resolve_manager_gates(bytes(pe))
+        self.assertEqual(overall, "unpatched")
+        self.assertEqual(p_kind, "unpatched")
+        self.assertEqual(matches[0][1], 0x220)
+
+        # 3. Synthetic ELF64 ARM64
+        elf = bytearray(0x200)
+        elf[0:4] = b"\x7fELF"
+        elf[4] = 2  # 64-bit
+        elf[5] = 1  # LE
+        struct.pack_into("<H", elf, 18, 183)  # EM_AARCH64
+        elf_layout = bin_utils.inspect_binary_layout(bytes(elf))
+        self.assertEqual(elf_layout["format"], "elf")
+        self.assertEqual(elf_layout["arch"], "arm64")
+
+        # 4. Synthetic Mach-O 64-bit ARM64
+        macho = bytearray(0x100)
+        struct.pack_into("<IIIII", macho, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 0)
+        macho_layout = bin_utils.inspect_binary_layout(bytes(macho))
+        self.assertEqual(macho_layout["format"], "macho")
+        self.assertEqual(macho_layout["arch"], "arm64")
+
+    def test_verified_disk_scan_cache_and_tamper_detection(self):
+        g1_orig = b"\x80\x78\x08\x00\x74\x41\x48\x8b\x54\x24\x70\x48\x89\x50\x60"
+        g1_pat = b"\xc6\x40\x08\x01\x90\x90\x48\x8b\x54\x24\x70\x48\x89\x50\x60"
+        g2_orig = b"\xbe\x09\x00\x00\x00\x45\x31\xc0\x45\x31\xc9\xe8\x99\xb5\xb7\xff\x48\x85\xdb\x75\x68\x48\x8b\x84\x24"
+        g2_pat = b"\xbe\x09\x00\x00\x00\x45\x31\xc0\x45\x31\xc9\xe8\x99\xb5\xb7\xff\x48\x85\xdb\x90\x90\x48\x8b\x84\x24"
+        blob_orig = b"\x90" * 32 + g1_orig + b"\xcc" * 32 + g2_orig + b"\x90" * 32
+        blob_pat = b"\x90" * 32 + g1_pat + b"\xcc" * 32 + g2_pat + b"\x90" * 32
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            state_dir.mkdir()
+            bin_path = Path(tmp) / "language_server.exe"
+            bin_path.write_bytes(blob_orig)
+
+            with mock.patch.object(engine, "get_state_dir", return_value=str(state_dir)):
+                engine.invalidate_scan_cache()
+                # Cold scan populates scan_cache.json with both gate hints
+                st1, desc1 = engine._scan_manager_fast(str(bin_path))
+                self.assertEqual(st1, "unpatched")
+                self.assertIn("hasValidAuth=true (x64)", desc1)
+                self.assertIn("onboardUser bypass (x64)", desc1)
+                self.assertTrue((state_dir / "scan_cache.json").is_file())
+
+                # Simulated cold restart: full scan MUST NOT run when disk hints verify cleanly!
+                with mock.patch.object(
+                    engine, "get_mgr_detailed_status", side_effect=AssertionError("full scan should not run on cache hit")
+                ):
+                    st2, desc2 = engine._scan_manager_fast(str(bin_path))
+                self.assertEqual(st2, "unpatched")
+                self.assertEqual(desc2, desc1)
+
+                # Even if file bytes change in-place with identical size & forced identical mtime,
+                # byte verification detects the change immediately!
+                orig_st = os.stat(bin_path)
+                bin_path.write_bytes(blob_pat)
+                os.utime(bin_path, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+                st3, desc3 = engine._scan_manager_fast(str(bin_path))
+                self.assertEqual(st3, "patched")
+                self.assertIn("onboardUser bypass (x64)", desc3)
+
+    def test_cleanup_legacy_traces_and_loopback_hijack_conflict(self):
+        from patcher.core import cleanup as cleanup_mod
+
+        # 1. Loopback hijack (e.g. 127.65.71.1 / 127.65.71.2 from old local proxy patcher)
+        def _fake_loopback_gai(host, port, type=0):
+            if host == "cloudcode-pa.googleapis.com":
+                return [(0, 0, 0, "", ("127.65.71.1", 443))]
+            if host == "daily-cloudcode-pa.googleapis.com":
+                return [(0, 0, 0, "", ("127.65.71.2", 443))]
+            return [(0, 0, 0, "", ("172.217.116.4", 443))]
+
+        class _OkSock:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        with (
+            mock.patch.object(engine.socket, "getaddrinfo", side_effect=_fake_loopback_gai),
+            mock.patch.object(engine.socket, "create_connection", return_value=_OkSock()),
+            mock.patch.object(engine, "_inspect_hosts_file_overrides", return_value=["127.65.71.1 cloudcode-pa.googleapis.com"]),
+            mock.patch.object(engine, "_get_system_dns_servers", return_value=["1.1.1.1"]),
+        ):
+            net = engine.check_network_diagnostics(timeout=1.0)
+        self.assertFalse(net["ok"])
+        self.assertEqual(len(net["loopback_hijack"]), 2)
+        self.assertIn("127.65.71.1", net["message"])
+
+        probs = diagnostics.classify_problems(
+            targets=[], network_res=net, ag2_stages=[], ide_stages=[], recent_errors=[]
+        )
+        self.assertIn("LOOPBACK_PROXY_CONFLICT", {p["code"] for p in probs})
+
+        # 2. Legacy traces scan & safe cleanup preserves DePatch working backups (.agybak)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            state_dir = home / ".depatch"
+            state_dir.mkdir(parents=True)
+            (state_dir / "stale.tmp").write_text("x", encoding="utf-8")
+
+            legacy_dir = home / ".openagpatcher"
+            legacy_dir.mkdir(parents=True)
+            (legacy_dir / "config.json").write_text("{}", encoding="utf-8")
+
+            desktop = home / "Desktop"
+            desktop.mkdir(parents=True)
+            legacy_lnk = desktop / "OpenAGPatcher.lnk"
+            legacy_lnk.write_bytes(b"LNK")
+
+            app_dir = root / "antigravity" / "bin"
+            app_dir.mkdir(parents=True)
+            target_bin = app_dir / "language_server.exe"
+            depatch_bak = app_dir / "language_server.exe.agybak"
+            orphan_swap = app_dir / "language_server.exe.depatch_old.123"
+            orphan_old = app_dir / "language_server.exe.old.99"
+            legacy_bak = app_dir / "language_server.exe.openagbak"
+            for f in (target_bin, depatch_bak, orphan_swap, orphan_old, legacy_bak):
+                f.write_bytes(b"data")
+
+            hosts_f = root / "hosts"
+            hosts_bak = state_dir / "hosts.depatch.bak"
+            hosts_f.write_text(
+                "127.0.0.1 localhost\n"
+                "127.65.71.1 cloudcode-pa.googleapis.com\n"
+                "127.65.71.2 daily-cloudcode-pa.googleapis.com\n",
+                encoding="utf-8",
+            )
+
+            with (
+                mock.patch.object(cleanup_mod, "_real_home", return_value=str(home)),
+                mock.patch.object(cleanup_mod, "get_state_dir", return_value=str(state_dir)),
+                mock.patch.object(cleanup_mod, "_flush_dns_cache", return_value=True),
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": str(root / "localapp"), "APPDATA": str(root / "appdata")}),
+            ):
+                scanned = cleanup_mod.scan_legacy_traces(
+                    target_paths=[str(target_bin)], check_tasks=False, hosts_path=str(hosts_f)
+                )
+                self.assertEqual(len(scanned["loopback_hosts"]), 2)
+                self.assertGreaterEqual(scanned["total"], 5)
+
+                res = cleanup_mod.cleanup_legacy_traces(
+                    target_paths=[str(target_bin)],
+                    remove_legacy_dirs=True,
+                    kill_legacy_processes=False,
+                    remove_legacy_autostart=True,
+                    clean_loopback_hosts=True,
+                    hosts_path=str(hosts_f),
+                    hosts_backup_path=str(hosts_bak),
+                )
+
+            self.assertTrue(res["ok"])
+            self.assertFalse(legacy_dir.exists())
+            self.assertFalse(orphan_swap.exists())
+            self.assertFalse(orphan_old.exists())
+            self.assertFalse(legacy_bak.exists())
+            self.assertFalse((state_dir / "stale.tmp").exists())
+            # DePatch's own target and working .agybak backup MUST survive untouched
+            self.assertTrue(target_bin.exists())
+            self.assertTrue(depatch_bak.exists())
+            self.assertTrue(hosts_bak.is_file())
+            self.assertIn("# [DePatch] 127.65.71.1 cloudcode-pa.googleapis.com", hosts_f.read_text(encoding="utf-8"))
+
+    def test_update_redirect_fallback_and_single_instance_lock(self):
+        import base64
+        from patcher.utils.admin import acquire_single_instance_lock, release_single_instance_lock
+
+        # 1. GitHub API 403 rate-limit fallback via /releases/latest redirect
+        class _FakeRedirectResp:
+            def geturl(self):
+                return "https://github.com/Ivan0967pro/DePatch/releases/tag/v1.0.2"
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        def _fake_urlopen(req, timeout=5):
+            if "api.github.com" in req.full_url:
+                raise update_utils.urllib.error.URLError("HTTP 403 rate limit")
+            return _FakeRedirectResp()
+
+        with mock.patch.object(update_utils.urllib.request, "urlopen", side_effect=_fake_urlopen):
+            rel = update_utils._fetch_latest_release_info(timeout=2)
+        self.assertIsNotNone(rel)
+        self.assertEqual(rel["tag"], "v1.0.2")
+        self.assertTrue(any(a["name"] == "SHA256SUMS.txt" for a in rel["assets"]))
+
+        # 2. _spawn_windows_self_replace avoids slow C# Add-Type and sets DEPATCH_RELAUNCH=1
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "DePatch.exe.update_new"
+            dst = Path(tmp) / "DePatch.exe"
+            src.write_bytes(b"N")
+            dst.write_bytes(b"O")
+            captured = {}
+
+            def _fake_popen(cmd, **kw):
+                captured["cmd"] = cmd
+                return mock.MagicMock()
+
+            with (
+                mock.patch.object(update_utils, "_known_windows_install_copies", return_value=[]),
+                mock.patch.object(update_utils.subprocess, "Popen", side_effect=_fake_popen),
+            ):
+                update_utils._spawn_windows_self_replace(str(src), str(dst))
+            ps_decoded = base64.b64decode(captured["cmd"][-1]).decode("utf-16-le")
+            self.assertNotIn("Add-Type", ps_decoded)
+            self.assertIn("DEPATCH_RELAUNCH", ps_decoded)
+
+        # 3. Single-instance lock blocks duplicates cleanly
+        lock_name = f"DePatch_UnitTest_{os.getpid()}"
+        self.assertTrue(acquire_single_instance_lock(lock_name, wait_sec=0.0))
+        # Calling again in a fresh tracking slot simulates another instance holding the OS lock
+        from patcher.utils import admin as admin_mod
+        saved = admin_mod._INSTANCE_LOCKS.pop(lock_name)
+        try:
+            self.assertFalse(acquire_single_instance_lock(lock_name, wait_sec=0.0))
+        finally:
+            admin_mod._INSTANCE_LOCKS[lock_name] = saved
+            release_single_instance_lock(lock_name)
+        self.assertTrue(acquire_single_instance_lock(lock_name, wait_sec=0.0))
+        release_single_instance_lock(lock_name)
 
 
 if __name__ == "__main__":

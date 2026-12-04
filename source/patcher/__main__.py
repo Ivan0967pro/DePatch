@@ -5,7 +5,13 @@ import os
 import sys
 
 from patcher.constants import APP_NAME, VERSION
-from patcher.utils.admin import is_admin, run_as_admin
+from patcher.utils.admin import (
+    acquire_single_instance_lock,
+    focus_existing_window,
+    is_admin,
+    release_single_instance_lock,
+    run_as_admin,
+)
 from patcher.utils.console import setup_console
 from patcher.utils.update import ISSUES_URL
 
@@ -52,6 +58,7 @@ def _print_help():
     print("  --restore-dns            Вернуть прежние настройки DNS/hosts из бэкапа DePatch")
     print("  --watch-launch           Отслеживать запуск/вход Antigravity в реальном времени")
     print("  --clear-logs             Очистить локальный журнал и хронологию монитора")
+    print("  --cleanup                Удалить следы прошлых патчеров, конфликты автозапуска и временные файлы")
     print("  --guard                  Запустить фоновый Update Guard (защита от обновлений)")
     print("  --guard-once             Однократно проверить и восстановить доступ после обновлений")
     print("  --uninstall              Полностью удалить DePatch с подтверждением")
@@ -175,6 +182,29 @@ def main(argv=None):
         ok(res["message"])
         return 0
 
+    if "--cleanup" in argv:
+        _attach_windows_console(allocate_if_missing=False)
+        setup_console()
+        from patcher.core.cleanup import cleanup_legacy_traces
+        from patcher.core.engine import discover_all
+        from patcher.utils.console import info, ok, warn
+        targets = [t.get("path") for t in discover_all() if t.get("path")]
+        res = cleanup_legacy_traces(
+            target_paths=targets,
+            remove_legacy_dirs=True,
+            kill_legacy_processes=True,
+            remove_legacy_autostart=True,
+            clean_loopback_hosts=("--clean-hosts" in argv),
+        )
+        for act in res.get("actions") or []:
+            info(act)
+        for err_msg in res.get("errors") or []:
+            warn(err_msg)
+        if res.get("remaining_loopback_hosts"):
+            warn("Обнаружены loopback-записи googleapis.com в hosts — запустите с --cleanup --clean-hosts или --fix-dns.")
+        ok(f"Очистка завершена (удалено элементов: {res.get('count', 0)}).")
+        return 0 if res.get("ok") else 1
+
     if "--uninstall" in argv:
         _attach_windows_console(allocate_if_missing=True)
         setup_console()
@@ -231,7 +261,14 @@ def main(argv=None):
 
     try:
         if use_gui:
-            run_gui(skip_update_check=skip_upd)
+            wait_sec = 5.0 if os.environ.get("DEPATCH_RELAUNCH") == "1" else 0.0
+            if not acquire_single_instance_lock("DePatch_GUI", wait_sec=wait_sec):
+                focus_existing_window(APP_NAME)
+                return 0
+            try:
+                run_gui(skip_update_check=skip_upd)
+            finally:
+                release_single_instance_lock("DePatch_GUI")
         else:
             from patcher.cli import run_cli
             run_cli()

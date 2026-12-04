@@ -1022,12 +1022,20 @@ def classify_problems(targets, network_res, ag2_stages, ide_stages, recent_error
             })
 
     if network_res and not network_res.get("ok"):
-        problems.append({
-            "code": "NETWORK_OR_DNS",
-            "severity": "error",
-            "title": "Проблема сети или DNS до серверов Google API",
-            "hint": network_res.get("message", "Проверьте DNS / VPN."),
-        })
+        if network_res.get("loopback_hijack"):
+            problems.append({
+                "code": "LOOPBACK_PROXY_CONFLICT",
+                "severity": "error",
+                "title": f"Локальный перехват доменов Google API ({', '.join(network_res['loopback_hijack'])})",
+                "hint": "Остался конфликт со сторонним прокси-патчером или запись в файле hosts (127.x). Нажмите «Починить DNS» или выполните очистку следов (--cleanup).",
+            })
+        else:
+            problems.append({
+                "code": "NETWORK_OR_DNS",
+                "severity": "error",
+                "title": "Проблема сети или DNS до серверов Google API",
+                "hint": network_res.get("message", "Проверьте DNS / VPN."),
+            })
 
     if any(m in joined_errors for m in _ELIGIBILITY_ERROR_MARKERS):
         problems.append({
@@ -1087,11 +1095,20 @@ def analyze_antigravity_launch(roots=None, targets=None, check_network=True):
         targets = discover_all()
     sources = discover_antigravity_log_sources(roots=roots)
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    def _scan_legacy_safe():
+        try:
+            from patcher.core.cleanup import scan_legacy_traces
+            tpaths = [t.get("path") for t in (targets or []) if t.get("path")]
+            return scan_legacy_traces(target_paths=tpaths, check_tasks=True)
+        except Exception:
+            return {"tasks": [], "autostart_files": [], "shortcuts": [], "dirs": [], "orphan_files": [], "loopback_hosts": [], "total": 0}
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
         dev_fut = pool.submit(collect_device_profile, targets)
         net_fut = pool.submit(check_network_diagnostics, 3.0) if check_network else None
         guard_fut = pool.submit(get_autostart_status)
         procs_fut = pool.submit(_list_running_antigravity_processes)
+        legacy_fut = pool.submit(_scan_legacy_safe)
 
         ag2_raw = _read_tail_lines(sources["ag2_main"], max_lines=500) if sources["ag2_main"] else []
         ag2_update_history = _extract_ag2_update_history(ag2_raw) if ag2_raw else []
@@ -1118,6 +1135,7 @@ def analyze_antigravity_launch(roots=None, targets=None, check_network=True):
         network_res = net_fut.result() if net_fut is not None else None
         guard_st = guard_fut.result()
         running_procs = procs_fut.result()
+        legacy_traces = legacy_fut.result()
 
     problems = classify_problems(
         targets,
@@ -1128,6 +1146,13 @@ def analyze_antigravity_launch(roots=None, targets=None, check_network=True):
         recent_crashes,
         session_trace=session_trace,
     )
+    if legacy_traces and (legacy_traces.get("tasks") or legacy_traces.get("autostart_files")):
+        problems.append({
+            "code": "LEGACY_PATCHER_CONFLICT",
+            "severity": "warn",
+            "title": "Обнаружены следы автозапуска прошлых патчеров",
+            "hint": "Выполните очистку следов в DePatch (кнопка «Очистить следы» или флаг --cleanup), чтобы устранить конфликты.",
+        })
 
     if any(p["severity"] == "error" for p in problems):
         severity = "error"
@@ -1164,6 +1189,7 @@ def analyze_antigravity_launch(roots=None, targets=None, check_network=True):
         "recent_errors": recent_errors,
         "recent_crashes": recent_crashes,
         "problems": problems,
+        "legacy_traces": legacy_traces,
         "running_processes": running_procs,
         "sources": {k: sanitize_text(v) for k, v in sources.items() if v},
         "guard_logs": [sanitize_text(ln) for ln in read_guard_logs(limit=35)],
@@ -1234,6 +1260,21 @@ def build_diagnostic_report(analysis=None, trigger_reason="", extra_notes=None):
     if procs:
         proc_str = ", ".join(f"{k} x{v}" for k, v in sorted(procs.items()))
         lines.append(f"  Активные процессы: {proc_str}")
+    leg = analysis.get("legacy_traces") or {}
+    if leg.get("total"):
+        parts = []
+        if leg.get("tasks"):
+            parts.append(f"задачи: {', '.join(leg['tasks'])}")
+        if leg.get("autostart_files"):
+            parts.append(f"автозапуск: {len(leg['autostart_files'])}")
+        if leg.get("dirs"):
+            parts.append(f"папки: {len(leg['dirs'])}")
+        if leg.get("orphan_files"):
+            parts.append(f"временные файлы: {len(leg['orphan_files'])}")
+        if leg.get("loopback_hosts"):
+            parts.append(f"loopback hosts: {len(leg['loopback_hosts'])}")
+        if parts:
+            lines.append(f"  Следы прошлых патчеров: {'; '.join(parts)}")
     lines.append("")
 
     # 3. Этапы запуска, входа и чата Antigravity

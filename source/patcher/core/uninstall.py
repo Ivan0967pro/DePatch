@@ -68,9 +68,14 @@ def collect_uninstall_paths(current_exe=None):
         if appdata:
             shortcuts.append(os.path.join(appdata, "Microsoft", "Windows", "Start Menu", "Programs", "DePatch.lnk"))
 
-        for folder in (dl_dir, os.path.join(local_app, "DePatch") if local_app else ""):
+        for folder in (
+            dl_dir,
+            os.path.join(local_app, "DePatch") if local_app else "",
+            desktop,
+            os.path.join(home, "OneDrive", "Desktop"),
+        ):
             if folder and os.path.isdir(folder):
-                for pat in ("DePatch_Windows_*.exe", "DePatch_Windows_*.exe.update_*"):
+                for pat in ("DePatch_Windows_*.exe", "DePatch_Windows_*.exe.update_*", "DePatch.exe"):
                     for p in glob.glob(os.path.join(folder, pat)):
                         binaries.append(os.path.abspath(p))
         if local_app:

@@ -20,7 +20,12 @@ from patcher.core.engine import (
     get_protected_targets,
     ensure_protected_targets_initialized,
 )
-from patcher.utils.admin import is_admin, _posix_protected_pids
+from patcher.utils.admin import (
+    acquire_single_instance_lock,
+    is_admin,
+    release_single_instance_lock,
+    _posix_protected_pids,
+)
 from patcher.utils.file import fix_posix_permissions, get_posix_invoking_user_home
 
 WINDOWS_TASK_NAME = "DePatchUpdateGuard"
@@ -412,6 +417,38 @@ def _start_bg_log_monitor(stop_event):
     return t
 
 
+def _wait_files_stable(paths, max_wait_sec=6.0, step_sec=0.3):
+    """Адаптивно ждёт, пока установщик обновления закончит запись целевых файлов (быстро на SSD, надёжно на HDD)."""
+    if not paths:
+        return
+    prev = _stat_fingerprint(paths)
+    deadline = time.monotonic() + max(0.3, float(max_wait_sec))
+    stable_ticks = 0
+    while time.monotonic() < deadline:
+        time.sleep(step_sec)
+        now = _stat_fingerprint(paths)
+        all_readable = True
+        for p in paths:
+            if not p or not os.path.isfile(p):
+                continue
+            try:
+                if os.path.getsize(p) <= 0:
+                    all_readable = False
+                    break
+                with open(p, "rb") as f:
+                    f.read(4)
+            except OSError:
+                all_readable = False
+                break
+        if now == prev and all_readable:
+            stable_ticks += 1
+            if stable_ticks >= 2:
+                return
+        else:
+            stable_ticks = 0
+            prev = now
+
+
 def run_guard_loop(interval=None, max_iterations=None, enable_bg_monitor=None):
     """Лёгкий фоновый сторож: отслеживает защищённые цели через os.stat() и ведёт умные логи 24/7."""
     if interval is None:
@@ -427,6 +464,12 @@ def run_guard_loop(interval=None, max_iterations=None, enable_bg_monitor=None):
     if enable_bg_monitor is None:
         enable_bg_monitor = max_iterations is None
 
+    # Межпроцессная блокировка: исключает одновременную работу двух копий Update Guard
+    use_instance_lock = max_iterations is None
+    if use_instance_lock:
+        if not acquire_single_instance_lock("DePatch_Guard", wait_sec=1.5):
+            return
+
     my_pid = os.getpid()
     _write_guard_pid(my_pid)
     append_guard_log(f"DePatch Update Guard v{VERSION} запущен (PID {my_pid}, интервал проверки: {interval} сек).")
@@ -441,6 +484,7 @@ def run_guard_loop(interval=None, max_iterations=None, enable_bg_monitor=None):
         cur_protected = get_protected_targets() or []
         last_fp = _stat_fingerprint(resolve_watch_paths(only_targets=cur_protected)) if cur_protected else {}
         iterations = 0
+        last_repatch_ts = 0.0
 
         while max_iterations is None or iterations < max_iterations:
             time.sleep(interval)
@@ -449,19 +493,20 @@ def run_guard_loop(interval=None, max_iterations=None, enable_bg_monitor=None):
                 next_protected = get_protected_targets()
                 if next_protected is None:
                     next_protected = cur_protected
-                cur_fp = _stat_fingerprint(resolve_watch_paths(only_targets=next_protected)) if next_protected else {}
+                watch_paths = resolve_watch_paths(only_targets=next_protected) if next_protected else []
+                cur_fp = _stat_fingerprint(watch_paths) if watch_paths else {}
                 changed = (cur_fp != last_fp) or (next_protected != cur_protected)
                 if next_protected and (changed or pending_retry):
                     if cur_fp != last_fp:
-                        # Ждём стабилизации размера/mtime, чтобы установщик обновления завершил запись файла
-                        prev_check = cur_fp
-                        for _ in range(5):
-                            time.sleep(0.5)
-                            now_check = _stat_fingerprint(resolve_watch_paths(only_targets=next_protected))
-                            if now_check == prev_check:
-                                break
-                            prev_check = now_check
+                        _wait_files_stable(watch_paths, max_wait_sec=6.0, step_sec=0.3)
+                    # Защита от лимита MAX_RESTARTS=3 в Electron languageServer.js (не чаще 1 авто-повтора в 15с)
+                    if not changed and pending_retry and (time.monotonic() - last_repatch_ts) < 15.0:
+                        cur_protected = next_protected
+                        last_fp = cur_fp
+                        continue
                     res = run_guard_once(auto_close=False, quiet_errors=(pending_retry and not changed))
+                    if res and res.get("repatched"):
+                        last_repatch_ts = time.monotonic()
                     pending_retry = not bool(res and res.get("ok", True))
                     next_protected = get_protected_targets() or []
                     cur_fp = _stat_fingerprint(resolve_watch_paths(only_targets=next_protected)) if next_protected else {}
@@ -479,6 +524,8 @@ def run_guard_loop(interval=None, max_iterations=None, enable_bg_monitor=None):
     finally:
         bg_mon_stop.set()
         _clear_guard_pid(expected_pid=my_pid)
+        if use_instance_lock:
+            release_single_instance_lock("DePatch_Guard")
 
 
 def _real_home():
@@ -615,6 +662,16 @@ def ensure_guard_enabled_by_default():
 def install_autostart():
     """Включает фоновую авто-защиту Update Guard для Windows, Ubuntu/Linux или macOS."""
     _set_guard_opt_out(False)
+    try:
+        from patcher.core.cleanup import cleanup_legacy_traces
+        cleanup_legacy_traces(
+            remove_legacy_dirs=False,
+            kill_legacy_processes=True,
+            remove_legacy_autostart=True,
+            clean_loopback_hosts=False,
+        )
+    except Exception:
+        pass
     cfg = load_config()
     cfg["guard_version"] = VERSION
     if cfg.get("guard_interval_sec") == 15:

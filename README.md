@@ -1,4 +1,4 @@
-# DePatch (`v1.0.1`)
+# DePatch (`v1.0.2`)
 
 **Русский** | [English](README.en.md)
 
@@ -91,6 +91,7 @@ depatch --fix-dns       # безопасно починить сбой DNS / hos
 depatch --restore-dns   # вернуть прежние настройки DNS / hosts
 depatch --watch-launch  # отслеживать запуск и вход Antigravity
 depatch --clear-logs    # очистить журнал DePatch
+depatch --cleanup       # удалить следы прошлых патчеров, конфликты автозапуска и временные файлы
 depatch --uninstall     # полностью удалить DePatch с подтверждением
 ```
 

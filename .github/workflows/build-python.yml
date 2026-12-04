@@ -110,6 +110,8 @@ jobs:
           --hidden-import=patcher.core.guard
           --hidden-import=patcher.core.diagnostics
           --hidden-import=patcher.core.uninstall
+          --hidden-import=patcher.core.cleanup
+          --hidden-import=patcher.utils.binary
           --version-file=version.txt
           main.py
         working-directory: source
@@ -157,6 +159,8 @@ jobs:
           --hidden-import=patcher.core.guard
           --hidden-import=patcher.core.diagnostics
           --hidden-import=patcher.core.uninstall
+          --hidden-import=patcher.core.cleanup
+          --hidden-import=patcher.utils.binary
           --version-file=version.txt
           main.py
         working-directory: source
@@ -221,6 +225,8 @@ jobs:
           --hidden-import=patcher.core.guard
           --hidden-import=patcher.core.diagnostics
           --hidden-import=patcher.core.uninstall
+          --hidden-import=patcher.core.cleanup
+          --hidden-import=patcher.utils.binary
           --clean
           main.py
         working-directory: source
@@ -285,6 +291,8 @@ jobs:
           --hidden-import=patcher.core.guard
           --hidden-import=patcher.core.diagnostics
           --hidden-import=patcher.core.uninstall
+          --hidden-import=patcher.core.cleanup
+          --hidden-import=patcher.utils.binary
           --clean
           main.py
         working-directory: source
@@ -335,6 +343,8 @@ jobs:
             --hidden-import=patcher.core.guard \
             --hidden-import=patcher.core.diagnostics \
             --hidden-import=patcher.core.uninstall \
+            --hidden-import=patcher.core.cleanup \
+            --hidden-import=patcher.utils.binary \
             --clean \
             main.py || pyinstaller --onefile \
             --name="DePatch_macOS" \
@@ -348,6 +358,8 @@ jobs:
             --hidden-import=patcher.core.guard \
             --hidden-import=patcher.core.diagnostics \
             --hidden-import=patcher.core.uninstall \
+            --hidden-import=patcher.core.cleanup \
+            --hidden-import=patcher.utils.binary \
             --clean \
             main.py
 
@@ -416,7 +428,8 @@ jobs:
             - **Все компоненты Google Antigravity:** Antigravity 2.0 (`language_server`, x64/ARM64), Antigravity IDE, CLI (`agy`) и расширение VS Code (совместимо с Rudex).
             - **Фоновая работа 24/7 (даже при закрытом окне):** `Update Guard` отслеживает обновления каждые 3 секунды, восстанавливает доступ через горячую замену `language_server.exe` без закрытия Antigravity и параллельно ведёт **умные логи** в фоне (`guard.log` и `session_trace.log`).
             - **Безопасное исправление DNS / `hosts` в 1 клик:** автоматически выявляет `no such host` / сломанные прокси-DNS, аккуратно правит конфликтующие записи (с бэкапом, автооткатом при сбое и кнопкой **«Вернуть мой DNS»**) и перезапускает `language_server` для мгновенной загрузки моделей.
-            - **Ускорение и стабильность:** stat-кэш сканирования компонентов, параллельная сетевая диагностика, мгновенное чтение DNS из реестра Windows (без cold-start PowerShell), точечная запись бинарных правок `<2 мс` и мгновенная синхронизация карточек GUI после фонового восстановления.
+            - **Ускорение и точность на всех устройствах:** парсер секций PE/ELF/Mach-O + Go `pclntab` (скан только `.text`), проверенный дисковый кэш смещений (`~5 мс` на старте), потоковая запись на POSIX (`~4 МБ` RAM), single-instance lock без дубликатов окон и обход rate-limit GitHub API при самообновлении.
+            - **Удаление следов прошлых патчеров и конфликтов (`--cleanup` / кнопка «Очистить следы»):** безопасно убирает старые задачи/автозапуск (`OpenAGPatcher*`, `EligibilityPatcher*`), осиротевшие хвосты и loopback-перехват `127.x` в `hosts` (с бэкапом и откатом).
             - **Самообновление в 1 клик прямо в окне:** скачивание релиза с GitHub с проверкой SHA-256, синхронизация копий, ярлыков/иконок (Windows, Linux, macOS) и автоматический перезапуск окна.
             - **Полное удаление DePatch с подтверждением:** кнопка **«Удалить DePatch»** внизу окна (и флаг `--uninstall`) открывает диалог подтверждения с опциями отката изменений Antigravity и DNS/hosts, останавливает Update Guard и аккуратно удаляет ярлыки, `~/.depatch` и исполняемые файлы.
 

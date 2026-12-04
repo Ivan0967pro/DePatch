@@ -6,7 +6,7 @@ import threading
 import webbrowser
 
 from patcher.constants import APP_NAME, VERSION, DOWNLOAD_URL
-from patcher.utils.admin import is_admin
+from patcher.utils.admin import is_admin, release_single_instance_lock
 from patcher.utils.update import (
     REPO_URL,
     RELEASES_URL,
@@ -15,6 +15,7 @@ from patcher.utils.update import (
     get_last_release_info,
     perform_self_update,
     cleanup_stale_update_files,
+    notify_windows_shell_icon_refresh,
     sync_desktop_shortcuts,
 )
 from patcher.core.engine import (
@@ -558,6 +559,14 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._link_net.bind("<Enter>", lambda _e: self._link_net.configure(fg=THEME["text"]))
             self._link_net.bind("<Leave>", lambda _e: self._link_net.configure(fg=THEME["text_sec"]))
 
+            self._link_cleanup = tk.Label(
+                f_links, text="Очистить следы", bg=THEME["bg"], fg=THEME["text_sec"], font=fonts["small"], cursor="hand2"
+            )
+            self._link_cleanup.pack(side="left", padx=(0, 14))
+            self._link_cleanup.bind("<Button-1>", lambda _e: self._on_cleanup_legacy())
+            self._link_cleanup.bind("<Enter>", lambda _e: self._link_cleanup.configure(fg=THEME["text"]))
+            self._link_cleanup.bind("<Leave>", lambda _e: self._link_cleanup.configure(fg=THEME["text_sec"]))
+
             self._link_update = tk.Label(
                 f_links, text="Проверить обновления", bg=THEME["bg"], fg=THEME["text_sec"], font=fonts["small"], cursor="hand2"
             )
@@ -862,24 +871,57 @@ def run_gui(skip_update_check=False, _test_hook=None):
 
         def _startup_init(self):
             def _work():
-                cleanup_stale_update_files()
-                if getattr(sys, "frozen", False):
-                    sync_desktop_shortcuts(create_if_missing=False, sync_copies=True)
-                guard_init = ensure_guard_enabled_by_default()
-                st = self._collect_state()
-                st["guard_auto_installed"] = guard_init.get("auto_installed", False)
-                return st
+                # 1-я фаза (быстрая): собираем состояние компонентов (с проверенным дисковым кэшем <1 мс)
+                return self._collect_state()
+
+            def _bg_housekeeping(target_paths):
+                changed_any = False
+                try:
+                    cleanup_stale_update_files()
+                    if os.environ.get("DEPATCH_RELAUNCH") == "1":
+                        notify_windows_shell_icon_refresh()
+                    if getattr(sys, "frozen", False):
+                        sync_desktop_shortcuts(create_if_missing=False, sync_copies=True)
+                except Exception:
+                    pass
+                try:
+                    from patcher.core.cleanup import cleanup_legacy_traces
+                    cl_res = cleanup_legacy_traces(
+                        target_paths=target_paths,
+                        remove_legacy_dirs=False,
+                        kill_legacy_processes=True,
+                        remove_legacy_autostart=True,
+                        clean_loopback_hosts=False,
+                    )
+                    if cl_res.get("count", 0) > 0:
+                        append_guard_log(
+                            f"[Очистка] Автоматически устранено следов прошлых патчеров: {cl_res['count']}."
+                        )
+                        changed_any = True
+                except Exception:
+                    pass
+                try:
+                    guard_init = ensure_guard_enabled_by_default()
+                    if guard_init.get("auto_installed"):
+                        changed_any = True
+                        self.root.after(
+                            0,
+                            lambda: self._set_status(
+                                "Готово. Авто-защита Update Guard включена по умолчанию.",
+                                THEME["ok"],
+                            ),
+                        )
+                except Exception:
+                    pass
+                if changed_any:
+                    self.root.after(0, self._refresh_state_quiet)
 
             def _done(st):
                 self._render_state(st)
                 found_cnt = sum(1 for t in st["targets"] if t["found"])
-                if st.get("guard_auto_installed"):
-                    self._set_status(
-                        f"Готово. Найдено компонентов: {found_cnt}. Авто-защита включена по умолчанию.",
-                        THEME["ok"],
-                    )
-                else:
-                    self._set_status(f"Готово. Найдено компонентов: {found_cnt}.", THEME["text_sec"])
+                self._set_status(f"Готово. Найдено компонентов: {found_cnt}.", THEME["text_sec"])
+                target_paths = [t.get("path") for t in st["targets"] if t.get("path")]
+                threading.Thread(target=_bg_housekeeping, args=(target_paths,), daemon=True).start()
                 if not skip_update_check:
                     threading.Thread(target=self._bg_update_check, daemon=True).start()
                 threading.Thread(target=self._bg_network_check, daemon=True).start()
@@ -889,7 +931,7 @@ def run_gui(skip_update_check=False, _test_hook=None):
                     self._sync_watch_ui(active=False)
                 self._schedule_log_poll()
 
-            self._run_async("Сканирование компонентов и проверка Update Guard...", _work, _done)
+            self._run_async("Сканирование компонентов...", _work, _done)
 
         def _bg_update_check(self):
             check_for_updates(silent=True)
@@ -904,12 +946,16 @@ def run_gui(skip_update_check=False, _test_hook=None):
                 pass
 
         def _render_net_banner(self, net_res):
-            if isinstance(net_res, dict) and not net_res.get("ok") and net_res.get("dns_failed"):
-                failed = ", ".join(net_res.get("dns_failed") or [])
-                if net_res.get("suspected_proxy_dns") or net_res.get("hosts_overrides"):
-                    txt = f"Сбой DNS: сторонний DNS/hosts ломает {failed} (модели не загрузятся)"
+            if isinstance(net_res, dict) and not net_res.get("ok") and (net_res.get("dns_failed") or net_res.get("loopback_hijack")):
+                if net_res.get("loopback_hijack"):
+                    hij = ", ".join(net_res.get("loopback_hijack") or [])
+                    txt = f"Конфликт прокси/hosts: {hij} (след прошлого патчера)"
                 else:
-                    txt = f"Ошибка DNS (no such host) для {failed} — модели не загрузятся"
+                    failed = ", ".join(net_res.get("dns_failed") or [])
+                    if net_res.get("suspected_proxy_dns") or net_res.get("hosts_overrides"):
+                        txt = f"Сбой DNS: сторонний DNS/hosts ломает {failed} (модели не загрузятся)"
+                    else:
+                        txt = f"Ошибка DNS (no such host) для {failed} — модели не загрузятся"
                 self._net_label.configure(text=txt)
                 self._net_fix_btn.set_enabled(not self._busy)
                 anchor = self._upd_wrap if self._upd_wrap.winfo_manager() else self._header_divider
@@ -1409,6 +1455,54 @@ def run_gui(skip_update_check=False, _test_hook=None):
 
             self._run_async("Проверка файлов Update Guard...", _work, _done)
 
+        def _on_cleanup_legacy(self):
+            if self._busy:
+                return
+            ok_confirm = messagebox.askyesno(
+                "Очистка следов прошлых патчеров",
+                "DePatch найдёт и безопасно удалит конфликтующие следы прошлых реализаций:\n\n"
+                "•  Старые задачи Планировщика и автозапуск (OpenAGPatcher, EligibilityPatcher и др.)\n"
+                "•  Старые каталоги настроек и ярлыки прошлых патчеров\n"
+                "•  Временные хвосты обновлений и горячей замены\n"
+                "•  Конфликтующие loopback-записи (127.x) googleapis.com в hosts (с бэкапом)\n\n"
+                "Рабочие резервные копии DePatch (.agybak / .bak) останутся нетронутыми.\n"
+                "Выполнить очистку?",
+                parent=self.root,
+            )
+            if not ok_confirm:
+                return
+
+            def _work():
+                from patcher.core.cleanup import cleanup_legacy_traces
+                targets = [t.get("path") for t in ((self._state or {}).get("targets") or []) if t.get("path")]
+                res = cleanup_legacy_traces(
+                    target_paths=targets,
+                    remove_legacy_dirs=True,
+                    kill_legacy_processes=True,
+                    remove_legacy_autostart=True,
+                    clean_loopback_hosts=True,
+                )
+                for act in res.get("actions") or []:
+                    append_guard_log(f"[Очистка] {act}")
+                for er in res.get("errors") or []:
+                    append_guard_log(f"[Очистка · ошибка] {er}")
+                net = check_network_diagnostics(timeout=2.5)
+                return res, net, self._collect_state()
+
+            def _done(payload):
+                res, net, st = payload
+                self._render_state(st)
+                self._render_net_banner(net)
+                cnt = res.get("count", 0)
+                if not res.get("ok"):
+                    self._set_status(f"Очистка завершена с предупреждениями (удалено: {cnt}).", THEME["warn"])
+                elif cnt > 0:
+                    self._set_status(f"Конфликты и следы прошлых патчеров очищены (элементов: {cnt}).", THEME["ok"])
+                else:
+                    self._set_status("Следов прошлых патчеров и конфликтов не найдено — система чиста.", THEME["ok"])
+
+            self._run_async("Очистка следов прошлых патчеров...", _work, _done)
+
         def _on_check_network(self):
             def _work():
                 res = check_network_diagnostics()
@@ -1722,6 +1816,7 @@ def run_gui(skip_update_check=False, _test_hook=None):
                 self.root.destroy()
             except Exception:
                 pass
+            release_single_instance_lock("DePatch_GUI")
             os._exit(0)
 
         def _open_uninstall_dialog(self, _modal=True):

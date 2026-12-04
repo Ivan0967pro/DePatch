@@ -92,8 +92,36 @@ def _parse_version(v):
     return tuple(parts)
 
 
+def _fetch_latest_release_via_redirect(timeout=5):
+    """Запасной канал получения последнего релиза без GitHub API rate-limit (через 302 редирект /releases/latest)."""
+    url = f"{RELEASES_URL}/latest"
+    req = urllib.request.Request(url, headers={"User-Agent": f"DePatch/{VERSION}"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            final_url = resp.geturl() or ""
+        marker = "/releases/tag/"
+        if marker not in final_url:
+            return None
+        tag = final_url.split(marker, 1)[1].split("?", 1)[0].split("#", 1)[0].strip("/")
+        if not tag:
+            return None
+        expected = get_expected_asset_name()
+        dl_base = f"https://github.com/{GITHUB_REPO}/releases/download/{tag}"
+        return {
+            "tag": tag,
+            "html_url": f"{RELEASES_URL}/tag/{tag}",
+            "assets": [
+                {"name": expected, "url": f"{dl_base}/{expected}", "size": 0},
+                {"name": "SHA256SUMS.txt", "url": f"{dl_base}/SHA256SUMS.txt", "size": 0},
+            ],
+            "zipball_url": f"https://github.com/{GITHUB_REPO}/archive/refs/tags/{tag}.zip",
+        }
+    except Exception:
+        return None
+
+
 def _fetch_latest_release_info(timeout=5):
-    """Fetch latest release metadata from GitHub API. Returns dict or None."""
+    """Fetch latest release metadata from GitHub API with rate-limit fallback via HTML redirect."""
     req = urllib.request.Request(API_URL, headers={
         "Accept": "application/vnd.github.v3+json",
         "User-Agent": f"DePatch/{VERSION}",
@@ -103,7 +131,7 @@ def _fetch_latest_release_info(timeout=5):
             data = json.loads(resp.read().decode("utf-8"))
             tag = (data.get("tag_name") or "").strip()
             if not tag:
-                return None
+                return _fetch_latest_release_via_redirect(timeout=timeout)
             html_url = (data.get("html_url") or "").strip() or RELEASES_URL
             assets = []
             for a in data.get("assets") or []:
@@ -120,7 +148,7 @@ def _fetch_latest_release_info(timeout=5):
                 "zipball_url": f"https://github.com/{GITHUB_REPO}/archive/refs/tags/{tag}.zip",
             }
     except Exception:
-        return None
+        return _fetch_latest_release_via_redirect(timeout=timeout)
 
 
 def _fetch_latest_release(timeout=5):
@@ -231,41 +259,52 @@ def _fetch_expected_sha256(sums_url, asset_name, timeout=10):
         return None
 
 
-def _download_file(url, dest_path, on_progress=None, timeout=60):
-    """Скачивает файл по HTTPS, вычисляет SHA-256 и отдаёт прогресс в on_progress(done, total)."""
+def _download_file(url, dest_path, on_progress=None, timeout=60, retries=2):
+    """Скачивает файл по HTTPS (с ретраями и буфером 256 КБ), вычисляет SHA-256 и отдаёт прогресс."""
     req = urllib.request.Request(url, headers={
         "User-Agent": f"DePatch/{VERSION}",
         "Accept": "application/octet-stream",
     })
-    h = hashlib.sha256()
-    downloaded = 0
-    last_cb = 0.0
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        total_hdr = resp.headers.get("Content-Length")
-        total = int(total_hdr) if (total_hdr and total_hdr.isdigit()) else 0
-        with open(dest_path, "wb") as f:
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                f.write(chunk)
-                h.update(chunk)
-                downloaded += len(chunk)
-                now = time.monotonic()
-                if on_progress and (now - last_cb >= 0.08 or (total and downloaded >= total)):
-                    last_cb = now
-                    try:
-                        on_progress(downloaded, total)
-                    except Exception:
-                        pass
-            f.flush()
-            os.fsync(f.fileno())
-    if on_progress:
+    last_err = None
+    for attempt in range(max(1, int(retries))):
+        h = hashlib.sha256()
+        downloaded = 0
+        last_cb = 0.0
         try:
-            on_progress(downloaded, total or downloaded)
-        except Exception:
-            pass
-    return downloaded, h.hexdigest().lower()
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                total_hdr = resp.headers.get("Content-Length")
+                total = int(total_hdr) if (total_hdr and total_hdr.isdigit()) else 0
+                with open(dest_path, "wb") as f:
+                    while True:
+                        chunk = resp.read(262144)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        h.update(chunk)
+                        downloaded += len(chunk)
+                        now = time.monotonic()
+                        if on_progress and (now - last_cb >= 0.08 or (total and downloaded >= total)):
+                            last_cb = now
+                            try:
+                                on_progress(downloaded, total)
+                            except Exception:
+                                pass
+                    f.flush()
+                    os.fsync(f.fileno())
+            if total and downloaded < total:
+                raise IOError(f"неполная загрузка ({downloaded} из {total} байт)")
+            if on_progress:
+                try:
+                    on_progress(downloaded, total or downloaded)
+                except Exception:
+                    pass
+            return downloaded, h.hexdigest().lower()
+        except Exception as e:
+            last_err = e
+            if attempt + 1 < max(1, int(retries)):
+                time.sleep(0.6 * (attempt + 1))
+                continue
+            raise last_err
 
 
 def _write_installed_release_tag(tag):
@@ -336,6 +375,14 @@ def _known_windows_install_copies(asset_name, exclude_path=""):
     if local_app:
         candidates.append(os.path.join(local_app, "DePatch", asset_name))
 
+    for desk_dir in (
+        os.path.join(os.path.expanduser("~"), "Desktop"),
+        os.path.join(os.path.expanduser("~"), "OneDrive", "Desktop"),
+    ):
+        if os.path.isdir(desk_dir):
+            candidates.append(os.path.join(desk_dir, asset_name))
+            candidates.append(os.path.join(desk_dir, "DePatch.exe"))
+
     excl_norm = os.path.normcase(os.path.abspath(exclude_path)) if exclude_path else ""
     out = []
     seen = set()
@@ -348,6 +395,21 @@ def _known_windows_install_copies(asset_name, exclude_path=""):
         if os.path.isfile(ap):
             out.append(ap)
     return out
+
+
+def notify_windows_shell_icon_refresh():
+    """Мгновенно (<0.1 мс) обновляет кэш иконок Проводника Windows через shell32.SHChangeNotify (без csc.exe)."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        shell32 = ctypes.windll.shell32
+        shell32.SHChangeNotify.argtypes = [ctypes.c_long, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
+        shell32.SHChangeNotify.restype = None
+        shell32.SHChangeNotify(0x08000000, 0x0000, None, None)  # SHCNE_ASSOCCHANGED
+        return True
+    except Exception:
+        return False
 
 
 def sync_desktop_shortcuts(exe_path=None, create_if_missing=False, sync_copies=True):
@@ -376,56 +438,63 @@ def sync_desktop_shortcuts(exe_path=None, create_if_missing=False, sync_copies=T
                 except OSError:
                     pass
 
-        ps = (
-            "$ErrorActionPreference = 'SilentlyContinue'\n"
-            "$exe = $env:DEPATCH_LNK_EXE\n"
-            "$createMissing = ($env:DEPATCH_LNK_CREATE -eq '1')\n"
-            "$wd = Split-Path -Parent $exe\n"
-            "$wsh = New-Object -ComObject WScript.Shell\n"
-            "$desktop = [Environment]::GetFolderPath('Desktop')\n"
-            "$startMenu = Join-Path ([Environment]::GetFolderPath('Programs')) 'DePatch.lnk'\n"
-            "$deskLnk = Join-Path $desktop 'DePatch.lnk'\n"
-            "$targets = @()\n"
-            "if ($createMissing -or (Test-Path -LiteralPath $deskLnk)) { $targets += $deskLnk }\n"
-            "if (Test-Path -LiteralPath $startMenu) { $targets += $startMenu }\n"
-            "$cnt = 0\n"
-            "foreach ($lnk in $targets) {\n"
-            "  try {\n"
-            "    $sc = $wsh.CreateShortcut($lnk)\n"
-            "    $sc.TargetPath = $exe\n"
-            "    $sc.WorkingDirectory = $wd\n"
-            "    $sc.IconLocation = \"$exe,0\"\n"
-            "    $sc.Description = 'DePatch — Google Antigravity'\n"
-            "    $sc.Save()\n"
-            "    $cnt++\n"
-            "  } catch {}\n"
-            "}\n"
-            "if ($cnt -gt 0) {\n"
-            "  try {\n"
-            "    Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class ShNotify { [DllImport(\"shell32.dll\")] public static extern void SHChangeNotify(int e, uint f, IntPtr a, IntPtr b); }' -ErrorAction SilentlyContinue\n"
-            "    [ShNotify]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)\n"
-            "  } catch {}\n"
-            "}\n"
-            "Write-Output $cnt\n"
-        )
-        encoded = base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
-        env = os.environ.copy()
-        env["DEPATCH_LNK_EXE"] = exe_path
-        env["DEPATCH_LNK_CREATE"] = "1" if create_if_missing else "0"
-        try:
-            r = subprocess.run(
-                ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
-                env=env,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=10,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        # Проверяем, нужно ли вообще дёргать PowerShell для ярлыков (быстрая проверка наличия .lnk)
+        home = os.path.expanduser("~")
+        desktop_lnk = os.path.join(home, "Desktop", "DePatch.lnk")
+        onedrive_lnk = os.path.join(home, "OneDrive", "Desktop", "DePatch.lnk")
+        appdata = os.environ.get("APPDATA", "")
+        start_lnk = os.path.join(appdata, "Microsoft", "Windows", "Start Menu", "Programs", "DePatch.lnk") if appdata else ""
+        has_any_lnk = any(p and os.path.isfile(p) for p in (desktop_lnk, onedrive_lnk, start_lnk))
+
+        if create_if_missing or has_any_lnk or synced_copies > 0:
+            ps = (
+                "$ErrorActionPreference = 'SilentlyContinue'\n"
+                "$exe = $env:DEPATCH_LNK_EXE\n"
+                "$createMissing = ($env:DEPATCH_LNK_CREATE -eq '1')\n"
+                "$wd = Split-Path -Parent $exe\n"
+                "$wsh = New-Object -ComObject WScript.Shell\n"
+                "$desktop = [Environment]::GetFolderPath('Desktop')\n"
+                "$startMenu = Join-Path ([Environment]::GetFolderPath('Programs')) 'DePatch.lnk'\n"
+                "$deskLnk = Join-Path $desktop 'DePatch.lnk'\n"
+                "$targets = @()\n"
+                "if ($createMissing -or (Test-Path -LiteralPath $deskLnk)) { $targets += $deskLnk }\n"
+                "if (Test-Path -LiteralPath $startMenu) { $targets += $startMenu }\n"
+                "$cnt = 0\n"
+                "foreach ($lnk in $targets) {\n"
+                "  try {\n"
+                "    $sc = $wsh.CreateShortcut($lnk)\n"
+                "    if ($sc.TargetPath -ne $exe -or $sc.IconLocation -ne \"$exe,0\" -or $sc.WorkingDirectory -ne $wd) {\n"
+                "      $sc.TargetPath = $exe\n"
+                "      $sc.WorkingDirectory = $wd\n"
+                "      $sc.IconLocation = \"$exe,0\"\n"
+                "      $sc.Description = 'DePatch — Google Antigravity'\n"
+                "      $sc.Save()\n"
+                "      $cnt++\n"
+                "    }\n"
+                "  } catch {}\n"
+                "}\n"
+                "Write-Output $cnt\n"
             )
-            if r.returncode == 0 and (r.stdout or "").strip().isdigit():
-                updated_shortcuts = int(r.stdout.strip())
-        except Exception:
-            pass
+            encoded = base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
+            env = os.environ.copy()
+            env["DEPATCH_LNK_EXE"] = exe_path
+            env["DEPATCH_LNK_CREATE"] = "1" if create_if_missing else "0"
+            try:
+                r = subprocess.run(
+                    ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=10,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                )
+                if r.returncode == 0 and (r.stdout or "").strip().isdigit():
+                    updated_shortcuts = int(r.stdout.strip())
+            except Exception:
+                pass
+            if updated_shortcuts > 0 or synced_copies > 0:
+                notify_windows_shell_icon_refresh()
         return {"ok": True, "updated_shortcuts": updated_shortcuts, "synced_copies": synced_copies}
 
     # macOS: обновляем ярлыки-лаунчеры DePatch.command, если пользователь ставил через быстрый установщик
@@ -553,10 +622,9 @@ def _spawn_windows_self_replace(src_path, dst_path):
         "      $sc.Description = 'DePatch — Google Antigravity'\n"
         "      $sc.Save()\n"
         "    }\n"
-        "    Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class ShNotify { [DllImport(\"shell32.dll\")] public static extern void SHChangeNotify(int e, uint f, IntPtr a, IntPtr b); }' -ErrorAction SilentlyContinue\n"
-        "    [ShNotify]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)\n"
-        "    Write-UpdLog 'Desktop shortcut and icon cache refreshed.'\n"
+        "    Write-UpdLog 'Desktop shortcuts refreshed.'\n"
         "  } catch { Write-UpdLog \"Shortcut update warning: $_\" }\n"
+        "  $env:DEPATCH_RELAUNCH = '1'\n"
         "  try {\n"
         "    Start-Process -FilePath $dst -WorkingDirectory $wd -ErrorAction Stop\n"
         "    Write-UpdLog \"Relaunched: $dst\"\n"
@@ -651,14 +719,16 @@ def _relaunch_source_process():
         if os.path.isfile(pyw) and "--cli" not in sys.argv:
             py = pyw
     cmd = [py] + list(sys.argv)
+    env = os.environ.copy()
+    env["DEPATCH_RELAUNCH"] = "1"
     if os.name == "nt":
         flags = (
             getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
         )
-        subprocess.Popen(cmd, creationflags=flags, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.Popen(cmd, env=env, creationflags=flags, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
-        subprocess.Popen(cmd, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.Popen(cmd, env=env, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def perform_self_update(release_info=None, on_progress=None, on_status=None):
@@ -775,9 +845,12 @@ def perform_self_update(release_info=None, on_progress=None, on_status=None):
                 if sys.platform == "darwin":
                     subprocess.run(["xattr", "-d", "com.apple.quarantine", target_exe], capture_output=True, timeout=5)
                 sync_desktop_shortcuts(target_exe, create_if_missing=False, sync_copies=False)
+                env = os.environ.copy()
+                env["DEPATCH_RELAUNCH"] = "1"
                 subprocess.Popen(
                     [target_exe],
                     cwd=os.path.dirname(target_exe),
+                    env=env,
                     start_new_session=True,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,

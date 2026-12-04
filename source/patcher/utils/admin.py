@@ -104,3 +104,115 @@ def terminate_processes(names):
         except Exception:
             pass
     return success
+
+
+_INSTANCE_LOCKS = {}
+
+
+def focus_existing_window(title_prefix="DePatch"):
+    """На Windows находит уже открытое окно приложения по префиксу заголовка и выводит на передний план."""
+    if os.name != "nt" or not title_prefix:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        found_hwnd = ctypes.c_void_p(0)
+        prefix_low = title_prefix.lower()
+
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def _cb(hwnd, _lparam):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0 or length > 256:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            if buf.value.lower().startswith(prefix_low):
+                found_hwnd.value = hwnd
+                return False
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+        if found_hwnd.value:
+            SW_RESTORE = 9
+            user32.ShowWindow(found_hwnd.value, SW_RESTORE)
+            user32.SetForegroundWindow(found_hwnd.value)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def acquire_single_instance_lock(name="DePatch_GUI", wait_sec=0.0):
+    """Захватывает межпроцессную блокировку, предотвращая запуск дубликатов GUI или Update Guard.
+
+    Возвращает True, если блокировка захвачена, иначе False.
+    """
+    import time
+
+    if name in _INSTANCE_LOCKS:
+        return True
+
+    deadline = time.monotonic() + max(0.0, float(wait_sec or 0.0))
+
+    if os.name == "nt":
+        k32 = ctypes.windll.kernel32
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_bool
+        mutex_name = f"Local\\{name}"
+        while True:
+            handle = k32.CreateMutexW(None, False, mutex_name)
+            last_err = k32.GetLastError()
+            if handle:
+                if last_err == 183:  # ERROR_ALREADY_EXISTS
+                    k32.CloseHandle(handle)
+                    if time.monotonic() < deadline:
+                        time.sleep(0.15)
+                        continue
+                    return False
+                _INSTANCE_LOCKS[name] = ("nt", handle)
+                return True
+            return True
+
+    import fcntl
+    from patcher.core.engine import get_state_dir
+
+    lock_dir = get_state_dir()
+    os.makedirs(lock_dir, exist_ok=True)
+    lock_path = os.path.join(lock_dir, f"{name}.lock")
+    while True:
+        f = open(lock_path, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            f.seek(0)
+            f.truncate()
+            f.write(str(os.getpid()))
+            f.flush()
+            _INSTANCE_LOCKS[name] = ("posix", f)
+            return True
+        except OSError:
+            f.close()
+            if time.monotonic() < deadline:
+                time.sleep(0.15)
+                continue
+            return False
+
+
+def release_single_instance_lock(name="DePatch_GUI"):
+    """Освобождает ранее захваченную межпроцессную блокировку экземпляра."""
+    entry = _INSTANCE_LOCKS.pop(name, None)
+    if not entry:
+        return
+    kind, obj = entry
+    try:
+        if kind == "nt":
+            ctypes.windll.kernel32.CloseHandle(obj)
+        else:
+            import fcntl
+            fcntl.flock(obj.fileno(), fcntl.LOCK_UN)
+            obj.close()
+    except Exception:
+        pass

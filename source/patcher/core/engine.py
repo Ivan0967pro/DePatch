@@ -20,7 +20,11 @@ from patcher.utils.file import (
     resign_macos_bundle,
     resign_macos_binary,
 )
-from patcher.utils.atomic import atomic_replace_posix, apply_patches_to_data
+from patcher.utils.atomic import (
+    atomic_patch_file_posix,
+    atomic_replace_posix,
+    apply_patches_to_data,
+)
 from patcher.utils.admin import is_admin, terminate_processes
 
 from patcher.manager.discovery import (
@@ -32,6 +36,8 @@ from patcher.manager.patcher import (
     BAK_EXT as MGR_BAK_EXT,
     MANAGER_GATE,
     resolve_manager_gates,
+    verify_manager_gate_hints,
+    get_detailed_status as get_mgr_detailed_status,
     _mapped as _mgr_mapped,
     get_status as get_mgr_status,
     is_locked as is_mgr_locked,
@@ -78,18 +84,112 @@ TARGET_ORDER = ("manager", "ide", "agy", "vscode")
 # Кэш результатов сканирования бинарей/JS по (kind, abspath, size, mtime_ns) для мгновенного повторного опроса
 _SCAN_CACHE = {}
 _SCAN_CACHE_LOCK = threading.Lock()
+_DISK_CACHE_SCHEMA = 2
+
+
+def _disk_scan_cache_path():
+    return os.path.join(get_state_dir(), "scan_cache.json")
+
+
+def _load_disk_scan_cache():
+    p = _disk_scan_cache_path()
+    if not os.path.isfile(p):
+        return {}
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and data.get("schema") == _DISK_CACHE_SCHEMA:
+            entries = data.get("entries")
+            if isinstance(entries, dict):
+                return entries
+    except Exception:
+        pass
+    return {}
+
+
+def _save_disk_scan_cache(entries):
+    p = _disk_scan_cache_path()
+    tmp = p + ".tmp"
+    try:
+        if len(entries) > 32:
+            keys = list(entries.keys())[-32:]
+            entries = {k: entries[k] for k in keys}
+        payload = {"schema": _DISK_CACHE_SCHEMA, "entries": entries}
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, p)
+        fix_posix_permissions(p)
+    except Exception:
+        try:
+            if os.path.isfile(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+
+
+def _scan_manager_fast(path):
+    """Сканирует language_server с проверенным дисковым кэшем смещений (<0.5 мс при повторном запуске).
+
+    Даже при попадании в дисковый кэш всегда читает и проверяет реальные байты вокруг сохранённых смещений.
+    """
+    if not path or not os.path.isfile(path):
+        return ("unknown", "")
+    norm = os.path.normcase(os.path.abspath(path))
+    try:
+        st = os.stat(path)
+        sig_size, sig_mtime = st.st_size, int(st.st_mtime_ns)
+    except OSError:
+        return ("unknown", "")
+
+    # 1. Пробуем проверенный дисковый кэш смещений (чтение 64 байт без mmap 210 МБ)
+    with _SCAN_CACHE_LOCK:
+        entries = _load_disk_scan_cache()
+        entry = entries.get(norm)
+    if (
+        isinstance(entry, dict)
+        and entry.get("size") == sig_size
+        and entry.get("mtime_ns") == sig_mtime
+        and entry.get("hints")
+    ):
+        verified = verify_manager_gate_hints(path, entry["hints"])
+        if verified is not None:
+            overall, _pg, full_desc, _vhints = verified
+            return (overall, full_desc)
+
+    # 2. Полный быстрый скан секции .text (PE/ELF/Mach-O + Go pclntab при коллизии)
+    overall, _pg, full_desc, hints = get_mgr_detailed_status(path)
+    if hints:
+        with _SCAN_CACHE_LOCK:
+            entries = _load_disk_scan_cache()
+            entries[norm] = {
+                "size": sig_size,
+                "mtime_ns": sig_mtime,
+                "hints": hints,
+            }
+            _save_disk_scan_cache(entries)
+    return (overall, full_desc)
 
 
 def invalidate_scan_cache(path=None):
-    """Сбрасывает кэш сканирования для конкретного файла или целиком."""
+    """Сбрасывает кэш сканирования (в памяти и на диске) для конкретного файла или целиком."""
     with _SCAN_CACHE_LOCK:
         if path is None:
             _SCAN_CACHE.clear()
+            try:
+                p = _disk_scan_cache_path()
+                if os.path.isfile(p):
+                    os.remove(p)
+            except OSError:
+                pass
             return
         norm = os.path.normcase(os.path.abspath(path))
         stale = [k for k in _SCAN_CACHE if k[1] == norm]
         for k in stale:
             _SCAN_CACHE.pop(k, None)
+        entries = _load_disk_scan_cache()
+        if norm in entries:
+            entries.pop(norm, None)
+            _save_disk_scan_cache(entries)
 
 
 def _cached_target_scan(kind, path, scanner):
@@ -252,19 +352,54 @@ def ensure_protected_targets_initialized(items=None):
     return set_protected_targets(already_patched)
 
 
+def _files_differ_fast(path_a, path_b):
+    """Быстро проверяет, различаются ли два файла, без полного чтения 400+ МБ при очевидном несовпадении."""
+    try:
+        sa = os.path.getsize(path_a)
+        sb = os.path.getsize(path_b)
+        if sa != sb:
+            return True
+        if sa > 256 * 1024:
+            # Сравниваем 3 сэмпла по 64 КБ (начало, середина, конец) за <1 мс
+            sample_sz = 65536
+            offsets = (0, max(0, (sa // 2) - (sample_sz // 2)), max(0, sa - sample_sz))
+            with open(path_a, "rb") as fa, open(path_b, "rb") as fb:
+                for off in offsets:
+                    fa.seek(off)
+                    fb.seek(off)
+                    if fa.read(sample_sz) != fb.read(sample_sz):
+                        return True
+        return not filecmp.cmp(path_a, path_b, shallow=False)
+    except OSError:
+        return True
+
+
 def _backup_if_needed(path, bak_ext):
     bak = path + bak_ext
     if os.path.exists(bak):
-        if filecmp.cmp(path, bak, shallow=False):
+        if not _files_differ_fast(path, bak):
             return bak, False
     if sys.platform == "darwin":
         ensure_macos_writable(path)
+    tmp_bak = f"{bak}.tmp"
+
+    def _copy_atomic():
+        try:
+            shutil.copy2(path, tmp_bak)
+            os.replace(tmp_bak, bak)
+        finally:
+            if os.path.isfile(tmp_bak):
+                try:
+                    os.remove(tmp_bak)
+                except OSError:
+                    pass
+
     try:
-        shutil.copy2(path, bak)
+        _copy_atomic()
     except (PermissionError, OSError) as e:
         if sys.platform == "darwin" and isinstance(e, OSError) and e.errno in (errno.EPERM, errno.EACCES):
             ensure_macos_writable(path)
-            shutil.copy2(path, bak)
+            _copy_atomic()
         else:
             raise
     fix_posix_permissions(bak)
@@ -272,7 +407,7 @@ def _backup_if_needed(path, bak_ext):
 
 
 def cleanup_stale_swap_files(path):
-    """Удаляет оставшиеся после горячей замены временные файлы .depatch_old.* / .depatch_new."""
+    """Удаляет оставшиеся после горячей замены или сбоя временные файлы рядом с целевым файлом."""
     if not path:
         return 0
     parent = os.path.dirname(path)
@@ -280,7 +415,14 @@ def cleanup_stale_swap_files(path):
     if not parent or not os.path.isdir(parent):
         return 0
     removed = 0
-    prefixes = (base + ".depatch_old", base + ".depatch_new")
+    prefixes = (
+        base + ".depatch_old",
+        base + ".depatch_new",
+        base + ".old.",
+        base + ".agybak.tmp",
+        base + ".bak.tmp",
+        base + ".vscodebak.tmp",
+    )
     try:
         for name in os.listdir(parent):
             if any(name.startswith(pref) for pref in prefixes):
@@ -293,6 +435,21 @@ def cleanup_stale_swap_files(path):
     except OSError:
         pass
     return removed
+
+
+def _remove_old_swap_with_wait(old_swap, max_wait=2.0):
+    """Удаляет переименованный старый .exe сразу, как только завершённый процесс освободит файловый хэндл."""
+    if not old_swap or not os.path.isfile(old_swap):
+        return True
+    deadline = time.monotonic() + max(0.2, float(max_wait))
+    while True:
+        try:
+            os.remove(old_swap)
+            return True
+        except OSError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
 
 
 def _swap_locked_windows_binary(path, patches):
@@ -336,7 +493,7 @@ def _swap_locked_windows_binary(path, patches):
 
 def _write_binary_patches(path, patches):
     """Применяет бинарные правки безопасно: на Windows точечная запись по смещению (<2 мс),
-    на POSIX атомарная замена файла."""
+    на POSIX потоковая атомарная замена файла (пик RAM ~4 МБ)."""
     if os.name == "nt":
         file_len = os.path.getsize(path)
         for off, g in patches:
@@ -349,12 +506,9 @@ def _write_binary_patches(path, patches):
             f.flush()
             os.fsync(f.fileno())
     else:
-        with open(path, "rb") as f:
-            bdata = bytearray(f.read())
-        bdata = apply_patches_to_data(bdata, patches)
         if sys.platform == "darwin":
             ensure_macos_writable(path)
-        atomic_replace_posix(path, bytes(bdata))
+        atomic_patch_file_posix(path, patches)
 
 
 def _write_text_atomic(path, text):
@@ -429,7 +583,7 @@ def discover_all(overrides=None):
         st, gate_desc = _cached_target_scan(
             "manager",
             mgr_path,
-            lambda p: (lambda r: (r[0], r[1].desc if r[1] else ""))(get_mgr_status(p)),
+            _scan_manager_fast,
         )
         mgr_status = st
         mgr_gate = gate_desc
@@ -645,11 +799,7 @@ def _patch_manager_core(path, force=False, auto_close=False, compute_hash=False)
                 hot_swapped = True
                 mark_hotswap_restart()
                 terminate_processes(["language_server"])
-                time.sleep(0.8)
-                try:
-                    os.remove(old_swap)
-                except OSError:
-                    pass
+                _remove_old_swap_with_wait(old_swap, max_wait=2.0)
                 break
             except Exception:
                 if attempt == 0 and auto_close:
@@ -721,11 +871,7 @@ def _patch_manager_core(path, force=False, auto_close=False, compute_hash=False)
                         hot_swapped = True
                         mark_hotswap_restart()
                         terminate_processes(["language_server"])
-                        time.sleep(0.8)
-                        try:
-                            os.remove(old_swap)
-                        except OSError:
-                            pass
+                        _remove_old_swap_with_wait(old_swap, max_wait=2.0)
                         break
                     except Exception:
                         pass
@@ -1076,6 +1222,17 @@ def restore_target(target_id, path=None):
 def patch_all(auto_close=False):
     """Patches every detected unpatched target in priority order (Antigravity 2.0 first)."""
     targets = discover_all()
+    try:
+        from patcher.core.cleanup import cleanup_legacy_traces
+        cleanup_legacy_traces(
+            target_paths=[t.get("path") for t in targets if t.get("path")],
+            remove_legacy_dirs=False,
+            kill_legacy_processes=True,
+            remove_legacy_autostart=True,
+            clean_loopback_hosts=False,
+        )
+    except Exception:
+        pass
     results = []
     patched_count = 0
     for item in targets:
@@ -1342,6 +1499,14 @@ def _is_likely_google_ip(ip):
     return any(s.startswith(p) for p in _GOOGLE_IP_PREFIXES)
 
 
+def _is_loopback_or_bogon_ip(ip):
+    """Возвращает True, если хост Google API перенаправлен на локальный loopback/0.0.0.0 (след стороннего прокси/патчера)."""
+    s = (ip or "").strip().lower()
+    if not s:
+        return False
+    return s.startswith("127.") or s in ("0.0.0.0", "::1", "::")
+
+
 def _inspect_hosts_file_overrides(hosts_path=None):
     """Ищет активные (незакомментированные) записи для хостов Antigravity/Google API в файле hosts."""
     if hosts_path is None:
@@ -1445,15 +1610,22 @@ def _probe_single_host(host, timeout=3.5):
     except Exception as e:
         return {"host": host, "state": "dns_fail", "ip": "", "detail": f"{host}: ошибка резолва ({e})"}
 
-    proxy_tag = " [сторонний прокси-DNS / hosts]" if (ip and not _is_likely_google_ip(ip)) else ""
+    is_loopback = _is_loopback_or_bogon_ip(ip)
+    if is_loopback:
+        proxy_tag = " [перехват loopback 127.x — след прошлого патчера/прокси]"
+    elif ip and not _is_likely_google_ip(ip):
+        proxy_tag = " [сторонний прокси-DNS / hosts]"
+    else:
+        proxy_tag = ""
     try:
         with socket.create_connection((host, 443), timeout=timeout):
-            return {"host": host, "state": "ok", "ip": ip, "detail": f"{host} ({ip}){proxy_tag}: OK"}
+            return {"host": host, "state": "ok", "ip": ip, "loopback": is_loopback, "detail": f"{host} ({ip}){proxy_tag}: OK"}
     except Exception as e:
         return {
             "host": host,
             "state": "tcp_fail",
             "ip": ip,
+            "loopback": is_loopback,
             "detail": f"{host} ({ip}){proxy_tag}: нет соединения по TCP:443 ({e})",
         }
 
@@ -1467,6 +1639,7 @@ def check_network_diagnostics(timeout=3.5):
     ]
     dns_failed = []
     tcp_failed = []
+    loopback_hijack = []
     details = []
     resolved = {}
 
@@ -1482,6 +1655,8 @@ def check_network_diagnostics(timeout=3.5):
                 dns_failed.append(r["host"])
             else:
                 resolved[r["host"]] = r["ip"]
+                if r.get("loopback"):
+                    loopback_hijack.append(f"{r['host']} -> {r['ip']}")
                 if r["state"] == "tcp_fail":
                     tcp_failed.append(r["host"])
 
@@ -1517,10 +1692,28 @@ def check_network_diagnostics(timeout=3.5):
             "resolved": resolved,
             "dns_failed": dns_failed,
             "tcp_failed": tcp_failed,
+            "loopback_hijack": loopback_hijack,
             "dns_servers": dns_servers,
             "hosts_overrides": hosts_overrides,
             "suspected_proxy_dns": suspected_proxy_dns,
             "message": msg,
+        }
+    if loopback_hijack:
+        return {
+            "ok": False,
+            "details": details,
+            "resolved": resolved,
+            "dns_failed": dns_failed,
+            "tcp_failed": tcp_failed,
+            "loopback_hijack": loopback_hijack,
+            "dns_servers": dns_servers,
+            "hosts_overrides": hosts_overrides,
+            "suspected_proxy_dns": True,
+            "message": (
+                f"Обнаружен локальный перехват доменов Google API ({', '.join(loopback_hijack)}) — "
+                "вероятно, остался сторонний прокси-патчер или запись в hosts (из-за этого возможны EOF / HTTP 403). "
+                "Нажмите «Починить DNS» или удалите конфликтующий локальный прокси."
+            ),
         }
     if tcp_failed:
         return {
@@ -1529,6 +1722,7 @@ def check_network_diagnostics(timeout=3.5):
             "resolved": resolved,
             "dns_failed": dns_failed,
             "tcp_failed": tcp_failed,
+            "loopback_hijack": loopback_hijack,
             "dns_servers": dns_servers,
             "hosts_overrides": hosts_overrides,
             "suspected_proxy_dns": False,
@@ -1543,6 +1737,7 @@ def check_network_diagnostics(timeout=3.5):
         "resolved": resolved,
         "dns_failed": [],
         "tcp_failed": [],
+        "loopback_hijack": [],
         "dns_servers": dns_servers,
         "hosts_overrides": hosts_overrides,
         "suspected_proxy_dns": False,
@@ -1764,7 +1959,7 @@ def repair_network_dns(prefer_dns=("1.1.1.1", "8.8.8.8"), restart_ls=True):
             "message": "Сеть и DNS уже в порядке — исправление не требуется.",
         }
 
-    if not before.get("dns_failed"):
+    if not before.get("dns_failed") and not before.get("loopback_hijack"):
         return {
             "ok": False,
             "changed": False,
@@ -1873,8 +2068,8 @@ def repair_network_dns(prefer_dns=("1.1.1.1", "8.8.8.8"), restart_ls=True):
         time.sleep(0.5)
         after_dns = check_network_diagnostics(timeout=3.5)
 
-        if after_dns.get("dns_failed"):
-            # Безопасность прежде всего: если смена DNS не устранила no such host — откатываем назад!
+        if after_dns.get("dns_failed") or after_dns.get("loopback_hijack"):
+            # Безопасность прежде всего: если смена DNS не устранила сбой — откатываем назад!
             _restore_windows_dns(adapters)
             _flush_dns_cache()
             try:

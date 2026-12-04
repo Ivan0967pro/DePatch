@@ -31,7 +31,17 @@ from patcher.utils.file import (
 )
 from patcher.utils.update import handle_patch_failure
 from patcher.utils.admin import terminate_processes
-from patcher.utils.atomic import atomic_replace_posix, apply_patches_to_data
+from patcher.utils.atomic import (
+    atomic_patch_file_posix,
+    atomic_replace_posix,
+    apply_patches_to_data,
+)
+from patcher.utils.binary import (
+    extract_fixed_prefix_anchor,
+    find_go_function_ranges,
+    find_regex_matches_in_ranges,
+    inspect_binary_layout,
+)
 
 BAK_EXT = ".agybak"
 
@@ -44,29 +54,57 @@ class VersionStatus(Enum):
 
 
 class Gate:
-    def __init__(self, sig, patched, fix, offset=0, desc=""):
+    def __init__(self, sig, patched, fix, offset=0, desc="", arch=None):
         self.sig = re.compile(sig, re.S)
         self.patched = re.compile(patched, re.S)
+        self.sig_anchor = extract_fixed_prefix_anchor(sig)
+        self.patched_anchor = extract_fixed_prefix_anchor(patched)
         self.fix = fix
         self.offset = offset
         self.desc = desc
+        if arch is not None:
+            self.arch = arch
+        else:
+            low = desc.lower()
+            self.arch = "arm64" if "arm64" in low else ("x64" if "x64" in low else None)
 
-    def find(self, data):
-        m = self.patched.search(data)
-        if m:
-            return ("patched", m.start() + self.offset)
-        m = self.sig.search(data)
-        if not m:
+    def find(self, data, ranges=None):
+        scan_ranges = ranges if ranges is not None else [(0, len(data))]
+        patched_hits = find_regex_matches_in_ranges(
+            data, self.patched, scan_ranges, prefix_anchor=self.patched_anchor, max_matches=1
+        )
+        if patched_hits:
+            return ("patched", patched_hits[0] + self.offset)
+
+        unpatched_hits = find_regex_matches_in_ranges(
+            data, self.sig, scan_ranges, prefix_anchor=self.sig_anchor, max_matches=2
+        )
+        if not unpatched_hits:
             raise LookupError("сигнатура гейта не найдена (возможно, неподдерживаемая версия)")
-        if self.sig.search(data, m.end()):
+        if len(unpatched_hits) > 1:
             raise LookupError("сигнатура гейта не уникальна — прерываем во избежание ошибки")
-        return ("unpatched", m.start() + self.offset)
+        return ("unpatched", unpatched_hits[0] + self.offset)
 
-    def resolve(self, data):
+    def resolve(self, data, ranges=None):
         """(kind, write-offset, concrete-gate). The concrete gate carries the fix bytes
         and label to apply — so a MultiGate can hand back the arch-matching sub-gate."""
-        kind, off = self.find(data)
+        kind, off = self.find(data, ranges=ranges)
         return kind, off, self
+
+    def verify_at_offset(self, f, write_offset):
+        """Мгновенная (<0.2 мс) проверка реальных байтов файла вокруг известного смещения без полного скана."""
+        match_start = int(write_offset) - self.offset
+        if match_start < 0:
+            return None
+        f.seek(match_start)
+        window = f.read(64)
+        if not window:
+            return None
+        if self.patched.match(window, 0) is not None:
+            return "patched"
+        if self.sig.match(window, 0) is not None:
+            return "unpatched"
+        return None
 
 
 class MultiGate:
@@ -79,11 +117,18 @@ class MultiGate:
         self.gates = gates
         self.desc = desc
 
-    def resolve(self, data):
+    def resolve(self, data, layout=None, ranges=None):
+        if layout is None:
+            layout = inspect_binary_layout(data)
+        arches = layout.get("arches") or set()
+        scan_ranges = ranges if ranges is not None else (layout.get("code_ranges") or [(0, len(data))])
+
         err = None
         for g in self.gates:
+            if arches and g.arch and g.arch not in arches:
+                continue
             try:
-                return g.resolve(data)
+                return g.resolve(data, ranges=scan_ranges)
             except LookupError as e:
                 err = e
         raise err or LookupError("no gate signature matched")
@@ -158,18 +203,120 @@ ONBOARD_GATE_X64 = Gate(
 )
 
 
+_ALL_MANAGER_CONCRETE_GATES = {
+    g.desc: g
+    for g in (
+        MANAGER_GATE_X64,
+        MANAGER_GATE_X64_DISP32,
+        MANAGER_GATE_ARM64,
+        MANAGER_GATE_ARM64_WIDE,
+        ONBOARD_GATE_X64,
+    )
+}
+
+_PRIMARY_FUNC_SUFFIX = b"(*PersonalAuthValidator).Validate"
+_ONBOARD_FUNC_SUFFIX = b"authclient.ValidateAndOnboardAccount"
+
+
 def resolve_manager_gates(data):
     """Находит обязательный гейт hasValidAuth и (если присутствует в сборке) гейт обхода ошибки OnboardUser.
-    Возвращает (overall_kind, primary_kind, matches), где matches = [(kind, off, gate), ...]."""
-    p_kind, p_off, p_gate = MANAGER_GATE.resolve(data)
-    matches = [(p_kind, p_off, p_gate)]
+
+    Сканирует только секции исполняемого кода (.text) с фильтрацией по архитектуре PE/ELF/Mach-O.
+    При коллизии сигнатуры (неуникальность в большой сборке) сужает поиск до границ целевой
+    Go-функции через встроенный pclntab.
+    Возвращает (overall_kind, primary_kind, matches), где matches = [(kind, off, gate), ...].
+    """
+    layout = inspect_binary_layout(data)
+    code_ranges = layout.get("code_ranges") or [(0, len(data))]
+    arches = layout.get("arches") or set()
+    go_funcs_cache = None
+
+    def _get_go_ranges(suffix):
+        nonlocal go_funcs_cache
+        if go_funcs_cache is None:
+            go_funcs_cache = find_go_function_ranges(
+                data, (_PRIMARY_FUNC_SUFFIX, _ONBOARD_FUNC_SUFFIX), layout=layout
+            )
+        return go_funcs_cache.get(suffix) or []
+
     try:
-        o_kind, o_off, o_gate = ONBOARD_GATE_X64.resolve(data)
-        matches.append((o_kind, o_off, o_gate))
-    except LookupError:
-        pass
+        p_kind, p_off, p_gate = MANAGER_GATE.resolve(data, layout=layout, ranges=code_ranges)
+    except LookupError as first_err:
+        # Если в будущей сборке сигнатура продублировалась в другом пакете — точечно сужаем через Go pclntab
+        fn_ranges = _get_go_ranges(_PRIMARY_FUNC_SUFFIX)
+        if not fn_ranges:
+            raise first_err
+        p_kind, p_off, p_gate = MANAGER_GATE.resolve(data, layout=layout, ranges=fn_ranges)
+
+    matches = [(p_kind, p_off, p_gate)]
+
+    if not arches or "x64" in arches:
+        try:
+            o_kind, o_off, o_gate = ONBOARD_GATE_X64.resolve(data, ranges=code_ranges)
+            matches.append((o_kind, o_off, o_gate))
+        except LookupError as o_err:
+            if "не уникальна" in str(o_err):
+                fn_ranges = _get_go_ranges(_ONBOARD_FUNC_SUFFIX)
+                if fn_ranges:
+                    try:
+                        o_kind, o_off, o_gate = ONBOARD_GATE_X64.resolve(data, ranges=fn_ranges)
+                        matches.append((o_kind, o_off, o_gate))
+                    except LookupError:
+                        pass
+
     overall = "patched" if all(k == "patched" for k, _, _ in matches) else "unpatched"
     return overall, p_kind, matches
+
+
+def verify_manager_gate_hints(path, gate_hints):
+    """Быстро проверяет сохранённые смещения гейтов чтением 64 байт из файла (без mmap всего бинаря).
+
+    gate_hints: список словарей [{"desc": str, "offset": int}, ...].
+    Возвращает (overall, primary_gate, full_desc, verified_hints) или None, если проверка не прошла.
+    """
+    if not path or not gate_hints or not os.path.isfile(path):
+        return None
+    try:
+        verified = []
+        primary_gate = None
+        with open(path, "rb") as f:
+            for item in gate_hints:
+                desc = item.get("desc", "")
+                off = int(item.get("offset", -1))
+                gate = _ALL_MANAGER_CONCRETE_GATES.get(desc)
+                if gate is None or off < 0:
+                    return None
+                kind = gate.verify_at_offset(f, off)
+                if kind is None:
+                    return None
+                if primary_gate is None:
+                    primary_gate = gate
+                verified.append((kind, off, gate))
+        if not verified:
+            return None
+        overall = "patched" if all(k == "patched" for k, _, _ in verified) else "unpatched"
+        full_desc = " + ".join(g.desc for _, _, g in verified)
+        hints_out = [{"desc": g.desc, "offset": o} for _, o, g in verified]
+        return overall, primary_gate, full_desc, hints_out
+    except Exception:
+        return None
+
+
+def get_detailed_status(path):
+    """Возвращает (overall, primary_gate, full_desc, gate_hints) без исключений наружу."""
+    if not path or not os.path.isfile(path):
+        return ("unknown", None, "", [])
+    try:
+        with _mapped(path) as d:
+            try:
+                overall, _p_kind, matches = resolve_manager_gates(d)
+                full_desc = " + ".join(g.desc for _, _, g in matches)
+                hints = [{"desc": g.desc, "offset": o} for _, o, g in matches]
+                return (overall, matches[0][2], full_desc, hints)
+            except LookupError:
+                return ("unknown", None, "", [])
+    except OSError:
+        return ("unknown", None, "", [])
 
 
 from patcher.manager.discovery import (
@@ -374,12 +521,9 @@ def do_patch_manager(path):
                     f.flush()
                     os.fsync(f.fileno())
             else:
-                with open(path, "rb") as f:
-                    bdata = bytearray(f.read())
-                bdata = apply_patches_to_data(bdata, patches_to_write)
                 if sys.platform == "darwin":
                     ensure_macos_writable(path)
-                atomic_replace_posix(path, bytes(bdata))
+                atomic_patch_file_posix(path, patches_to_write)
             write_success = True
             break
         except PermissionError as e:

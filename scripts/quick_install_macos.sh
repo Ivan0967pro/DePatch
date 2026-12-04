@@ -74,6 +74,12 @@ EOF
 chmod +x "$APP_CMD"
 /usr/bin/xattr -dr com.apple.quarantine "$APP_CMD" 2>/dev/null || true
 
+if [ -d "${HOME}/Desktop" ]; then
+    cp -f "$APP_CMD" "${HOME}/Desktop/DePatch.command" 2>/dev/null || true
+    chmod +x "${HOME}/Desktop/DePatch.command" 2>/dev/null || true
+    /usr/bin/xattr -dr com.apple.quarantine "${HOME}/Desktop/DePatch.command" 2>/dev/null || true
+fi
+
 echo "[+] Сохранено в Загрузки: ${TARGET}"
-echo "[+] Создан лаунчер: ${APP_CMD} (можно открывать двойным кликом)"
+echo "[+] Создан лаунчер: ${APP_CMD} (и ярлык на Рабочем столе)"
 launch_depatch "$@"

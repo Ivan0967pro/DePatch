@@ -26,6 +26,74 @@ $TmpPath = "$ExePath.tmp"
 $DownloadUrl = "https://github.com/$Repo/releases/latest/download/$Asset"
 $ApiUrl = "https://api.github.com/repos/$Repo/releases/latest"
 
+function Ensure-DesktopEntry {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetExe,
+        [Parameter(Mandatory = $true)][string]$WorkDir
+    )
+    $DesktopDir = [Environment]::GetFolderPath("Desktop")
+    if (-not $DesktopDir -or -not (Test-Path -LiteralPath $DesktopDir)) {
+        $DesktopDir = Join-Path ([Environment]::GetFolderPath("UserProfile")) "Desktop"
+    }
+    if (-not $DesktopDir -or -not (Test-Path -LiteralPath $DesktopDir)) {
+        return
+    }
+
+    $DesktopLnk = Join-Path $DesktopDir "DePatch.lnk"
+    $DesktopExe = Join-Path $DesktopDir "DePatch.exe"
+    $DesktopAssetExe = Join-Path $DesktopDir (Split-Path -Leaf $TargetExe)
+    $ShortcutCreated = $false
+
+    try {
+        $WshShell = New-Object -ComObject WScript.Shell
+        $Shortcut = $WshShell.CreateShortcut($DesktopLnk)
+        $Shortcut.TargetPath = $TargetExe
+        $Shortcut.WorkingDirectory = $WorkDir
+        $Shortcut.IconLocation = "$TargetExe,0"
+        $Shortcut.Description = "DePatch — Google Antigravity"
+        $Shortcut.Save()
+        if (Test-Path -LiteralPath $DesktopLnk) {
+            $ShortcutCreated = $true
+            Write-Host "[+] Ярлык на рабочем столе готов: $DesktopLnk" -ForegroundColor Green
+        }
+
+        # Также обновляем или создаём ярлык в меню «Пуск»
+        $ProgramsDir = [Environment]::GetFolderPath("Programs")
+        if ($ProgramsDir -and (Test-Path -LiteralPath $ProgramsDir)) {
+            $StartLnk = Join-Path $ProgramsDir "DePatch.lnk"
+            $ScStart = $WshShell.CreateShortcut($StartLnk)
+            $ScStart.TargetPath = $TargetExe
+            $ScStart.WorkingDirectory = $WorkDir
+            $ScStart.IconLocation = "$TargetExe,0"
+            $ScStart.Description = "DePatch — Google Antigravity"
+            $ScStart.Save()
+        }
+    } catch {
+        $ShortcutCreated = $false
+    }
+
+    # Если ярлык создать не удалось — кладём сам .exe прямо на Рабочий стол
+    if (-not $ShortcutCreated) {
+        try {
+            Copy-Item -LiteralPath $TargetExe -Destination $DesktopExe -Force -ErrorAction Stop
+            Unblock-File -LiteralPath $DesktopExe -ErrorAction SilentlyContinue
+            Write-Host "[+] Ярлык недоступен — скопирован файл на рабочий стол: $DesktopExe" -ForegroundColor Green
+        } catch {
+            Write-Host "[i] Не удалось разместить ярлык или копию на рабочем столе: $_" -ForegroundColor Yellow
+        }
+    } else {
+        # Если на рабочем столе уже лежала старая копия exe — синхронизируем её, чтобы не запускалась устаревшая версия
+        foreach ($oldDeskCopy in @($DesktopExe, $DesktopAssetExe)) {
+            if ((Test-Path -LiteralPath $oldDeskCopy) -and ($oldDeskCopy -ne $TargetExe)) {
+                try {
+                    Copy-Item -LiteralPath $TargetExe -Destination $oldDeskCopy -Force -ErrorAction Stop
+                    Unblock-File -LiteralPath $oldDeskCopy -ErrorAction SilentlyContinue
+                } catch {}
+            }
+        }
+    }
+}
+
 Write-Host ""
 Write-Host "  ============================================" -ForegroundColor Cyan
 Write-Host "    DePatch - запуск в 1 клик (Windows $Arch)" -ForegroundColor White
@@ -61,6 +129,7 @@ try {
     if (-not $NeedDownload) {
         $verHint = if ($LocalTag) { " ($LocalTag)" } else { "" }
         Write-Host "[+] DePatch уже скачан${verHint}: $ExePath" -ForegroundColor Green
+        Ensure-DesktopEntry -TargetExe $ExePath -WorkDir $DownloadsDir
         Write-Host "[*] Открываю меню DePatch..." -ForegroundColor Cyan
         Start-Process -FilePath $ExePath -WorkingDirectory $DownloadsDir
         return
@@ -78,9 +147,18 @@ try {
         throw "Скачанный файл повреждён или неполный."
     }
 
-    # Останавливаем уже запущенные копии DePatch перед заменой файла
-    Get-Process | Where-Object { $_.ProcessName -like "DePatch*" } | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 400
+    # Останавливаем уже запущенные копии DePatch и конфликтующие процессы прошлых патчеров перед заменой файла
+    Get-Process | Where-Object {
+        $_.ProcessName -like "DePatch*" -or
+        $_.ProcessName -like "OpenAGPatcher*" -or
+        $_.ProcessName -like "EligibilityPatcher*"
+    } | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 350
+
+    # Убираем устаревшие задачи автозапуска от прошлых патчеров (если остались)
+    foreach ($legacyTask in @("OpenAGPatcherGuard", "OpenAGPatcher", "EligibilityPatcher")) {
+        try { schtasks /Delete /TN $legacyTask /F 2>$null | Out-Null } catch {}
+    }
 
     Move-Item -Path $TmpPath -Destination $ExePath -Force
     Unblock-File -Path $ExePath -ErrorAction SilentlyContinue
@@ -98,20 +176,8 @@ try {
         [System.IO.File]::WriteAllText($TagFile, $LatestTag, [System.Text.UTF8Encoding]::new($false))
     }
 
-    # Создаём или обновляем ярлык на рабочем столе (включая иконку)
-    try {
-        $WshShell = New-Object -ComObject WScript.Shell
-        $Desktop = [Environment]::GetFolderPath("Desktop")
-        $Shortcut = $WshShell.CreateShortcut((Join-Path $Desktop "DePatch.lnk"))
-        $Shortcut.TargetPath = $ExePath
-        $Shortcut.WorkingDirectory = $DownloadsDir
-        $Shortcut.IconLocation = "$ExePath,0"
-        $Shortcut.Description = "DePatch — Google Antigravity"
-        $Shortcut.Save()
-        Write-Host "[+] Ярлык на рабочем столе обновлён: DePatch.lnk" -ForegroundColor Green
-    } catch {
-        Write-Host "[i] Ярлык не создан (некритично): $_" -ForegroundColor Yellow
-    }
+    # Создаём или обновляем ярлык на рабочем столе (или копируем exe при ошибке создания ярлыка)
+    Ensure-DesktopEntry -TargetExe $ExePath -WorkDir $DownloadsDir
 
     Write-Host "[+] Сохранено в Загрузки: $ExePath" -ForegroundColor Green
     Write-Host "[*] Открываю меню DePatch..." -ForegroundColor Cyan

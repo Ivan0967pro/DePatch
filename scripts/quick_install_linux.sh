@@ -115,6 +115,21 @@ Terminal=false
 Categories=Development;Utility;
 EOF
 
+DESKTOP_DIR=""
+if command -v xdg-user-dir >/dev/null 2>&1; then
+    DESKTOP_DIR="$(xdg-user-dir DESKTOP 2>/dev/null || true)"
+fi
+if [ -z "$DESKTOP_DIR" ]; then
+    DESKTOP_DIR="${HOME}/Desktop"
+fi
+if [ -d "$DESKTOP_DIR" ] && [ "$DESKTOP_DIR" != "$HOME" ]; then
+    cp -f "${APP_DIR}/depatch.desktop" "${DESKTOP_DIR}/DePatch.desktop" 2>/dev/null || true
+    chmod +x "${DESKTOP_DIR}/DePatch.desktop" 2>/dev/null || true
+    if command -v gio >/dev/null 2>&1; then
+        gio set "${DESKTOP_DIR}/DePatch.desktop" metadata::trusted true 2>/dev/null || true
+    fi
+fi
+
 echo "[+] Сохранено в Загрузки: ${TARGET}"
 echo "[+] Создана команда: ${BIN_DIR}/depatch и ярлык ${APP_DIR}/depatch.desktop"
 launch_depatch "$@"
