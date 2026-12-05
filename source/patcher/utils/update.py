@@ -570,7 +570,7 @@ def _known_windows_install_dirs():
     local_app = os.environ.get("LOCALAPPDATA", "")
     if not local_app:
         return []
-    install_dir = os.path.abspath(os.path.join(local_app, "DePatch"))
+    install_dir = os.path.realpath(os.path.join(local_app, "DePatch"))
     return [install_dir] if os.path.isdir(install_dir) else []
 
 

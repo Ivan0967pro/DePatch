@@ -238,6 +238,8 @@ class TestAdminAndUpdaterSecurity(unittest.TestCase):
             with (
                 mock.patch.object(update_utils.sys, "frozen", True, create=True),
                 mock.patch.object(update_utils.sys, "executable", str(fake_exe)),
+                mock.patch.object(update_utils.sys, "platform", "win32"),
+                mock.patch.object(update_utils.platform, "machine", return_value="AMD64"),
                 mock.patch.object(update_utils, "get_expected_asset_name", return_value="DePatch_Windows_x64.exe"),
                 mock.patch.object(update_utils, "cleanup_stale_update_files"),
                 mock.patch.object(update_utils, "_download_file", side_effect=_fake_download),
@@ -269,12 +271,15 @@ class TestAdminAndUpdaterSecurity(unittest.TestCase):
             with (
                 mock.patch.object(update_utils.sys, "frozen", True, create=True),
                 mock.patch.object(update_utils.sys, "executable", str(fake_exe)),
+                mock.patch.object(update_utils.sys, "platform", "win32"),
+                mock.patch.object(update_utils.platform, "machine", return_value="AMD64"),
                 mock.patch.object(update_utils, "get_expected_asset_name", return_value="DePatch_Windows_x64.exe"),
                 mock.patch.object(update_utils, "cleanup_stale_update_files"),
                 mock.patch.object(update_utils, "_download_file", side_effect=_tiny_download),
             ):
                 res = update_utils.perform_self_update(release_info=rel)
             self.assertFalse(res["ok"])
+            self.assertIn("неполный", res["message"])
             self.assertFalse(Path(f"{fake_exe}.update_new").exists())
 
             # Content-Length short read raises IOError after retry

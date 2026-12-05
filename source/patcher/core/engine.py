@@ -3,6 +3,7 @@ import sys
 import json
 import time
 import errno
+import ntpath
 import socket
 import shutil
 import filecmp
@@ -2360,7 +2361,7 @@ def close_target_app(target_id, target_path="", timeout=4.0):
         if target_path:
             exe_cand = find_target_app_executable("ide", target_path=target_path)
             if exe_cand:
-                base_exe = os.path.basename(exe_cand)
+                base_exe = ntpath.basename(exe_cand)
                 low_base = base_exe.lower()
                 # СТРОГАЯ ИЗОЛЯЦИЯ: НИКОГДА не закрываем Antigravity.exe (принадлежит Antigravity 2.0 / manager)!
                 forbidden = {

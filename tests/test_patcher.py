@@ -2259,7 +2259,10 @@ class TestIdeV28AndUnifiedAgyV103(unittest.TestCase):
                 local_depatch.mkdir()
                 with mock.patch.dict(os.environ, {"LOCALAPPDATA": tmp}):
                     dirs = update_utils._known_windows_install_dirs()
-                    self.assertEqual(dirs, [str(local_depatch.resolve())])
+                    self.assertEqual(
+                        [os.path.normcase(os.path.realpath(d)) for d in dirs],
+                        [os.path.normcase(str(local_depatch.resolve()))],
+                    )
 
     def test_ssh_relay_injection_v3_rev4_hub_logs_and_geo_check(self):
         import json
@@ -3099,6 +3102,7 @@ class TestIdeAutoRestartAndIsolation(unittest.TestCase):
 
             with (
                 mock.patch.object(engine.os, "name", "nt"),
+                mock.patch.object(engine.sys, "platform", "win32"),
                 mock.patch.dict(os.environ, {"LOCALAPPDATA": str(root / "empty_localapp")}, clear=False),
             ):
                 self.assertEqual(engine.find_target_app_executable("ide", target_path=str(fake_main)), "")

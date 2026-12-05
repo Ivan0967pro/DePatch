@@ -271,7 +271,11 @@ class TestBinaryFormatParsersAndPclntab(unittest.TestCase):
             fat_bin = Path(tmp) / "language_server"
             fat_bin.write_bytes(pristine_bytes)
 
-            with mock.patch.object(engine, "get_state_dir", return_value=str(state_dir)):
+            with (
+                mock.patch.object(engine, "get_state_dir", return_value=str(state_dir)),
+                mock.patch.object(engine, "resign_macos_binary", return_value=True),
+                mock.patch.object(engine, "resign_macos_bundle", return_value=True),
+            ):
                 engine.invalidate_scan_cache()
                 st0, _ = engine._scan_manager_fast(str(fat_bin))
                 self.assertEqual(st0, "unpatched")
