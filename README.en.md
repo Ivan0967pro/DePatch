@@ -41,7 +41,8 @@ curl -fsSL https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/qu
 
 ## Highlights
 
-- **Full Google Antigravity lineup & SSH/WSL Remote:** Antigravity 2.0, Antigravity IDE (including built-in `extensions/agy`, `--hub`, and InnoSetup `_/` in v2.8+/v2.9+), CLI (`agy`), and VS Code / remote `~/.antigravity-ide-server` extensions (x64, ARM64, and macOS `universal2`, including Rudex). For **SSH/WSL Remote** workspaces, DePatch auto-patches the remote host on connect and sets up a built-in **SSH VPN relay tunnel** (or you can run the Linux one-liner directly on the remote host).
+- **Full Google Antigravity lineup:** Antigravity 2.0, Antigravity IDE (including built-in `extensions/agy`, `--hub`, and InnoSetup `_/` in v2.8+/v2.9+), CLI (`agy`), and VS Code / remote `~/.antigravity-ide-server` extensions (x64, ARM64, and macOS `universal2`, including Rudex).
+- **SSH / WSL Remote without VPN on the VPS (reverse SSH tunnel):** On connect, the IDE automatically establishes a reverse SSH tunnel back to your PC, auto-patches the remote `agy` binary, and routes **only Google AI API requests** through your PC's VPN. No VPN is needed on the VPS itself, and all other server traffic flows normally.
 - **Survives updates & runs 24/7 in background (`Update Guard`):** Lightweight 3-second background watcher with Windows hot-swap for locked `language_server.exe`, automatic task migration, and 24/7 Smart Logs even when the GUI window is closed.
 - **Safe 1-click DNS / `hosts` repair:** Detects `no such host` / broken proxy DNS automatically, cleans conflicting entries with backup, auto-rollback on failure, and a 1-click restore button (`--fix-dns` / `--restore-dns`).
 - **1-click self-update in GUI:** Click **Update** in the banner to download the latest GitHub release, verify SHA-256, sync copies & shortcuts/icons across Windows/Linux/macOS, and relaunch automatically.

@@ -10,7 +10,7 @@
 ### Added
 - **Полная поддержка Antigravity IDE v2.8+/v2.9+, SSH/WSL Remote и изолированный авто-перезапуск IDE:**
   - Комплексная обработка `out/main.js`, встроенного расширения `extensions/agy/vscode/extension.js`, предзагруженных обновлений Windows InnoSetup (`_/resources/app/...`), `~/.gemini/bin/agy[.exe]` (`--hub`) и очистка `CachedProfilesData` / `CachedData`.
-  - Автоматический патч удалённых **SSH/WSL Remote** серверов (`~/.antigravity-ide-server`) при подключении IDE и встроенный **SSH VPN relay-туннель** для проброса API-запросов через локальный VPN/сеть.
+  - **SSH/WSL Remote без VPN на VPS (обратный SSH-туннель):** при подключении к удалённому серверу (`~/.antigravity-ide-server`) IDE сама поднимает обратный SSH-туннель обратно на ваш ПК, автоматически патчит серверный бинарь `agy` и пускает через ваш VPN только запросы к Google AI API — на сам VPS никакой VPN ставить не нужно, остальной трафик сервера идёт как обычно.
   - Изолированный корректный **авто-перезапуск Antigravity IDE**: закрывает только `Antigravity IDE.exe` перед очисткой V8 `CachedData` (нулевое влияние на Antigravity 2.0 `Antigravity.exe`) и перезапускает клиент с цепочкой `explorer.exe` → прямой `Popen` при работе с правами администратора.
 - **Все три гейта в объединённом бинаре `agy` и поддержка `extension.js` v1.12+:**
   - `agy/patcher.py` теперь снимает полный набор гейтов (`CLI_GATE` + `--hub` `hasValidAuth=true` + `onboardUser bypass`) с дисковым кэшем смещений (`scan_cache.json`) и горячей NTFS-заменой занятого `agy.exe`; отдельная карточка `Antigravity CLI (agy)` показывает только реально установленный CLI.

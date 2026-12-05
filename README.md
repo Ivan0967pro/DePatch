@@ -49,7 +49,8 @@ curl -fsSL https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/qu
 
 ## Что умеет
 
-- **Все продукты Google Antigravity и SSH/WSL Remote:** Antigravity 2.0, Antigravity IDE (включая встроенное расширение `extensions/agy`, `--hub` и InnoSetup `_/` в v2.8+/v2.9+), CLI (`agy`) и расширение VS Code / удалённые серверы `~/.antigravity-ide-server` (x64, ARM64 и macOS `universal2`, включая Rudex). При подключении IDE по **SSH/WSL Remote** DePatch автоматически патчит удалённый сервер и поднимает встроенный **SSH VPN relay-туннель** (либо можно отдельно запустить Linux-однострочник прямо на сервере).
+- **Все продукты Google Antigravity:** Antigravity 2.0, Antigravity IDE (включая встроенное расширение `extensions/agy`, `--hub` и InnoSetup `_/` в v2.8+/v2.9+), CLI (`agy`) и расширение VS Code / удалённые серверы `~/.antigravity-ide-server` (x64, ARM64 и macOS `universal2`, включая Rudex).
+- **SSH / WSL Remote без VPN на VPS (обратный SSH-туннель):** при подключении к удалённому серверу IDE сама поднимает обратный SSH-туннель обратно на ваш ПК, автоматически патчит серверный бинарь `agy` и пускает через ваш VPN **только запросы к Google AI API**. На сам VPS никакой VPN ставить не нужно — остальной трафик сервера идёт как обычно.
 - **Не слетает после обновлений и работает в фоне (`Update Guard`):** проверяет защищённые компоненты каждые 3 секунды, восстанавливает занятый `language_server.exe` через горячую замену на Windows без закрытия окна и ведёт умные логи 24/7 даже при закрытом окне DePatch.
 - **Безопасное исправление DNS / `hosts` в 1 клик:** автоматически выявляет `no such host` / сломанный прокси-DNS, чистит конфликтующие записи с бэкапом, автооткатом и кнопкой **«Вернуть мой DNS»**.
 - **Автообновление DePatch в 1 клик:** при выходе новой версии достаточно нажать **«Обновить»** прямо в окне — файлы скачаются с GitHub (с проверкой SHA-256), обновятся копии и ярлыки/иконка и приложение перезапустится само.
@@ -65,6 +66,7 @@ curl -fsSL https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/qu
 - **Обновился Antigravity и доступ пропал?** `Update Guard` сам всё вернёт в течение 3 секунд (включая горячую замену без закрытия окна; либо нажмите «Проверить» в окне).
 - **Ошибка `HTTP 400 (User location is not supported)`?** Нажмите «Проверить сеть» внизу окна — если компонент уже обработан, смените DNS ([Xbox DNS](https://xbox-dns.ru/), [dns.malw.link](https://info.dns.malw.link/), [GeoHide](https://dns.geohide.ru:8443/)) или VPN/аккаунт.
 - **Ошибка `HTTP 500` или `#3501 (You do not have a valid license)`?** Это ограничение конкретного Google-аккаунта на стороне сервера — попробуйте другой аккаунт.
+- **Нужно ли ставить VPN или DePatch на VPS при работе по SSH Remote?** Нет — после обработки Antigravity IDE на вашем ПК она при подключении сама поднимает обратный SSH-туннель обратно на ваш ПК, автоматически патчит серверный бинарь `agy` и пускает через ваш VPN только запросы к Google AI API. На сам VPS никакой VPN ставить не нужно, остальной трафик сервера идёт как обычно.
 - **macOS пишет `Operation not permitted`?** Выдайте терминалу *Полный доступ к диску* и запустите `sudo ./DePatch_macOS`.
 
 ---
