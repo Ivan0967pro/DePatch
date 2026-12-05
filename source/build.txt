@@ -1,15 +1,15 @@
 Windows (x64 / arm64):
   pip install -r requirements-build.txt
-  pyinstaller --onefile --windowed --uac-admin --icon=icon.ico --add-data "icon.ico;." --name="DePatch_Windows_x64" --noupx --clean --hidden-import=tkinter --hidden-import=patcher.gui.app --hidden-import=patcher.core.engine --hidden-import=patcher.core.guard --hidden-import=patcher.core.diagnostics --version-file=version.txt main.py
+  pyinstaller --onefile --windowed --uac-admin --icon=icon.ico --add-data "icon.ico;." --name="DePatch_Windows_x64" --noupx --clean --hidden-import=tkinter --hidden-import=packaging --hidden-import=packaging.version --hidden-import=packaging.specifiers --hidden-import=packaging.requirements --hidden-import=patcher.gui.app --hidden-import=patcher.core.engine --hidden-import=patcher.core.guard --hidden-import=patcher.core.diagnostics --hidden-import=patcher.core.uninstall --hidden-import=patcher.core.cleanup --hidden-import=patcher.utils.binary --collect-submodules=patcher --collect-submodules=packaging --version-file=version.txt main.py
   (или: ..\scripts\build_windows.ps1)
 
 Ubuntu / Linux (x64 / arm64):
   sudo apt install -y python3-tk libtk8.6 libtcl8.6
   pip install -r requirements-build.txt
-  pyinstaller --onefile --icon=icon.ico --name="DePatch_Linux_x64" --hidden-import=tkinter --hidden-import=packaging --hidden-import=packaging.version --hidden-import=packaging.specifiers --hidden-import=packaging.requirements --hidden-import=patcher.gui.app --hidden-import=patcher.core.engine --hidden-import=patcher.core.guard --hidden-import=patcher.core.diagnostics --clean main.py
+  pyinstaller --onefile --icon=icon.ico --add-data "icon.ico:." --name="DePatch_Linux_x64" --hidden-import=tkinter --hidden-import=packaging --hidden-import=packaging.version --hidden-import=packaging.specifiers --hidden-import=packaging.requirements --hidden-import=patcher.gui.app --hidden-import=patcher.core.engine --hidden-import=patcher.core.guard --hidden-import=patcher.core.diagnostics --hidden-import=patcher.core.uninstall --hidden-import=patcher.core.cleanup --hidden-import=patcher.utils.binary --collect-submodules=patcher --collect-submodules=packaging --clean main.py
   (или: ../scripts/build_linux.sh)
 
 macOS (universal2):
   pip install -r requirements-build.txt
-  pyinstaller --onefile --name="DePatch_macOS" --target-arch universal2 --hidden-import=tkinter --hidden-import=packaging --hidden-import=packaging.version --hidden-import=packaging.specifiers --hidden-import=packaging.requirements --hidden-import=patcher.gui.app --hidden-import=patcher.core.engine --hidden-import=patcher.core.guard --hidden-import=patcher.core.diagnostics --clean main.py
+  pyinstaller --onefile --icon=icon.ico --add-data "icon.ico:." --name="DePatch_macOS" --target-arch universal2 --hidden-import=tkinter --hidden-import=packaging --hidden-import=packaging.version --hidden-import=packaging.specifiers --hidden-import=packaging.requirements --hidden-import=patcher.gui.app --hidden-import=patcher.core.engine --hidden-import=patcher.core.guard --hidden-import=patcher.core.diagnostics --hidden-import=patcher.core.uninstall --hidden-import=patcher.core.cleanup --hidden-import=patcher.utils.binary --collect-submodules=patcher --collect-submodules=packaging --clean main.py
   (или: ../scripts/build_macos.sh)

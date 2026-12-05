@@ -66,6 +66,7 @@ def _ide_cache_dirs():
     for base in bases:
         dirs += [
             os.path.join(base, "CachedData"),
+            os.path.join(base, "CachedProfilesData"),
             os.path.join(base, "Code Cache", "js"),
         ]
     return dirs
@@ -141,7 +142,7 @@ def do_patch(main_js_path, show_search_line=False):
     if not main_js_path or not os.path.isfile(main_js_path):
         from patcher.cli import offer_download_and_block
         offer_download_and_block("Antigravity IDE")
-        return
+        return False
 
     ver_status, ver_str = check_ag_version(main_js_path)
     parsed_version = parse_version_safe(ver_str)
@@ -151,30 +152,30 @@ def do_patch(main_js_path, show_search_line=False):
         err(f"Минимально требуемая: {MIN_AG_VERSION}")
         hint("Обновите Antigravity IDE и попробуйте снова.")
         if not confirmed("Продолжить всё равно?"):
-            return
+            return False
     elif ver_status == VersionStatus.NOT_FOUND:
         source_hint = "ключ реестра" if os.name == "nt" else "метаданные пакета"
         warn(f"Не удалось определить версию Antigravity IDE ({source_hint} не найден).")
         if not confirmed("Продолжить без проверки версии?"):
-            return
+            return False
     elif ver_status == VersionStatus.PARSE_ERROR:
         warn(f"Не удалось разобрать строку версии: {ver_str}")
         if not confirmed("Продолжить всё равно?"):
-            return
+            return False
 
     try:
         with open(main_js_path, "r", encoding="utf-8") as f:
             content = f.read()
     except Exception as e:
         err(f"Ошибка чтения: {e}")
-        return
+        return False
 
     current_is_patched = is_already_patched(content)
 
     if current_is_patched:
         hint("Файл уже выглядит пропатченным.")
         if not confirm_with_captcha("Применить патч к main.js повторно?"):
-            return
+            return False
 
     # --- БЭКАП ---
     backup_path = main_js_path + ".bak"
@@ -203,13 +204,13 @@ def do_patch(main_js_path, show_search_line=False):
                     )
                 except Exception as e2:
                     err(f"Ошибка создания бэкапа: {e2}")
-                    return
+                    return False
             else:
                 err(f"Ошибка создания бэкапа: {e}")
-                return
+                return False
         except Exception as e:
             err(f"Ошибка создания бэкапа: {e}")
-            return
+            return False
     elif os.path.exists(backup_path):
         hint("Бэкап уже существует — пропускаем")
     elif current_is_patched:
@@ -229,50 +230,49 @@ def do_patch(main_js_path, show_search_line=False):
         step(r["Name"], r.get("Applied", False), r.get("Detail", ""))
     print()
 
-    if new_content == content and current_is_patched:
-        ok("Файл уже пропатчен — изменений не требуется.")
-        return
-
     if applied == 0:
         err("Патчи не применены.")
         handle_patch_failure()
-        return
+        return False
 
-    write_success = False
-    for attempt in range(2):
-        try:
-            if os.name == "nt":
-                with open(main_js_path, "w", encoding="utf-8", newline="") as f:
-                    f.write(new_content)
-            else:
-                if sys.platform == "darwin":
-                    ensure_macos_writable(main_js_path)
-                atomic_replace_posix(main_js_path, new_content.encode("utf-8"))
-            write_success = True
-            break
-        except PermissionError as e:
-            if attempt == 0:
-                if sys.platform == "darwin":
-                    warn("Нет доступа, повторяем после снятия флагов macOS...")
-                    ensure_macos_writable(main_js_path)
-                    time.sleep(0.5)
-                    continue
-                warn(f"Нет доступа на запись (файл занят): {e}")
-                if confirmed("Закрыть запущенные процессы Antigravity автоматически и повторить?"):
-                    terminate_processes(["Antigravity", "Antigravity IDE", "antigravity", "antigravity-ide"])
-                    time.sleep(1.5)
-                    continue
-            err(f"Ошибка записи (нет доступа): {e}")
-            handle_patch_failure()
-            return
-        except Exception as e:
-            err(f"Ошибка записи: {e}")
-            handle_patch_failure()
-            return
+    if new_content == content and current_is_patched:
+        ok("Файл main.js уже пропатчен — обновляем кэш и сопутствующие компоненты IDE.")
+    else:
+        write_success = False
+        for attempt in range(2):
+            try:
+                if os.name == "nt":
+                    with open(main_js_path, "w", encoding="utf-8", newline="") as f:
+                        f.write(new_content)
+                else:
+                    if sys.platform == "darwin":
+                        ensure_macos_writable(main_js_path)
+                    atomic_replace_posix(main_js_path, new_content.encode("utf-8"))
+                write_success = True
+                break
+            except PermissionError as e:
+                if attempt == 0:
+                    if sys.platform == "darwin":
+                        warn("Нет доступа, повторяем после снятия флагов macOS...")
+                        ensure_macos_writable(main_js_path)
+                        time.sleep(0.5)
+                        continue
+                    warn(f"Нет доступа на запись (файл занят): {e}")
+                    if confirmed("Закрыть запущенные процессы Antigravity IDE автоматически и повторить?"):
+                        terminate_processes(["Antigravity IDE", "antigravity-ide"])
+                        time.sleep(1.5)
+                        continue
+                err(f"Ошибка записи (нет доступа): {e}")
+                handle_patch_failure()
+                return False
+            except Exception as e:
+                err(f"Ошибка записи: {e}")
+                handle_patch_failure()
+                return False
 
-    if not write_success:
-        handle_patch_failure()
-        return
+        if not write_success:
+            handle_patch_failure()
+            return False
 
     # Очистка кэша скомпилированных JS файлов VS Code (CachedData / Code Cache)
     info("Очищаем кэш компиляции IDE...")
@@ -285,6 +285,16 @@ def do_patch(main_js_path, show_search_line=False):
 
     hash_after = file_hash(main_js_path)
     resign_macos_bundle(main_js_path)
+
+    # Для Antigravity IDE v2.8+/v2.9+ дополнительно обрабатываем встроенное расширение extensions/agy,
+    # предзагруженное обновление InnoSetup (_/) и бинарь ~/.gemini/bin/agy (--hub).
+    try:
+        from patcher.core.engine import _patch_ide_companions
+        comp_res = _patch_ide_companions(main_js_path, force=current_is_patched, auto_close=False)
+        for d_line in comp_res.get("details") or []:
+            info(f"[IDE v2.8+] {d_line}")
+    except Exception as e:
+        warn(f"Дополнительные компоненты IDE v2.8+ не обработаны: {e}")
 
     panel_rows = [
         ("Цель", os.path.basename(main_js_path)),
@@ -300,6 +310,7 @@ def do_patch(main_js_path, show_search_line=False):
     panel_rows.append(("Время", time.strftime("%H:%M:%S")))
     print_panel("ПАТЧ ЗАВЕРШЁН", panel_rows)
     hint("Перезапустите Antigravity IDE и войдите в аккаунт.")
+    return True
 
 
 def do_restore(main_js_path, show_search_line=False):
@@ -380,6 +391,13 @@ def do_restore(main_js_path, show_search_line=False):
 
     hash_after = file_hash(main_js_path)
     resign_macos_bundle(main_js_path)
+
+    try:
+        from patcher.core.engine import _restore_ide_companions
+        for d_line in _restore_ide_companions(main_js_path):
+            info(f"[IDE откат] {d_line}")
+    except Exception:
+        pass
 
     panel_rows = [("Цель", os.path.basename(main_js_path))]
     if hash_before and hash_after and hash_before != hash_after:

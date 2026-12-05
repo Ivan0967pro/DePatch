@@ -24,6 +24,7 @@ from patcher.utils.console import (
     print_menu_section,
     print_menu_row,
     print_menu_footer,
+    safe_print,
     info,
     hint,
     ok,
@@ -32,7 +33,7 @@ from patcher.utils.console import (
     cancel,
     step,
 )
-from patcher.utils.file import file_size, format_bytes
+from patcher.utils.file import file_hash, file_size, format_bytes
 from patcher.utils.update import (
     REPO_URL,
     check_for_updates,
@@ -54,6 +55,7 @@ from patcher.vscode.patcher import (
     do_patch_vscode,
     do_restore_vscode,
 )
+import patcher.core.engine as _engine_mod
 from patcher.core.engine import (
     discover_all,
     patch_all,
@@ -76,7 +78,20 @@ from patcher.core.diagnostics import (
 
 
 def pause(prompt="  Нажмите Enter, чтобы вернуться в меню..."):
-    print(color(prompt, COLOR_DIM), end="", flush=True)
+    safe_print(color(prompt, COLOR_DIM), end="", flush=True)
+    if sys.stdin is None or getattr(sys.stdin, "_is_depatch_null", False):
+        safe_print()
+        return
+
+    is_tty = bool(hasattr(sys.stdin, "isatty") and sys.stdin.isatty())
+    if not is_tty:
+        try:
+            _read_console_line("", print_prompt=False)
+        except (EOFError, OSError, RuntimeError):
+            pass
+        safe_print()
+        return
+
     if os.name == "nt":
         import msvcrt
         try:
@@ -84,10 +99,21 @@ def pause(prompt="  Нажмите Enter, чтобы вернуться в ме�
                 msvcrt.getch()
             while True:
                 ch = msvcrt.getch()
-                if ch in (b"\r", b"\n"):
+                if ch == b"\x03":
+                    safe_print()
+                    raise KeyboardInterrupt
+                if ch in (b"\x00", b"\xe0"):
+                    msvcrt.getch()
+                    continue
+                if ch in (b"\r", b"\n", b"\x04", b"\x1a", b""):
                     break
+        except KeyboardInterrupt:
+            raise
         except Exception:
-            input()
+            try:
+                _read_console_line("", print_prompt=False)
+            except (EOFError, OSError, RuntimeError):
+                pass
     else:
         try:
             import tty
@@ -98,13 +124,21 @@ def pause(prompt="  Нажмите Enter, чтобы вернуться в ме�
                 tty.setraw(fd)
                 while True:
                     ch = sys.stdin.read(1)
-                    if ch in ("\r", "\n"):
+                    if ch == "\x03":
+                        safe_print()
+                        raise KeyboardInterrupt
+                    if ch in ("\r", "\n", "\x04", ""):
                         break
             finally:
                 termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+        except KeyboardInterrupt:
+            raise
         except Exception:
-            input()
-    print()
+            try:
+                _read_console_line("", print_prompt=False)
+            except (EOFError, OSError, RuntimeError):
+                pass
+    safe_print()
 
 
 def print_path_examples():
@@ -113,24 +147,46 @@ def print_path_examples():
     linux_path = "/usr/share/antigravity"
 
     hint("Примеры путей:")
-    print(f"      Windows: {color(windows_path, COLOR_YELLOW)}")
-    print(f"      macOS:   {color(macos_path, COLOR_YELLOW)}")
-    print(f"      Ubuntu:  {color(linux_path, COLOR_YELLOW)}")
+    safe_print(f"      Windows: {color(windows_path, COLOR_YELLOW)}")
+    safe_print(f"      macOS:   {color(macos_path, COLOR_YELLOW)}")
+    safe_print(f"      Ubuntu:  {color(linux_path, COLOR_YELLOW)}")
 
 
-def _read_console_line(prompt):
-    print(prompt, end="", flush=True)
+def _read_console_line(prompt="", print_prompt=True):
+    if print_prompt and prompt:
+        safe_print(prompt, end="", flush=True)
+    if sys.stdin is None or getattr(sys.stdin, "_is_depatch_null", False):
+        raise EOFError("stdin is unavailable")
     stdin_buffer = getattr(sys.stdin, "buffer", None)
     if stdin_buffer is None:
-        return sys.stdin.readline().rstrip("\r\n")
+        if not hasattr(sys.stdin, "readline"):
+            raise EOFError("stdin has no readline")
+        line = sys.stdin.readline()
+        if line == "":
+            raise EOFError("EOF on stdin")
+        return line.rstrip("\r\n")
     raw = stdin_buffer.readline()
     if not raw:
-        return ""
-    encodings = [sys.stdin.encoding, locale.getpreferredencoding(False), "utf-8", "cp1251", "latin-1"]
-    for encoding in [e for e in encodings if e]:
+        raise EOFError("EOF on stdin")
+    encodings = [
+        getattr(sys.stdin, "encoding", None),
+        locale.getpreferredencoding(False),
+        "utf-8",
+        "cp866",
+        "cp1251",
+        "latin-1",
+    ]
+    seen_enc = set()
+    for encoding in encodings:
+        if not encoding:
+            continue
+        norm_enc = encoding.lower()
+        if norm_enc in seen_enc:
+            continue
+        seen_enc.add(norm_enc)
         try:
             return raw.decode(encoding).rstrip("\r\n")
-        except UnicodeDecodeError:
+        except (UnicodeDecodeError, LookupError):
             pass
     return raw.decode("utf-8", errors="replace").rstrip("\r\n")
 
@@ -138,7 +194,11 @@ def _read_console_line(prompt):
 def prompt_yn(question):
     question = question.rstrip()
     prompt = f"  [?] {question} ({color('д', COLOR_GREEN)}/{color('н', COLOR_RED)}): "
-    return _read_console_line(prompt).strip().lower()
+    try:
+        return _read_console_line(prompt).strip().lower()
+    except (EOFError, OSError, RuntimeError):
+        safe_print()
+        return ""
 
 
 def confirmed(question):
@@ -149,21 +209,29 @@ def confirmed(question):
 def offer_download_and_block(software_name="Antigravity 2.0", target_type=None):
     err(f"Путь к {software_name} не найден.")
     hint(f"Страница загрузки: {color(DOWNLOAD_URL, COLOR_CYAN)}")
-    print()
+    safe_print()
     print_menu_row("1", "Открыть страницу загрузки Antigravity", DOWNLOAD_URL, COLOR_GREEN)
     print_menu_row("2", f"Указать путь к {software_name} вручную", "", COLOR_CYAN)
     print_menu_row("0", "Назад в меню", "", COLOR_RED)
-    print()
+    safe_print()
 
-    action = input(color("  Выбор > ", COLOR_CYAN, COLOR_BOLD)).strip()
+    try:
+        action = _read_console_line(color("  Выбор > ", COLOR_CYAN, COLOR_BOLD)).strip()
+    except (EOFError, OSError, RuntimeError):
+        safe_print()
+        return None
     if action == "1":
         webbrowser.open(DOWNLOAD_URL)
         ok(f"Открыто: {color(DOWNLOAD_URL, COLOR_CYAN)}")
         return None
     if action == "2":
-        print()
+        safe_print()
         print_path_examples()
-        raw = input(color(f"\n  Путь к {software_name} > ", COLOR_CYAN, COLOR_BOLD)).strip()
+        try:
+            raw = _read_console_line(color(f"\n  Путь к {software_name} > ", COLOR_CYAN, COLOR_BOLD)).strip()
+        except (EOFError, OSError, RuntimeError):
+            safe_print()
+            return None
         if raw:
             tid = target_type or (
                 "manager" if "2.0" in software_name else ("ide" if "IDE" in software_name else "agy")
@@ -179,7 +247,7 @@ def offer_download_and_block(software_name="Antigravity 2.0", target_type=None):
 
 
 def _kv(label, value_text, value_color):
-    print(f"      {label:<11}{color(value_text, value_color)}")
+    safe_print(f"      {label:<11}{color(value_text, value_color)}")
 
 
 def _status_ru(status):
@@ -234,7 +302,7 @@ def print_target_info(
             _kv("AGY бин:", ex["agy_path"] or "не найден (~/.gemini/bin)", COLOR_CYAN if ex["agy_found"] else COLOR_DIM)
             if ex["agy_found"]:
                 _kv("Статус AGY:", ast_text, ast_col)
-        print()
+        safe_print()
 
     guard = get_autostart_status()
     print_menu_section("ЗАЩИТА ОТ ОБНОВЛЕНИЙ (UPDATE GUARD)")
@@ -248,23 +316,23 @@ def show_about():
     clear_screen()
     print_banner()
     print_menu_section(f"О ПРОГРАММЕ {APP_NAME.upper()}")
-    print()
-    print(f"  {color(APP_NAME, COLOR_BOLD, COLOR_CYAN)} v{VERSION}")
-    print("  Кроссплатформенный инструмент снятия региональных ограничений")
-    print("  для Google Antigravity 2.0, Antigravity IDE, Antigravity CLI (agy) и расширения VS Code.")
-    print()
+    safe_print()
+    safe_print(f"  {color(APP_NAME, COLOR_BOLD, COLOR_CYAN)} v{VERSION}")
+    safe_print("  Кроссплатформенный инструмент снятия региональных ограничений")
+    safe_print("  для Google Antigravity 2.0, Antigravity IDE, Antigravity CLI (agy) и расширения VS Code.")
+    safe_print()
     hint("Возможности:")
-    print(f"   • {color('Нативный GUI', COLOR_GREEN)}                — аккуратное десктопное окно без браузера")
-    print(f"   • {color('Antigravity 2.0 (#1)', COLOR_GREEN)}        — бинарный патч language_server (x64 & ARM64)")
-    print(f"   • {color('Antigravity IDE', COLOR_GREEN)}             — патч main.js + автоочистка кэша")
-    print(f"   • {color('Antigravity CLI & VS Code', COLOR_GREEN)}   — патч agy и расширения google.google-antigravity")
-    print(f"   • {color('Update Guard', COLOR_GREEN)}                — авто-защита от обновлений (включена по умолчанию)")
-    print()
+    safe_print(f"   • {color('Нативный GUI', COLOR_GREEN)}                — аккуратное десктопное окно без браузера")
+    safe_print(f"   • {color('Antigravity 2.0 (#1)', COLOR_GREEN)}        — бинарный патч language_server (x64 & ARM64)")
+    safe_print(f"   • {color('Antigravity IDE', COLOR_GREEN)}             — патч main.js + автоочистка кэша")
+    safe_print(f"   • {color('Antigravity CLI & VS Code', COLOR_GREEN)}   — патч agy и расширения google.google-antigravity")
+    safe_print(f"   • {color('Update Guard', COLOR_GREEN)}                — авто-защита от обновлений (включена по умолчанию)")
+    safe_print()
     hint("Ссылки и лицензия:")
     repo_link = link(REPO_URL, REPO_URL.replace("https://", ""), COLOR_CYAN, COLOR_UNDERLINE)
     attr_link = link("https://github.com/QNIX-Dev/eligibility-antigravity-patcher", "eligibility-antigravity-patcher", COLOR_CYAN, COLOR_UNDERLINE)
-    print(f"   • Репозиторий: {repo_link}")
-    print(f"   • Лицензия:    GPL-3.0 (атрибуция: AvenCores / {attr_link} MIT)")
+    safe_print(f"   • Репозиторий: {repo_link}")
+    safe_print(f"   • Лицензия:    GPL-3.0 (атрибуция: AvenCores / {attr_link} MIT)")
 
 
 def redraw_main_screen(
@@ -285,8 +353,48 @@ def redraw_main_screen(
         vscode_agy_path=vscode_agy_path,
         show_search_line=show_search_line,
     )
-    print()
+    safe_print()
     print_update_status_notice()
+
+
+def _relaunch_closed_targets(results):
+    """Перезапускает приложения, закрытые во время патчинга (Antigravity IDE), если автозапуск включён."""
+    closed_items = [r for r in (results or []) if r.get("closed_for_restart")]
+    if not closed_items or not _engine_mod.get_auto_launch_enabled():
+        return []
+    relaunched = []
+    for r in closed_items:
+        tid = r.get("id") or "ide"
+        lres = _engine_mod.launch_target_app(tid, target_path=r.get("path", ""), skip_if_running=False)
+        if lres.get("launched"):
+            name = r.get("name") or tid
+            relaunched.append(name)
+            ok(f"Перезапущен {name}.")
+    return relaunched
+
+
+def _run_cli_ide_patch(target_js_path, show_search_line=False):
+    """Выполняет интерактивный патч Antigravity IDE и перезапускает открытую IDE после очистки V8-кэша."""
+    before_hash = file_hash(target_js_path) if (target_js_path and os.path.isfile(target_js_path)) else ""
+    patch_res = do_patch(target_js_path, show_search_line=show_search_line)
+    if not target_js_path or not os.path.isfile(target_js_path):
+        return False
+    after_hash = file_hash(target_js_path)
+    succeeded = patch_res if isinstance(patch_res, bool) else bool(after_hash and after_hash != before_hash)
+    if not succeeded:
+        return False
+    mark_target_protected("ide")
+    _engine_mod.invalidate_scan_cache(target_js_path)
+    if _engine_mod.is_target_app_running("ide"):
+        close_res = _engine_mod.close_target_app("ide", target_path=target_js_path)
+        was_closed = bool(close_res.get("closed") if isinstance(close_res, dict) else close_res)
+        if was_closed:
+            _engine_mod._clear_ide_v8_caches()
+            if _engine_mod.get_auto_launch_enabled():
+                lres = _engine_mod.launch_target_app("ide", target_path=target_js_path, skip_if_running=False)
+                if lres.get("launched"):
+                    ok("Antigravity IDE автоматически перезапущен.")
+    return True
 
 
 def do_patch_vscode_flow(vscode_path, vscode_agy_path, set_js_cb=None, set_agy_cb=None):
@@ -315,7 +423,7 @@ def do_patch_vscode_flow(vscode_path, vscode_agy_path, set_js_cb=None, set_agy_c
     if not do_patch_vscode(vscode_path):
         return False, vscode_path, vscode_agy_path
 
-    print()
+    safe_print()
     info(f"Найден бинарь: {color(vscode_agy_path, COLOR_CYAN)}")
     do_patch_agy(vscode_agy_path)
     return True, vscode_path, vscode_agy_path
@@ -324,6 +432,14 @@ def do_patch_vscode_flow(vscode_path, vscode_agy_path, set_js_cb=None, set_agy_c
 _CLI_FLAGS = {
     "--rollback", "-r",
     "--status",
+    "--diagnose",
+    "--fix-dns",
+    "--restore-dns",
+    "--watch-launch",
+    "--clear-logs",
+    "--cleanup",
+    "--clean-hosts",
+    "--uninstall",
     "--no-color",
     "--skip-update-check",
     "--help", "-h",
@@ -337,7 +453,10 @@ def _discover_targets(cli_args=None):
     if cli_args is None:
         cli_args = sys.argv[1:]
 
-    args = [a for a in cli_args if a not in _CLI_FLAGS]
+    args = [
+        a for a in cli_args
+        if a not in _CLI_FLAGS and not a.startswith("-")
+    ]
 
     overrides = {}
     if args:
@@ -371,8 +490,8 @@ def _discover_targets(cli_args=None):
     return manager_path, main_js_path, agy_path, vscode_path, vscode_agy_path, not bool(overrides)
 
 
-def run_status():
-    manager_path, main_js_path, agy_path, vscode_path, vscode_agy_path, _ = _discover_targets()
+def run_status(cli_args=None):
+    manager_path, main_js_path, agy_path, vscode_path, vscode_agy_path, _ = _discover_targets(cli_args=cli_args)
     print_banner()
     print_target_info(
         manager_path=manager_path,
@@ -382,7 +501,7 @@ def run_status():
         vscode_agy_path=vscode_agy_path,
         show_search_line=False,
     )
-    print()
+    safe_print()
 
 
 def run_diagnose():
@@ -392,7 +511,7 @@ def run_diagnose():
     rep = export_diagnostic_report(trigger_reason="Ручной запуск диагностики (--diagnose)", copy_clipboard=True)
     an = rep["analysis"]
 
-    print()
+    safe_print()
     print_menu_section("ЭТАПЫ ЗАПУСКА И ВХОДА ANTIGRAVITY")
     st_map = {
         "ok": ("OK", COLOR_GREEN),
@@ -405,7 +524,7 @@ def run_diagnose():
         for s in an["ag2_stages"]:
             lbl, col = st_map.get(s["status"], ("--", COLOR_DIM))
             tail = f" — {s['detail']}" if s.get("detail") else ""
-            print(f"    [{color(lbl, col)}] {s['label']}{tail}")
+            safe_print(f"    [{color(lbl, col)}] {s['label']}{tail}")
     else:
         hint("Логи Antigravity 2.0 не найдены.")
 
@@ -414,9 +533,9 @@ def run_diagnose():
         for s in an["ide_stages"]:
             lbl, col = st_map.get(s["status"], ("--", COLOR_DIM))
             tail = f" — {s['detail']}" if s.get("detail") else ""
-            print(f"    [{color(lbl, col)}] {s['label']}{tail}")
+            safe_print(f"    [{color(lbl, col)}] {s['label']}{tail}")
 
-    print()
+    safe_print()
     print_menu_section("ОБНАРУЖЕННЫЕ ПРОБЛЕМЫ")
     if an["problems"]:
         for p in an["problems"]:
@@ -426,7 +545,7 @@ def run_diagnose():
     else:
         ok("Критических проблем не обнаружено.")
 
-    print()
+    safe_print()
     if rep["copied"]:
         ok("Умный отчёт скопирован в буфер обмена (можно сразу вставить Ctrl+V).")
     if rep["saved"]:
@@ -440,7 +559,7 @@ def run_watch_launch():
     print_banner()
     info("Монитор запуска и входа Antigravity активен. Запустите Antigravity и войдите в аккаунт.")
     hint("Нажмите Ctrl+C, чтобы остановить мониторинг. При любой ошибке отчёт скопируется сам.")
-    print()
+    safe_print()
 
     def _on_event(ev):
         if ev["kind"] == "error":
@@ -449,27 +568,30 @@ def run_watch_launch():
             ok(f"[{ev['source']}] {ev['title']}")
 
     def _on_report(rep, _ev):
-        print()
+        safe_print()
         warn("Обнаружена проблема при запуске/входе — автоматически сформирован умный отчёт!")
         if rep.get("copied"):
             ok("Отчёт скопирован в буфер обмена (Ctrl+V).")
         if rep.get("saved"):
             ok(f"Файл отчёта: {color(rep['report_path'], COLOR_CYAN)}")
-        print()
+        safe_print()
 
     try:
         watch_antigravity_session(on_event=_on_event, on_error_report=_on_report)
     except KeyboardInterrupt:
-        print()
+        safe_print()
         info("Мониторинг запуска остановлен.")
     return 0
 
 
-def run_cli():
+def run_cli(cli_args=None, skip_update_check=None):
+    effective_args = sys.argv[1:] if cli_args is None else list(cli_args)
     ensure_guard_enabled_by_default()
-    manager_path, main_js_path, agy_path, vscode_path, vscode_agy_path, searched = _discover_targets()
+    manager_path, main_js_path, agy_path, vscode_path, vscode_agy_path, searched = _discover_targets(cli_args=effective_args)
 
-    if "--skip-update-check" not in sys.argv and os.environ.get("SKIP_UPDATE_CHECK") != "1":
+    if skip_update_check is None:
+        skip_update_check = "--skip-update-check" in effective_args or os.environ.get("SKIP_UPDATE_CHECK") == "1"
+    if not skip_update_check:
         check_for_updates(silent=True)
 
     redraw_main_screen(
@@ -502,12 +624,16 @@ def run_cli():
         print_menu_row("16", "Отследить вход Antigravity", "живой монитор логов (авто-отчёт при сбое)", COLOR_CYAN)
         print_menu_row("17", "Очистить журнал DePatch", "сбросить guard.log и session_trace.log", COLOR_YELLOW)
 
-        print()
+        safe_print()
         print_menu_row("0", "Выход", "закрыть DePatch", COLOR_RED)
         print_menu_footer("Совет: пункт [15] соберёт и скопирует умный отчёт, если возникла проблема.")
 
-        choice = input(color("\n  Выберите пункт > ", COLOR_CYAN, COLOR_BOLD)).strip()
-        print()
+        try:
+            choice = _read_console_line(color("\n  Выберите пункт > ", COLOR_CYAN, COLOR_BOLD)).strip()
+        except (EOFError, OSError, RuntimeError):
+            safe_print()
+            return
+        safe_print()
 
         if choice == "0":
             return
@@ -519,7 +645,7 @@ def run_cli():
         valid = {str(i) for i in range(1, 18)}
         if choice not in valid:
             err("Некорректный выбор")
-            print()
+            safe_print()
             pause()
             redraw_main_screen(manager_path, main_js_path, agy_path, vscode_path, vscode_agy_path, show_search_line=searched)
             continue
@@ -541,15 +667,13 @@ def run_cli():
                     mark_target_protected("manager")
         elif choice == "2":
             if main_js_path and os.path.isfile(main_js_path):
-                do_patch(main_js_path, show_search_line=searched)
-                mark_target_protected("ide")
+                _run_cli_ide_patch(main_js_path, show_search_line=searched)
             else:
                 new_p = offer_download_and_block("Antigravity IDE", target_type="ide")
                 if new_p:
                     main_js_path = new_p
                     searched = False
-                    do_patch(main_js_path, show_search_line=searched)
-                    mark_target_protected("ide")
+                    _run_cli_ide_patch(main_js_path, show_search_line=searched)
         elif choice == "3":
             if agy_path and os.path.isfile(agy_path):
                 do_patch_agy(agy_path)
@@ -569,7 +693,8 @@ def run_cli():
             res = patch_all(auto_close=True)
             for r in res.get("results", []):
                 step(r["name"], r["ok"], r["message"])
-            print()
+            _relaunch_closed_targets(res.get("results", []))
+            safe_print()
             (ok if res.get("ok") else warn)(res.get("message", ""))
         elif choice == "6":
             if manager_path:
@@ -604,9 +729,17 @@ def run_cli():
                 (ok if r["ok"] else err)(r["message"])
                 run_guard_once(auto_close=False)
         elif choice == "11":
-            from patcher.gui.app import run_gui
-            run_gui(skip_update_check=True)
-            handled = False
+            from patcher.gui.app import has_gui_support, run_gui
+            if not has_gui_support():
+                err("Графический интерфейс недоступен: не найдена сессия X11/Wayland ($DISPLAY) или модуль tkinter.")
+                hint("На сервере или по SSH используйте текущее консольное меню.")
+            else:
+                try:
+                    run_gui(skip_update_check=True)
+                    handled = False
+                except Exception as e:
+                    err(f"Не удалось открыть графическое окно: {e}")
+                    hint("Продолжаем работу в консольном режиме.")
         elif choice == "12":
             print_menu_section("ВЫБОР ПУТИ ВРУЧНУЮ")
             print_menu_row("1", "Antigravity 2.0 (language_server)", "", COLOR_GREEN)
@@ -615,15 +748,26 @@ def run_cli():
             print_menu_row("4", "VS Code extension.js", "", COLOR_GREEN)
             print_menu_row("5", "VS Code бинарь (~/.gemini/bin)", "", COLOR_GREEN)
             print_menu_row("0", "Назад", "", COLOR_RED)
-            sub = input(color("\n  Выберите цель > ", COLOR_CYAN, COLOR_BOLD)).strip()
+            try:
+                sub = _read_console_line(color("\n  Выберите цель > ", COLOR_CYAN, COLOR_BOLD)).strip()
+            except (EOFError, OSError, RuntimeError):
+                safe_print()
+                sub = ""
             tmap = {"1": "manager", "2": "ide", "3": "agy", "4": "vscode", "5": "vscode_agy"}
             if sub in tmap:
-                print()
+                safe_print()
                 print_path_examples()
-                raw = input(color("\n  Введите путь (пусто = сбросить на автопоиск) > ", COLOR_CYAN, COLOR_BOLD)).strip()
-                res = set_custom_path(tmap[sub], raw)
-                (ok if res["ok"] else err)(res["message"])
-                manager_path, main_js_path, agy_path, vscode_path, vscode_agy_path, searched = _discover_targets([])
+                try:
+                    raw = _read_console_line(
+                        color("\n  Введите путь (пусто = сбросить на автопоиск) > ", COLOR_CYAN, COLOR_BOLD)
+                    ).strip()
+                except (EOFError, OSError, RuntimeError):
+                    safe_print()
+                    handled = False
+                else:
+                    res = set_custom_path(tmap[sub], raw)
+                    (ok if res["ok"] else err)(res["message"])
+                    manager_path, main_js_path, agy_path, vscode_path, vscode_agy_path, searched = _discover_targets([])
             else:
                 handled = False
         elif choice == "13":
@@ -638,7 +782,7 @@ def run_cli():
             r = clear_diagnostic_logs(remove_reports=False)
             ok(r["message"])
 
-        print()
+        safe_print()
         if handled:
             pause()
         redraw_main_screen(manager_path, main_js_path, agy_path, vscode_path, vscode_agy_path, show_search_line=searched)

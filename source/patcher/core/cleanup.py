@@ -1,8 +1,14 @@
 """Поиск и безопасное удаление следов прошлых патчеров/реализаций и конфликтующих артефактов."""
 
+import csv
+import ctypes
 import glob
+import io
+import locale
 import os
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 
@@ -13,6 +19,7 @@ from patcher.core.engine import (
     _is_loopback_or_bogon_ip,
     get_state_dir,
 )
+from patcher.utils.admin import _posix_protected_pids
 from patcher.utils.file import get_posix_invoking_user_home
 
 # Автозапуск прошлых патчеров и старых реализаций (Windows Task Scheduler / Startup / systemd / LaunchAgent)
@@ -118,37 +125,84 @@ def _find_loopback_hosts_entries(hosts_path=None):
     return out
 
 
+def _decode_win_output(raw):
+    """Безопасно декодирует stdout/stderr системных утилит Windows (UTF-8 / OEM cp866 / ANSI cp1251)."""
+    if not raw:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    encodings = []
+    if os.name == "nt":
+        try:
+            oem_cp = ctypes.windll.kernel32.GetOEMCP()
+            if oem_cp:
+                encodings.append(f"cp{int(oem_cp)}")
+        except Exception:
+            encodings.append("cp866")
+        try:
+            ansi_cp = ctypes.windll.kernel32.GetACP()
+            if ansi_cp:
+                encodings.append(f"cp{int(ansi_cp)}")
+        except Exception:
+            encodings.append("cp1251")
+    pref = locale.getpreferredencoding(False)
+    if pref:
+        encodings.append(pref)
+    encodings.extend(["cp866", "cp1251"])
+    seen = set()
+    for enc in encodings:
+        key = enc.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            return raw.decode(enc)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _run_posix_user_cmd(args, timeout=5):
+    if os.name == "posix" and os.getuid() == 0:
+        sudo_user = os.environ.get("SUDO_USER", "").strip()
+        sudo_uid = os.environ.get("SUDO_UID", "").strip()
+        if sudo_user and sudo_user != "root":
+            env_vars = []
+            if sudo_uid.isdigit():
+                runtime_dir = f"/run/user/{sudo_uid}"
+                if os.path.isdir(runtime_dir):
+                    env_vars.extend([f"XDG_RUNTIME_DIR={runtime_dir}", f"DBUS_SESSION_BUS_ADDRESS=unix:path={runtime_dir}/bus"])
+            sudo_cmd = ["sudo", "-u", sudo_user]
+            if env_vars:
+                sudo_cmd.extend(["env"] + env_vars)
+            sudo_cmd.extend(args)
+            return subprocess.run(sudo_cmd, capture_output=True, timeout=timeout)
+    return subprocess.run(args, capture_output=True, timeout=timeout)
+
+
 def _query_windows_legacy_tasks():
     if os.name != "nt":
         return []
-    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-    # Один быстрый вызов schtasks вместо N отдельных процессов (в 8x быстрее на слабых ПК!)
-    try:
-        r = subprocess.run(
-            ["schtasks", "/Query", "/FO", "CSV", "/NH"],
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=6,
-            creationflags=no_win,
-        )
-        if r.returncode != 0 or not r.stdout:
-            return []
-        wanted = {t.lower(): t for t in LEGACY_WINDOWS_TASKS}
-        found = []
-        seen = set()
-        for line in r.stdout.splitlines():
-            line = line.strip()
-            if not line.startswith('"'):
-                continue
-            raw_tn = line.split('"', 2)[1].lstrip("\\").strip()
-            base_tn = raw_tn.rsplit("\\", 1)[-1].lower()
-            if base_tn in wanted and raw_tn.lower() not in seen:
-                seen.add(raw_tn.lower())
-                found.append(raw_tn)
-        return found
-    except Exception:
-        return []
+    # Прямая проверка файлов задач в %WINDIR%\Sysnative\Tasks и %WINDIR%\System32\Tasks без спавна schtasks.exe (<0.1 мс)
+    windir = os.environ.get("WINDIR") or r"C:\Windows"
+    task_dirs = [
+        os.path.join(windir, "Sysnative", "Tasks"),
+        os.path.join(windir, "System32", "Tasks"),
+    ]
+    found = []
+    seen = set()
+    for tasks_dir in task_dirs:
+        if not os.path.isdir(tasks_dir):
+            continue
+        for name in LEGACY_WINDOWS_TASKS:
+            if name not in seen and os.path.isfile(os.path.join(tasks_dir, name)):
+                seen.add(name)
+                found.append(name)
+    return found
 
 
 def _collect_orphan_temp_files(target_paths=None):
@@ -164,16 +218,25 @@ def _collect_orphan_temp_files(target_paths=None):
 
     state_dir = get_state_dir()
     if os.path.isdir(state_dir):
+        esc_state = glob.escape(state_dir)
         for pat in ("*.tmp", "*.update_new*", "*.update_old*", "*.update_tmp*"):
-            for m in glob.glob(os.path.join(state_dir, pat)):
+            for m in glob.glob(os.path.join(esc_state, pat)):
                 _add(m)
 
     if getattr(sys, "frozen", False):
-        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
-        exe_base = os.path.basename(os.path.abspath(sys.executable))
+        exe_abs = os.path.abspath(sys.executable)
+        exe_dir = os.path.dirname(exe_abs)
+        exe_base = glob.escape(os.path.basename(exe_abs))
         if os.path.isdir(exe_dir):
-            for pat in (f"{exe_base}.update_new*", f"{exe_base}.update_old*", f"{exe_base}.update_tmp*"):
-                for m in glob.glob(os.path.join(exe_dir, pat)):
+            esc_exe_dir = glob.escape(exe_dir)
+            for pat in (
+                f"{exe_base}.update_new*",
+                f"{exe_base}.update_old*",
+                f"{exe_base}.update_tmp*",
+                f"{exe_base}.sync_new.*",
+                f"{exe_base}.sync_old.*",
+            ):
+                for m in glob.glob(os.path.join(esc_exe_dir, pat)):
                     _add(m)
 
     for tp in target_paths or ():
@@ -181,10 +244,12 @@ def _collect_orphan_temp_files(target_paths=None):
             continue
         parent = os.path.dirname(tp)
         base = os.path.basename(tp)
-        if not parent or not os.path.isdir(parent):
+        if not parent or not base or not os.path.isdir(parent):
             continue
+        esc_parent = glob.escape(parent)
+        esc_base = glob.escape(base)
         for tmpl in LEGACY_TARGET_TMP_PATTERNS:
-            for m in glob.glob(os.path.join(parent, tmpl.format(base=base))):
+            for m in glob.glob(os.path.join(esc_parent, tmpl.format(base=esc_base))):
                 _add(m)
 
     return found
@@ -210,13 +275,17 @@ def scan_legacy_traces(target_paths=None, check_tasks=True, hosts_path=None):
                     legacy_autostart_files.append(p)
 
         desktop = os.path.join(home, "Desktop")
+        onedrive_desktop = os.path.join(home, "OneDrive", "Desktop")
         appdata = os.environ.get("APPDATA", "")
         start_progs = os.path.join(appdata, "Microsoft", "Windows", "Start Menu", "Programs") if appdata else ""
-        for folder in (desktop, start_progs):
+        seen_sc = set()
+        for folder in (desktop, onedrive_desktop, start_progs):
             if folder and os.path.isdir(folder):
                 for lnk in LEGACY_WINDOWS_SHORTCUTS:
                     p = os.path.join(folder, lnk)
-                    if os.path.lexists(p):
+                    norm_p = os.path.normcase(os.path.abspath(p))
+                    if norm_p not in seen_sc and os.path.lexists(p):
+                        seen_sc.add(norm_p)
                         legacy_shortcuts.append(p)
     elif sys.platform == "darwin":
         agents_dir = os.path.join(home, "Library", "LaunchAgents")
@@ -279,18 +348,16 @@ def _kill_legacy_processes(actions):
             r = subprocess.run(
                 ["tasklist", "/FO", "CSV", "/NH"],
                 capture_output=True,
-                text=True,
-                errors="replace",
                 timeout=6,
                 creationflags=no_win,
             )
-            if r.returncode != 0 or not r.stdout:
+            out = _decode_win_output(r.stdout)
+            if r.returncode != 0 or not out:
                 return
             running = set()
-            for line in r.stdout.splitlines():
-                line = line.strip()
-                if line.startswith('"'):
-                    running.add(line.split('"', 2)[1].lower())
+            for row in csv.reader(io.StringIO(out)):
+                if len(row) >= 2 and row[1].strip().isdigit() and row[0].strip():
+                    running.add(row[0].strip().lower())
         except Exception:
             return
 
@@ -311,13 +378,66 @@ def _kill_legacy_processes(actions):
                 pass
         return
 
+    # На POSIX завершаем строго по точному имени исполняемого файла (без опасного `pkill -f`,
+    # который мог бы задеть сам DePatch или редактор при совпадении имени папки в пути!)
+    protected = _posix_protected_pids()
+    legacy_low_map = {nm.lower(): nm for nm in LEGACY_PROCESS_NAMES}
+    matched_by_name = {nm: set() for nm in LEGACY_PROCESS_NAMES}
+
     for proc_name in LEGACY_PROCESS_NAMES:
         try:
-            r = subprocess.run(["pkill", "-f", proc_name], capture_output=True, timeout=4)
+            r = subprocess.run(["pgrep", "-x", proc_name], capture_output=True, timeout=4)
+            out = _decode_win_output(r.stdout)
             if r.returncode == 0:
-                actions.append(f"Завершён конфликтующий процесс прошлого патчера: {proc_name}")
+                for line in out.splitlines():
+                    s = line.strip()
+                    if s.isdigit():
+                        pid = int(s)
+                        if pid > 1 and pid not in protected:
+                            matched_by_name[proc_name].add(pid)
         except Exception:
             pass
+
+    try:
+        ps_r = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, timeout=5)
+        ps_out = _decode_win_output(ps_r.stdout)
+        if ps_r.returncode == 0:
+            for line in ps_out.splitlines():
+                parts = line.strip().split(None, 1)
+                if len(parts) < 2 or not parts[0].isdigit():
+                    continue
+                pid = int(parts[0])
+                if pid <= 1 or pid in protected:
+                    continue
+                try:
+                    argv = shlex.split(parts[1])
+                except ValueError:
+                    argv = parts[1].split()
+                if not argv:
+                    continue
+                exe_base = os.path.basename(argv[0]).lower()
+                if exe_base in ("python", "python3") or exe_base.startswith("python3."):
+                    for tok in argv[1:]:
+                        if not tok.startswith("-"):
+                            script_base = os.path.splitext(os.path.basename(tok))[0].lower()
+                            if script_base in legacy_low_map:
+                                matched_by_name[legacy_low_map[script_base]].add(pid)
+                            break
+                elif exe_base in legacy_low_map:
+                    matched_by_name[legacy_low_map[exe_base]].add(pid)
+    except Exception:
+        pass
+
+    for proc_name in LEGACY_PROCESS_NAMES:
+        killed_any = False
+        for pid in sorted(matched_by_name[proc_name]):
+            try:
+                os.kill(pid, signal.SIGTERM)
+                killed_any = True
+            except OSError:
+                pass
+        if killed_any:
+            actions.append(f"Завершён конфликтующий процесс прошлого патчера: {proc_name}")
 
 
 def cleanup_legacy_traces(
@@ -353,26 +473,29 @@ def cleanup_legacy_traces(
                 r = subprocess.run(
                     ["schtasks", "/Delete", "/TN", tn, "/F"],
                     capture_output=True,
-                    text=True,
-                    errors="replace",
                     timeout=6,
                     creationflags=no_win,
                 )
                 if r.returncode == 0:
                     actions.append(f"Удалена конфликтующая задача Планировщика: {tn}")
+                else:
+                    detail = _decode_win_output(r.stderr or r.stdout).strip()
+                    if detail:
+                        errors.append(f"Задача {tn}: {detail}")
             except Exception as e:
                 errors.append(f"Задача {tn}: {e}")
 
+        removed_systemd_unit = False
         for af in found["autostart_files"]:
             try:
                 if sys.platform == "darwin" and af.endswith(".plist"):
-                    subprocess.run(["launchctl", "unload", af], capture_output=True, timeout=5)
+                    _run_posix_user_cmd(["launchctl", "unload", af], timeout=5)
                 elif sys.platform.startswith("linux") and af.endswith(".service"):
-                    subprocess.run(
+                    _run_posix_user_cmd(
                         ["systemctl", "--user", "disable", "--now", os.path.basename(af)],
-                        capture_output=True,
                         timeout=5,
                     )
+                    removed_systemd_unit = True
             except Exception:
                 pass
             try:
@@ -381,6 +504,12 @@ def cleanup_legacy_traces(
                     actions.append(f"Удалён автозапуск прошлого патчера: {os.path.basename(af)}")
             except OSError as e:
                 errors.append(f"{af}: {e}")
+
+        if removed_systemd_unit:
+            try:
+                _run_posix_user_cmd(["systemctl", "--user", "daemon-reload"], timeout=5)
+            except Exception:
+                pass
 
         for sc in found["shortcuts"]:
             try:

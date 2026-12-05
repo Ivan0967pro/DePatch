@@ -6,7 +6,9 @@ import threading
 import webbrowser
 
 from patcher.constants import APP_NAME, VERSION, DOWNLOAD_URL
-from patcher.utils.admin import is_admin, release_single_instance_lock
+from patcher.utils.admin import get_real_user_home, is_admin, release_single_instance_lock
+from patcher.utils.console import ensure_std_streams
+from patcher.utils.file import fix_posix_permissions
 from patcher.utils.update import (
     REPO_URL,
     RELEASES_URL,
@@ -29,8 +31,10 @@ from patcher.core.engine import (
     patch_target,
     restore_target,
     patch_all,
+    close_target_app,
     launch_target_app,
     is_target_app_running,
+    _clear_ide_v8_caches,
     check_network_diagnostics,
     has_dns_fix_backup,
     repair_network_dns,
@@ -107,6 +111,105 @@ STATUS_LABELS = {
 }
 
 
+def _post_patch_one_launch(tid, item_name, target_path, res, auto_close, auto_launch):
+    """Обрабатывает автозапуск / перезапуск одиночного компонента после патчинга в GUI."""
+    if not res.get("ok"):
+        return ""
+    if tid == "ide":
+        if res.get("closed_for_restart"):
+            if auto_launch:
+                lres = launch_target_app("ide", target_path=target_path, skip_if_running=False)
+                if lres.get("launched"):
+                    append_guard_log(f"[Автозапуск] Перезапущен {item_name} ({os.path.basename(lres.get('path', ''))}).")
+                    return f" {item_name} перезапущен."
+                append_guard_log(f"[Автозапуск] Не удалось перезапустить {item_name}: {lres.get('message', '')}")
+                return f" {item_name} закрыт (запустите вручную)."
+            return f" {item_name} закрыт (запустите заново)."
+        if auto_launch:
+            if is_target_app_running("ide"):
+                if auto_close:
+                    close_res = close_target_app("ide", target_path=target_path)
+                    was_closed = bool(close_res.get("closed") if isinstance(close_res, dict) else close_res)
+                    if was_closed:
+                        _clear_ide_v8_caches()
+                        lres = launch_target_app("ide", target_path=target_path, skip_if_running=False)
+                        if lres.get("launched"):
+                            append_guard_log(f"[Автозапуск] Перезапущен {item_name} ({os.path.basename(lres.get('path', ''))}).")
+                            return f" {item_name} перезапущен."
+                        append_guard_log(f"[Автозапуск] Не удалось перезапустить {item_name}: {lres.get('message', '')}")
+                        return f" {item_name} закрыт (запустите вручную)."
+                return " Приложение уже запущено — перезапустите его вручную."
+            lres = launch_target_app("ide", target_path=target_path, skip_if_running=True)
+            if lres.get("launched"):
+                append_guard_log(f"[Автозапуск] Запущен {item_name} ({os.path.basename(lres.get('path', ''))}).")
+                return f" {item_name} запущен."
+            if lres.get("already_running"):
+                return " Приложение уже запущено."
+        return ""
+
+    if auto_launch:
+        if res.get("hot_swapped") and is_target_app_running(tid):
+            append_guard_log(f"[Автозапуск] {item_name} уже открыт — language_server перезапущен автоматически.")
+            return " Окно обновится автоматически."
+        lres = launch_target_app(tid, target_path=target_path, skip_if_running=True)
+        if lres.get("launched"):
+            append_guard_log(f"[Автозапуск] Запущен {item_name} ({os.path.basename(lres.get('path', ''))}).")
+            return f" {item_name} запущен."
+        if lres.get("already_running"):
+            return " Приложение уже запущено."
+    return ""
+
+
+def _post_patch_all_launches(res, auto_launch):
+    """Обрабатывает автозапуск и перезапуск компонентов после пакетного патчинга («Применить ко всем»)."""
+    launched_names = []
+    restarted_names = []
+    if not auto_launch:
+        return launched_names, restarted_names
+    for item_res in res.get("results") or []:
+        tid = item_res.get("id")
+        if not item_res.get("ok") or tid not in ("manager", "ide"):
+            continue
+        if not item_res.get("changed") and not item_res.get("closed_for_restart"):
+            continue
+        if tid == "ide" and item_res.get("closed_for_restart"):
+            lres = launch_target_app("ide", target_path=item_res.get("path", ""), skip_if_running=False)
+            if lres.get("launched"):
+                restarted_names.append(item_res["name"])
+                append_guard_log(f"[Автозапуск] Перезапущен {item_res['name']} ({os.path.basename(lres.get('path', ''))}).")
+            else:
+                append_guard_log(f"[Автозапуск] Не удалось перезапустить {item_res['name']}: {lres.get('message', '')}")
+            continue
+        if item_res.get("hot_swapped") and is_target_app_running(tid):
+            append_guard_log(f"[Автозапуск] {item_res['name']} уже открыт — language_server перезапущен автоматически.")
+            continue
+        lres = launch_target_app(tid, target_path=item_res.get("path", ""), skip_if_running=True)
+        if lres.get("launched"):
+            launched_names.append(item_res["name"])
+            append_guard_log(f"[Автозапуск] Запущен {item_res['name']}.")
+    return launched_names, restarted_names
+
+
+def _post_guard_once_launches(res, auto_launch):
+    """Перезапускает компоненты, закрытые во время ручной проверки Update Guard («Проверить»), если автозапуск включён."""
+    restarted_names = []
+    if not auto_launch or not isinstance(res, dict):
+        return restarted_names
+    candidates = list(res.get("repatched") or []) + list(res.get("errors") or [])
+    for item_res in candidates:
+        if not item_res.get("closed_for_restart"):
+            continue
+        tid = item_res.get("id") or "ide"
+        lres = launch_target_app(tid, target_path=item_res.get("path", ""), skip_if_running=False)
+        if lres.get("launched"):
+            name = item_res.get("name") or tid
+            restarted_names.append(name)
+            append_guard_log(f"[Автозапуск] Перезапущен {name} ({os.path.basename(lres.get('path', ''))}).")
+        else:
+            append_guard_log(f"[Автозапуск] Не удалось перезапустить {item_res.get('name', tid)}: {lres.get('message', '')}")
+    return restarted_names
+
+
 def compute_card_loading_states(target_ids, active_targets, action_label="Обработка", anim_step=0):
     """Вычисляет состояние индикатора загрузки строго для каждой карточки отдельно (без ложного лоадера на соседях)."""
     active = set(active_targets or ())
@@ -134,6 +237,7 @@ def has_gui_support():
         if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
             return False
     try:
+        import _tkinter  # noqa: F401
         import tkinter  # noqa: F401
         return True
     except Exception:
@@ -186,6 +290,15 @@ def _enable_windows_dpi_awareness():
     if os.name != "nt":
         return
     try:
+        user32 = ctypes.windll.user32
+        user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetProcessDpiAwarenessContext.restype = ctypes.c_int
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+        if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return
+    except Exception:
+        pass
+    try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
         return
     except Exception:
@@ -201,16 +314,53 @@ def _enable_windows_dpi_awareness():
         pass
 
 
+def _compute_dpi_scale(root):
+    """Определяет коэффициент масштабирования окна с учётом High-DPI на Windows, Linux (X11/Wayland) и macOS."""
+    if sys.platform == "darwin":
+        # Cocoa Tk масштабирует Retina-окна нативно в логических пунктах
+        return 1.0
+    dpi_scale = 1.0
+    try:
+        dpi_scale = float(root.winfo_fpixels("1i")) / 96.0
+    except Exception:
+        dpi_scale = 1.0
+
+    if os.name == "posix" and dpi_scale <= 1.05:
+        for env_var in ("GDK_SCALE", "QT_SCALE_FACTOR"):
+            raw = (os.environ.get(env_var) or "").strip()
+            if raw:
+                try:
+                    env_scale = float(raw)
+                    if 1.05 < env_scale <= 3.0:
+                        dpi_scale = env_scale
+                        try:
+                            root.tk.call("tk", "scaling", (96.0 * env_scale) / 72.0)
+                        except Exception:
+                            pass
+                        break
+                except ValueError:
+                    pass
+    return max(1.0, min(2.0, dpi_scale))
+
+
 def _apply_windows_dark_titlebar(root):
-    """Включает нативную тёмную рамку окна Windows 10/11 под цвет фона #141416."""
+    """Включает нативную тёмную рамку окна Windows 10/11 под цвет фона #141416 (64-bit HWND safe)."""
     if os.name != "nt":
         return
     try:
         root.update_idletasks()
-        hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
-        if not hwnd:
-            hwnd = root.winfo_id()
-        dwm = ctypes.windll.dwmapi.DwmSetWindowAttribute
+        user32 = ctypes.windll.user32
+        user32.GetParent.argtypes = [ctypes.c_void_p]
+        user32.GetParent.restype = ctypes.c_void_p
+
+        win_id = root.winfo_id()
+        hwnd = user32.GetParent(win_id) or win_id
+
+        dwmapi = ctypes.windll.dwmapi
+        dwm = dwmapi.DwmSetWindowAttribute
+        dwm.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint]
+        dwm.restype = ctypes.c_long
+
         dark = ctypes.c_int(1)
         if dwm(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark)) != 0:
             dwm(hwnd, 19, ctypes.byref(dark), ctypes.sizeof(dark))
@@ -229,12 +379,33 @@ def _ui_fonts():
     if os.name == "nt":
         sans = "Segoe UI"
         mono = "Consolas"
-    elif sys.platform == "darwin":
+        return {
+            "title": (sans, 14, "bold"),
+            "section": (sans, 9, "bold"),
+            "card_title": (sans, 10, "bold"),
+            "body": (sans, 9),
+            "small": (sans, 8),
+            "btn": (sans, 9),
+            "btn_bold": (sans, 9, "bold"),
+            "mono": (mono, 8),
+            "log": (mono, 8),
+        }
+    if sys.platform == "darwin":
         sans = "Helvetica Neue"
         mono = "Menlo"
-    else:
-        sans = "DejaVu Sans"
-        mono = "DejaVu Sans Mono"
+        return {
+            "title": (sans, 15, "bold"),
+            "section": (sans, 10, "bold"),
+            "card_title": (sans, 12, "bold"),
+            "body": (sans, 11),
+            "small": (sans, 10),
+            "btn": (sans, 11),
+            "btn_bold": (sans, 11, "bold"),
+            "mono": (mono, 10),
+            "log": (mono, 10),
+        }
+    sans = "DejaVu Sans"
+    mono = "DejaVu Sans Mono"
     return {
         "title": (sans, 14, "bold"),
         "section": (sans, 9, "bold"),
@@ -250,10 +421,15 @@ def _ui_fonts():
 
 def run_gui(skip_update_check=False, _test_hook=None):
     """Запускает нативное десктопное окно DePatch (без браузера)."""
+    ensure_std_streams()
     _enable_windows_dpi_awareness()
 
     import tkinter as tk
     from tkinter import filedialog, messagebox
+
+    if os.name != "nt" and sys.platform != "darwin":
+        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            raise tk.TclError("Графическая сессия X11/Wayland ($DISPLAY / $WAYLAND_DISPLAY) не обнаружена.")
 
     fonts = _ui_fonts()
 
@@ -265,6 +441,7 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._command = command
             self._enabled = True
             self._hovered = False
+            self._pressed = False
 
             super().__init__(master, bd=0, highlightthickness=0, padx=1, pady=1)
             font = fonts["btn_bold"] if variant == "primary" else fonts["btn"]
@@ -301,68 +478,93 @@ def run_gui(skip_update_check=False, _test_hook=None):
             return bg, THEME["btn_border"], THEME["btn_text"]
 
         def _apply_colors(self, pressed=False):
-            bg, border, fg = self._palette()
-            if pressed and self._enabled:
-                if self._variant == "primary":
-                    bg = THEME["accent_active"]
-                    border = bg
-                elif self._variant == "danger":
-                    bg = THEME["danger_active"]
-                else:
-                    bg = THEME["btn_active"]
-            self.configure(bg=border)
-            self._label.configure(
-                bg=bg,
-                fg=fg,
-                cursor="hand2" if self._enabled else "arrow",
-            )
+            try:
+                bg, border, fg = self._palette()
+                if pressed and self._enabled:
+                    if self._variant == "primary":
+                        bg = THEME["accent_active"]
+                        border = bg
+                    elif self._variant == "danger":
+                        bg = THEME["danger_active"]
+                    else:
+                        bg = THEME["btn_active"]
+                self.configure(bg=border)
+                self._label.configure(
+                    bg=bg,
+                    fg=fg,
+                    cursor="hand2" if self._enabled else "arrow",
+                )
+            except tk.TclError:
+                pass
 
         def set_text(self, text):
-            self._label.configure(text=text)
+            try:
+                self._label.configure(text=text)
+            except tk.TclError:
+                pass
 
         def set_variant(self, variant):
             self._variant = variant
-            self._label.configure(font=fonts["btn_bold"] if variant == "primary" else fonts["btn"])
+            try:
+                self._label.configure(font=fonts["btn_bold"] if variant == "primary" else fonts["btn"])
+            except tk.TclError:
+                return
             self._apply_colors()
 
         def set_enabled(self, enabled):
             self._enabled = bool(enabled)
             if not self._enabled:
                 self._hovered = False
+                self._pressed = False
             self._apply_colors()
 
         def _on_enter(self, _e):
-            if self._enabled:
+            if self._enabled and not self._hovered:
                 self._hovered = True
-                self._apply_colors()
+                self._apply_colors(pressed=self._pressed)
 
         def _on_leave(self, _e):
-            if self._hovered:
-                self._hovered = False
-                self._apply_colors()
+            if not self._hovered:
+                return
+            try:
+                px = self.winfo_pointerx() - self.winfo_rootx()
+                py = self.winfo_pointery() - self.winfo_rooty()
+                if 0 <= px < self.winfo_width() and 0 <= py < self.winfo_height():
+                    return
+            except tk.TclError:
+                return
+            self._hovered = False
+            self._apply_colors(pressed=False)
 
         def _on_press(self, _e):
             if self._enabled:
+                self._pressed = True
                 self._apply_colors(pressed=True)
 
         def _on_release(self, e):
-            if not self._enabled:
+            was_pressed = self._pressed
+            self._pressed = False
+            if not self._enabled or not was_pressed:
                 return
             self._apply_colors(pressed=False)
-            x, y = e.x, e.y
-            w, h = self._label.winfo_width(), self._label.winfo_height()
-            if 0 <= x <= w and 0 <= y <= h and self._command:
+            try:
+                w_target = e.widget
+                w, h = w_target.winfo_width(), w_target.winfo_height()
+            except tk.TclError:
+                return
+            if 0 <= e.x <= w and 0 <= e.y <= h and self._command:
                 self._command()
 
     class FlatCheckbox(tk.Frame):
         """Аккуратный плоский чекбокс в тёмной теме без стандартных белых рамок Tk."""
 
-        def __init__(self, master, text, variable, bg=None, on_change=None):
+        def __init__(self, master, text, variable, bg=None, on_change=None, can_toggle=None):
             bg = bg or THEME["bg"]
             super().__init__(master, bg=bg, cursor="hand2")
             self._var = variable
             self._bg = bg
             self._on_change = on_change
+            self._can_toggle = can_toggle
 
             self._box = tk.Canvas(self, width=16, height=16, bg=bg, highlightthickness=0, bd=0, cursor="hand2")
             self._box.pack(side="left", padx=(0, 7))
@@ -374,8 +576,13 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._draw()
 
         def _toggle(self, _e=None):
-            new_val = not self._var.get()
-            self._var.set(new_val)
+            if self._can_toggle is not None and not self._can_toggle():
+                return
+            try:
+                new_val = not self._var.get()
+                self._var.set(new_val)
+            except tk.TclError:
+                return
             self._draw()
             if self._on_change:
                 try:
@@ -384,14 +591,17 @@ def run_gui(skip_update_check=False, _test_hook=None):
                     pass
 
         def _draw(self):
-            self._box.delete("all")
-            checked = bool(self._var.get())
-            fill = THEME["accent"] if checked else THEME["surface"]
-            outline = THEME["accent"] if checked else THEME["border_strong"]
-            self._box.create_rectangle(1, 1, 14, 14, fill=fill, outline=outline, width=1)
-            if checked:
-                self._box.create_line(4, 8, 7, 11, fill="#ffffff", width=2)
-                self._box.create_line(7, 11, 12, 4, fill="#ffffff", width=2)
+            try:
+                self._box.delete("all")
+                checked = bool(self._var.get())
+                fill = THEME["accent"] if checked else THEME["surface"]
+                outline = THEME["accent"] if checked else THEME["border_strong"]
+                self._box.create_rectangle(1, 1, 14, 14, fill=fill, outline=outline, width=1)
+                if checked:
+                    self._box.create_line(4, 8, 7, 11, fill="#ffffff", width=2)
+                    self._box.create_line(7, 11, 12, 4, fill="#ffffff", width=2)
+            except tk.TclError:
+                pass
 
     class DePatchWindow:
         def __init__(self):
@@ -406,11 +616,7 @@ def run_gui(skip_update_check=False, _test_hook=None):
                 except Exception:
                     pass
 
-            # Масштабируем стартовый размер окна с учётом DPI-монитора
-            try:
-                dpi_scale = max(1.0, min(1.75, self.root.winfo_fpixels("1i") / 96.0))
-            except Exception:
-                dpi_scale = 1.0
+            dpi_scale = _compute_dpi_scale(self.root)
 
             scr_w = self.root.winfo_screenwidth()
             scr_h = self.root.winfo_screenheight()
@@ -425,6 +631,8 @@ def run_gui(skip_update_check=False, _test_hook=None):
 
             _apply_windows_dark_titlebar(self.root)
 
+            self._closed = False
+            self._dialog_open = False
             self._busy = False
             self._state = None
             self._auto_close_var = tk.BooleanVar(value=True)
@@ -447,7 +655,7 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._build_ui()
             self.root.protocol("WM_DELETE_WINDOW", self._on_close)
             if _test_hook is None:
-                self.root.after(40, self._startup_init)
+                self._post_ui(self._startup_init, delay_ms=40)
 
         def _build_ui(self):
             # ── Шапка ───────────────────────────────────────────────────────
@@ -616,11 +824,16 @@ def run_gui(skip_update_check=False, _test_hook=None):
                 self._auto_launch_var,
                 bg=THEME["bg"],
                 on_change=set_auto_launch_enabled,
+                can_toggle=lambda: not self._updating_self and not self._closed,
             )
             self._chk_autolaunch.pack(side="left", padx=(0, 18))
 
             self._chk_autoclose = FlatCheckbox(
-                opts_row, "Закрывать процессы при блокировке файла", self._auto_close_var, bg=THEME["bg"]
+                opts_row,
+                "Закрывать процессы при блокировке файла",
+                self._auto_close_var,
+                bg=THEME["bg"],
+                can_toggle=lambda: not self._updating_self and not self._closed,
             )
             self._chk_autoclose.pack(side="left")
 
@@ -663,7 +876,7 @@ def run_gui(skip_update_check=False, _test_hook=None):
             ).pack(side="left")
             tk.Label(
                 g_title_left,
-                text="По умолчанию",
+                text="По запросу",
                 bg=THEME["tag_bg"],
                 fg=THEME["tag_text"],
                 font=fonts["small"],
@@ -772,8 +985,42 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._log_text.tag_configure("err", foreground=THEME["err"])
             self._log_text.pack(side="left", fill="both", expand=True)
 
+        def _ui_alive(self):
+            if self._closed:
+                return False
+            try:
+                return bool(self.root.winfo_exists())
+            except Exception:
+                return False
+
+        def _can_start_action(self):
+            return self._ui_alive() and not self._busy and not self._updating_self and not self._dialog_open
+
+        def _post_ui(self, fn, delay_ms=0):
+            """Безопасно планирует вызов fn() в главном потоке Tk (защита от TclError/RuntimeError при закрытии окна)."""
+            if self._closed:
+                return None
+
+            def _safe_run():
+                if not self._ui_alive():
+                    return
+                try:
+                    fn()
+                except tk.TclError:
+                    pass
+
+            try:
+                return self.root.after(delay_ms, _safe_run)
+            except (tk.TclError, RuntimeError):
+                return None
+
         def _set_status(self, text, color=None):
-            self._status_lbl.configure(text=text, fg=color or THEME["text_sec"])
+            if not self._ui_alive():
+                return
+            try:
+                self._status_lbl.configure(text=text, fg=color or THEME["text_sec"])
+            except tk.TclError:
+                pass
 
         def _stop_busy_anim(self):
             if self._anim_after_id is not None:
@@ -784,25 +1031,32 @@ def run_gui(skip_update_check=False, _test_hook=None):
                 self._anim_after_id = None
 
         def _apply_card_loading_states(self):
+            if not self._ui_alive():
+                return
             states = compute_card_loading_states(
                 list(self._target_widgets.keys()),
                 self._active_targets,
                 action_label=self._active_action_label,
                 anim_step=self._anim_step,
             )
-            for tid, row in self._target_widgets.items():
+            for tid, row in list(self._target_widgets.items()):
                 st = states.get(tid) or {"loading": False, "dots": "", "label": ""}
-                row["set_loading"](st["loading"], self._active_action_label, st["dots"])
+                try:
+                    row["set_loading"](st["loading"], self._active_action_label, st["dots"])
+                except tk.TclError:
+                    pass
 
         def _tick_busy_anim(self):
             self._anim_after_id = None
-            if not self._busy or not self._active_targets:
+            if not self._ui_alive() or not self._busy or not self._active_targets:
                 return
             self._anim_step = (self._anim_step + 1) % 3
             self._apply_card_loading_states()
-            self._anim_after_id = self.root.after(320, self._tick_busy_anim)
+            self._anim_after_id = self._post_ui(self._tick_busy_anim, delay_ms=320)
 
         def _restore_controls_idle(self):
+            if not self._ui_alive():
+                return
             for btn in self._all_buttons:
                 btn.set_enabled(True)
             if not self._updating_self:
@@ -812,6 +1066,8 @@ def run_gui(skip_update_check=False, _test_hook=None):
         def _set_busy(self, busy, status_text=None, active_targets=None, action_label="Обработка"):
             self._stop_busy_anim()
             self._busy = busy
+            if not self._ui_alive():
+                return
             if status_text is not None:
                 self._set_status(status_text, THEME["text_sec"])
             for btn in self._all_buttons:
@@ -824,13 +1080,13 @@ def run_gui(skip_update_check=False, _test_hook=None):
                 self._anim_step = 0
                 self._apply_card_loading_states()
                 if self._active_targets:
-                    self._anim_after_id = self.root.after(320, self._tick_busy_anim)
+                    self._anim_after_id = self._post_ui(self._tick_busy_anim, delay_ms=320)
             else:
                 self._active_targets = set()
                 self._apply_card_loading_states()
 
         def _run_async(self, status_text, work_fn, done_fn=None, active_targets=None, action_label="Обработка"):
-            if self._busy:
+            if self._closed or self._busy:
                 return
             self._set_busy(True, status_text, active_targets=active_targets, action_label=action_label)
 
@@ -846,15 +1102,18 @@ def run_gui(skip_update_check=False, _test_hook=None):
                     self._stop_busy_anim()
                     self._busy = False
                     self._active_targets = set()
+                    if not self._ui_alive():
+                        return
                     if err_exc is not None:
                         self._restore_controls_idle()
                         self._set_status(f"Ошибка: {err_exc}", THEME["err"])
                         return
                     if done_fn:
                         done_fn(result)
-                    self._restore_controls_idle()
+                    if not self._updating_self:
+                        self._restore_controls_idle()
 
-                self.root.after(0, _finish)
+                self._post_ui(_finish)
 
             threading.Thread(target=_worker, daemon=True).start()
 
@@ -870,53 +1129,46 @@ def run_gui(skip_update_check=False, _test_hook=None):
             }
 
         def _startup_init(self):
+            if not self._ui_alive():
+                return
+
             def _work():
                 # 1-я фаза (быстрая): собираем состояние компонентов (с проверенным дисковым кэшем <1 мс)
                 return self._collect_state()
 
-            def _bg_housekeeping(target_paths):
+            def _bg_housekeeping(_target_paths):
+                if self._closed:
+                    return
                 changed_any = False
                 try:
-                    cleanup_stale_update_files()
-                    if os.environ.get("DEPATCH_RELAUNCH") == "1":
-                        notify_windows_shell_icon_refresh()
-                    if getattr(sys, "frozen", False):
-                        sync_desktop_shortcuts(create_if_missing=False, sync_copies=True)
-                except Exception:
-                    pass
-                try:
-                    from patcher.core.cleanup import cleanup_legacy_traces
-                    cl_res = cleanup_legacy_traces(
-                        target_paths=target_paths,
-                        remove_legacy_dirs=False,
-                        kill_legacy_processes=True,
-                        remove_legacy_autostart=True,
-                        clean_loopback_hosts=False,
-                    )
-                    if cl_res.get("count", 0) > 0:
-                        append_guard_log(
-                            f"[Очистка] Автоматически устранено следов прошлых патчеров: {cl_res['count']}."
-                        )
-                        changed_any = True
-                except Exception:
-                    pass
-                try:
+                    # На Windows не ставим автозапуск молча без клика пользователя; обновляем только уже включённый Guard
                     guard_init = ensure_guard_enabled_by_default()
                     if guard_init.get("auto_installed"):
                         changed_any = True
-                        self.root.after(
-                            0,
+                        self._post_ui(
                             lambda: self._set_status(
-                                "Готово. Авто-защита Update Guard включена по умолчанию.",
+                                "Готово. Авто-защита Update Guard обновлена и активна.",
                                 THEME["ok"],
-                            ),
+                            )
+                        )
+                        self._post_ui(
+                            lambda: self._start_watch(silent=True) if is_monitor_enabled() else None,
+                            delay_ms=200,
                         )
                 except Exception:
                     pass
-                if changed_any:
-                    self.root.after(0, self._refresh_state_quiet)
+                try:
+                    if os.environ.get("DEPATCH_RELAUNCH") == "1":
+                        notify_windows_shell_icon_refresh()
+                    cleanup_stale_update_files()
+                except Exception:
+                    pass
+                if changed_any and not self._closed:
+                    self._post_ui(self._refresh_state_quiet)
 
             def _done(st):
+                if not self._ui_alive():
+                    return
                 self._render_state(st)
                 found_cnt = sum(1 for t in st["targets"] if t["found"])
                 self._set_status(f"Готово. Найдено компонентов: {found_cnt}.", THEME["text_sec"])
@@ -934,18 +1186,27 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._run_async("Сканирование компонентов...", _work, _done)
 
         def _bg_update_check(self):
-            check_for_updates(silent=True)
-            res = get_last_update_result()
-            self.root.after(0, lambda: self._render_update_banner(res))
+            try:
+                if self._closed:
+                    return
+                check_for_updates(silent=True)
+                res = get_last_update_result()
+                self._post_ui(lambda: self._render_update_banner(res))
+            except Exception:
+                pass
 
         def _bg_network_check(self):
             try:
+                if self._closed:
+                    return
                 res = check_network_diagnostics(timeout=2.5)
-                self.root.after(0, lambda: self._render_net_banner(res))
+                self._post_ui(lambda: self._render_net_banner(res))
             except Exception:
                 pass
 
         def _render_net_banner(self, net_res):
+            if not self._ui_alive():
+                return
             if isinstance(net_res, dict) and not net_res.get("ok") and (net_res.get("dns_failed") or net_res.get("loopback_hijack")):
                 if net_res.get("loopback_hijack"):
                     hij = ", ".join(net_res.get("loopback_hijack") or [])
@@ -966,6 +1227,8 @@ def run_gui(skip_update_check=False, _test_hook=None):
                     self._net_wrap.pack_forget()
 
         def _sync_dns_restore_link(self, has_backup):
+            if not self._ui_alive():
+                return
             if has_backup:
                 if not self._link_restore_dns.winfo_manager():
                     self._link_restore_dns.pack(side="left", padx=(0, 14), before=self._link_net)
@@ -974,7 +1237,7 @@ def run_gui(skip_update_check=False, _test_hook=None):
                     self._link_restore_dns.pack_forget()
 
         def _render_update_banner(self, res):
-            if self._updating_self:
+            if not self._ui_alive() or self._updating_self:
                 return
             if isinstance(res, tuple) and res[0] == "update_available":
                 _, tag, url = res
@@ -990,6 +1253,8 @@ def run_gui(skip_update_check=False, _test_hook=None):
                     self._upd_wrap.pack_forget()
 
         def _render_state(self, state):
+            if not self._ui_alive():
+                return
             self._state = state
             custom_paths = state.get("custom_paths", {})
 
@@ -1035,6 +1300,8 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._sync_dns_restore_link(bool(state.get("has_dns_backup", False)))
 
         def _render_logs(self, logs):
+            if not self._ui_alive():
+                return
             self._log_text.configure(state="normal")
             self._log_text.delete("1.0", "end")
             if not logs:
@@ -1126,7 +1393,7 @@ def run_gui(skip_update_check=False, _test_hook=None):
                 info_col, text=meta, bg=THEME["surface"], fg=path_fg, font=fonts["mono"]
             ).pack(anchor="w")
 
-            if tid == "vscode" and item.get("extra"):
+            if tid == "vscode" and item.get("found") and item.get("extra"):
                 ex = item["extra"]
                 if ex.get("agy_found"):
                     ast_lbl, _ = STATUS_LABELS.get(ex["agy_status"], ("Неизвестно", THEME["err"]))
@@ -1222,6 +1489,9 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._target_widgets[tid] = {"set_loading": _set_row_loading}
 
         def _reload_state(self, toast=None, toast_color=None):
+            if not self._can_start_action():
+                return
+
             def _done(st):
                 self._render_state(st)
                 if toast:
@@ -1230,7 +1500,7 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._run_async("Сканирование...", self._collect_state, _done)
 
         def _on_patch_one(self, item):
-            if self._busy:
+            if not self._can_start_action():
                 return
             tid = item["id"]
             force = item["status"] == "patched"
@@ -1240,18 +1510,14 @@ def run_gui(skip_update_check=False, _test_hook=None):
             def _work():
                 res = patch_target(tid, force=force, auto_close=auto_close)
                 append_guard_log(f"[{item['name']}] {res.get('message', '')}")
-                launch_note = ""
-                if res.get("ok") and auto_launch:
-                    if res.get("hot_swapped") and is_target_app_running(tid):
-                        append_guard_log(f"[Автозапуск] {item['name']} уже открыт — language_server перезапущен автоматически.")
-                        launch_note = " Окно обновится автоматически."
-                    else:
-                        lres = launch_target_app(tid, target_path=item.get("path", ""), skip_if_running=True)
-                        if lres.get("launched"):
-                            append_guard_log(f"[Автозапуск] Запущен {item['name']} ({os.path.basename(lres.get('path', ''))}).")
-                            launch_note = f" {item['name']} запущен."
-                        elif lres.get("already_running"):
-                            launch_note = " Приложение уже запущено."
+                launch_note = _post_patch_one_launch(
+                    tid,
+                    item["name"],
+                    item.get("path", ""),
+                    res,
+                    auto_close=auto_close,
+                    auto_launch=auto_launch,
+                )
                 auto_rep = None
                 if not res.get("ok"):
                     auto_rep = export_diagnostic_report(
@@ -1280,14 +1546,20 @@ def run_gui(skip_update_check=False, _test_hook=None):
             )
 
         def _on_restore_one(self, item):
-            if self._busy:
+            if not self._can_start_action():
                 return
-            ok_confirm = messagebox.askyesno(
-                "Откат изменений",
-                f"Восстановить оригинальный файл «{item['name']}» из резервной копии?",
-                parent=self.root,
-            )
-            if not ok_confirm:
+            self._dialog_open = True
+            try:
+                ok_confirm = messagebox.askyesno(
+                    "Откат изменений",
+                    f"Восстановить оригинальный файл «{item['name']}» из резервной копии?",
+                    parent=self.root,
+                )
+            except tk.TclError:
+                return
+            finally:
+                self._dialog_open = False
+            if not ok_confirm or not self._can_start_action():
                 return
             tid = item["id"]
 
@@ -1311,7 +1583,7 @@ def run_gui(skip_update_check=False, _test_hook=None):
             )
 
         def _on_patch_all(self):
-            if self._busy:
+            if not self._can_start_action():
                 return
             auto_close = bool(self._auto_close_var.get())
             auto_launch = bool(self._auto_launch_var.get())
@@ -1324,31 +1596,24 @@ def run_gui(skip_update_check=False, _test_hook=None):
             def _work():
                 res = patch_all(auto_close=auto_close)
                 append_guard_log(f"[Все компоненты] {res.get('message', '')}")
-                launched_names = []
-                if res.get("ok") and auto_launch:
-                    for item_res in res.get("results") or []:
-                        tid = item_res.get("id")
-                        if not item_res.get("ok") or not item_res.get("changed") or tid not in ("manager", "ide"):
-                            continue
-                        if item_res.get("hot_swapped") and is_target_app_running(tid):
-                            append_guard_log(f"[Автозапуск] {item_res['name']} уже открыт — language_server перезапущен автоматически.")
-                            continue
-                        lres = launch_target_app(tid, target_path=item_res.get("path", ""), skip_if_running=True)
-                        if lres.get("launched"):
-                            launched_names.append(item_res["name"])
-                            append_guard_log(f"[Автозапуск] Запущен {item_res['name']}.")
+                launched_names, restarted_names = _post_patch_all_launches(res, auto_launch=auto_launch)
                 auto_rep = None
                 if not res.get("ok"):
                     auto_rep = export_diagnostic_report(
                         trigger_reason=f"Ошибка пакетной обработки: {res.get('message', '')}",
                         copy_clipboard=False,
                     )
-                return res, self._collect_state(), auto_rep, launched_names
+                return res, self._collect_state(), auto_rep, launched_names, restarted_names
 
             def _done(payload):
-                res, st, auto_rep, launched_names = payload
+                res, st, auto_rep, launched_names, restarted_names = payload
                 self._render_state(st)
-                launch_note = f" Запущено: {', '.join(launched_names)}." if launched_names else ""
+                notes = []
+                if launched_names:
+                    notes.append(f"Запущено: {', '.join(launched_names)}.")
+                if restarted_names:
+                    notes.append(f"Перезапущено: {', '.join(restarted_names)}.")
+                launch_note = (" " + " ".join(notes)) if notes else ""
                 if auto_rep is not None:
                     copied = copy_to_clipboard(auto_rep["report_text"], tk_root=self.root)
                     tail = " Умный отчёт скопирован в буфер." if copied else ""
@@ -1366,10 +1631,11 @@ def run_gui(skip_update_check=False, _test_hook=None):
             )
 
         def _on_pick_path(self, item):
-            if self._busy:
+            if not self._can_start_action():
                 return
             tid = item["id"]
-            init_dir = os.path.dirname(item["path"]) if item.get("path") else os.path.expanduser("~")
+            real_home = get_real_user_home()
+            init_dir = os.path.dirname(item["path"]) if item.get("path") else real_home
             ftypes_map = {
                 "manager": [("language_server", "language_server*"), ("Все файлы", "*.*")],
                 "ide": [("JavaScript (main.js)", "main.js"), ("Все файлы", "*.*")],
@@ -1379,13 +1645,19 @@ def run_gui(skip_update_check=False, _test_hook=None):
             dlg_kwargs = {
                 "parent": self.root,
                 "title": f"Выберите файл для {item['name']}",
-                "initialdir": init_dir if os.path.isdir(init_dir) else os.path.expanduser("~"),
+                "initialdir": init_dir if os.path.isdir(init_dir) else real_home,
             }
             # На macOS Finder может делать неактивными бинари без расширения при наличии фильтра filetypes
             if not (sys.platform == "darwin" and tid in ("manager", "agy")):
                 dlg_kwargs["filetypes"] = ftypes_map.get(tid, [("Все файлы", "*.*")])
-            chosen = filedialog.askopenfilename(**dlg_kwargs)
-            if not chosen:
+            self._dialog_open = True
+            try:
+                chosen = filedialog.askopenfilename(**dlg_kwargs)
+            except tk.TclError:
+                return
+            finally:
+                self._dialog_open = False
+            if not chosen or not self._can_start_action():
                 return
 
             def _work():
@@ -1402,7 +1674,7 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._run_async("Проверка пути...", _work, _done, active_targets={tid}, action_label="Проверка")
 
         def _on_reset_path(self, tid):
-            if self._busy:
+            if not self._can_start_action():
                 return
 
             def _work():
@@ -1417,6 +1689,8 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._run_async("Сброс пути...", _work, _done, active_targets={tid}, action_label="Сброс")
 
         def _on_guard_toggle(self):
+            if not self._can_start_action():
+                return
             enabled = bool(self._state and self._state.get("guard", {}).get("enabled"))
 
             def _work():
@@ -1433,43 +1707,54 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._run_async(action_lbl, _work, _done)
 
         def _on_guard_once(self):
+            if not self._can_start_action():
+                return
             auto_close = bool(self._auto_close_var.get())
+            auto_launch = bool(self._auto_launch_var.get())
 
             def _work():
                 res = run_guard_once(auto_close=auto_close)
-                return res, self._collect_state()
+                restarted_names = _post_guard_once_launches(res, auto_launch=auto_launch)
+                return res, self._collect_state(), restarted_names
 
             def _done(payload):
-                res, st = payload
+                res, st, restarted_names = payload
                 self._render_state(st)
+                restart_tail = f" Перезапущено: {', '.join(restarted_names)}." if restarted_names else ""
                 if res.get("repatched"):
-                    msg = f"Восстановлено компонентов после обновления: {len(res['repatched'])}."
+                    msg = f"Восстановлено компонентов после обновления: {len(res['repatched'])}.{restart_tail}"
                     col = THEME["ok"]
                 elif res.get("ok"):
-                    msg = "Проверка завершена — все компоненты защищены."
+                    msg = f"Проверка завершена — все компоненты защищены.{restart_tail}"
                     col = THEME["ok"]
                 else:
-                    msg = "Проверка завершена с ошибками — см. журнал."
+                    msg = f"Проверка завершена с ошибками — см. журнал.{restart_tail}"
                     col = THEME["err"]
                 self._set_status(msg, col)
 
             self._run_async("Проверка файлов Update Guard...", _work, _done)
 
         def _on_cleanup_legacy(self):
-            if self._busy:
+            if not self._can_start_action():
                 return
-            ok_confirm = messagebox.askyesno(
-                "Очистка следов прошлых патчеров",
-                "DePatch найдёт и безопасно удалит конфликтующие следы прошлых реализаций:\n\n"
-                "•  Старые задачи Планировщика и автозапуск (OpenAGPatcher, EligibilityPatcher и др.)\n"
-                "•  Старые каталоги настроек и ярлыки прошлых патчеров\n"
-                "•  Временные хвосты обновлений и горячей замены\n"
-                "•  Конфликтующие loopback-записи (127.x) googleapis.com в hosts (с бэкапом)\n\n"
-                "Рабочие резервные копии DePatch (.agybak / .bak) останутся нетронутыми.\n"
-                "Выполнить очистку?",
-                parent=self.root,
-            )
-            if not ok_confirm:
+            self._dialog_open = True
+            try:
+                ok_confirm = messagebox.askyesno(
+                    "Очистка следов прошлых патчеров",
+                    "DePatch найдёт и безопасно удалит конфликтующие следы прошлых реализаций:\n\n"
+                    "•  Старые задачи Планировщика и автозапуск (OpenAGPatcher, EligibilityPatcher и др.)\n"
+                    "•  Старые каталоги настроек и ярлыки прошлых патчеров\n"
+                    "•  Временные хвосты обновлений и горячей замены\n"
+                    "•  Конфликтующие loopback-записи (127.x) googleapis.com в hosts (с бэкапом)\n\n"
+                    "Рабочие резервные копии DePatch (.agybak / .bak) останутся нетронутыми.\n"
+                    "Выполнить очистку?",
+                    parent=self.root,
+                )
+            except tk.TclError:
+                return
+            finally:
+                self._dialog_open = False
+            if not ok_confirm or not self._can_start_action():
                 return
 
             def _work():
@@ -1504,6 +1789,9 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._run_async("Очистка следов прошлых патчеров...", _work, _done)
 
         def _on_check_network(self):
+            if not self._can_start_action():
+                return
+
             def _work():
                 res = check_network_diagnostics()
                 append_guard_log(f"[Сеть] {res['message']}")
@@ -1531,20 +1819,26 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._run_async("Проверка DNS и подключения к серверам Google...", _work, _done)
 
         def _on_fix_dns(self):
-            if self._busy:
+            if not self._can_start_action():
                 return
-            ok_confirm = messagebox.askyesno(
-                "Исправление DNS для Google Antigravity",
-                "DePatch безопасно проверит и исправит сбой DNS:\n\n"
-                "1. Закомментирует конфликтующие строки googleapis.com в hosts (с бэкапом).\n"
-                "2. Очистит системный DNS-кэш (flushdns).\n"
-                "3. При необходимости переключит DNS активного адаптера на 1.1.1.1 / 8.8.8.8.\n\n"
-                "Если проблема не исчезнет — настройки автоматически откатятся назад.\n"
-                "Также в любой момент будет доступна кнопка «Вернуть мой DNS».\n\n"
-                "Продолжить?",
-                parent=self.root,
-            )
-            if not ok_confirm:
+            self._dialog_open = True
+            try:
+                ok_confirm = messagebox.askyesno(
+                    "Исправление DNS для Google Antigravity",
+                    "DePatch безопасно проверит и исправит сбой DNS:\n\n"
+                    "1. Закомментирует конфликтующие строки googleapis.com в hosts (с бэкапом).\n"
+                    "2. Очистит системный DNS-кэш (flushdns).\n"
+                    "3. При необходимости переключит DNS активного адаптера на 1.1.1.1 / 8.8.8.8.\n\n"
+                    "Если проблема не исчезнет — настройки автоматически откатятся назад.\n"
+                    "Также в любой момент будет доступна кнопка «Вернуть мой DNS».\n\n"
+                    "Продолжить?",
+                    parent=self.root,
+                )
+            except tk.TclError:
+                return
+            finally:
+                self._dialog_open = False
+            if not ok_confirm or not self._can_start_action():
                 return
 
             def _work():
@@ -1565,14 +1859,20 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._run_async("Исправление DNS и проверка серверов Google...", _work, _done)
 
         def _on_restore_dns(self):
-            if self._busy:
+            if not self._can_start_action():
                 return
-            ok_confirm = messagebox.askyesno(
-                "Возврат настроек DNS",
-                "Вернуть прежние настройки DNS адаптера и файла hosts из резервной копии DePatch?",
-                parent=self.root,
-            )
-            if not ok_confirm:
+            self._dialog_open = True
+            try:
+                ok_confirm = messagebox.askyesno(
+                    "Возврат настроек DNS",
+                    "Вернуть прежние настройки DNS адаптера и файла hosts из резервной копии DePatch?",
+                    parent=self.root,
+                )
+            except tk.TclError:
+                return
+            finally:
+                self._dialog_open = False
+            if not ok_confirm or not self._can_start_action():
                 return
 
             def _work():
@@ -1591,6 +1891,9 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._run_async("Восстановление прежних настроек DNS...", _work, _done)
 
         def _on_export_report(self):
+            if not self._can_start_action():
+                return
+
             def _work():
                 rep = export_diagnostic_report(
                     trigger_reason="Ручной запрос из GUI (Умный отчёт)",
@@ -1615,22 +1918,29 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._run_async("Сбор умной диагностики и логов входа Antigravity...", _work, _done)
 
         def _on_save_report_as(self):
-            if self._busy:
+            if not self._can_start_action():
                 return
             import time as _time
-            init_dir = os.path.join(os.path.expanduser("~"), "Downloads")
+            real_home = get_real_user_home()
+            init_dir = os.path.join(real_home, "Downloads")
             if not os.path.isdir(init_dir):
-                init_dir = os.path.expanduser("~")
+                init_dir = real_home
             default_name = f"DePatch_log_{_time.strftime('%Y%m%d_%H%M%S')}.txt"
-            dest = filedialog.asksaveasfilename(
-                parent=self.root,
-                title="Сохранить умный лог диагностики DePatch",
-                initialdir=init_dir,
-                initialfile=default_name,
-                defaultextension=".txt",
-                filetypes=[("Текстовый отчёт (*.txt)", "*.txt"), ("Все файлы", "*.*")],
-            )
-            if not dest:
+            self._dialog_open = True
+            try:
+                dest = filedialog.asksaveasfilename(
+                    parent=self.root,
+                    title="Сохранить умный лог диагностики DePatch",
+                    initialdir=init_dir,
+                    initialfile=default_name,
+                    defaultextension=".txt",
+                    filetypes=[("Текстовый отчёт (*.txt)", "*.txt"), ("Все файлы", "*.*")],
+                )
+            except tk.TclError:
+                return
+            finally:
+                self._dialog_open = False
+            if not dest or not self._can_start_action():
                 return
 
             def _work():
@@ -1640,6 +1950,7 @@ def run_gui(skip_update_check=False, _test_hook=None):
                 )
                 with open(dest, "w", encoding="utf-8", newline="\n") as f:
                     f.write(rep["report_text"])
+                fix_posix_permissions(dest)
                 return rep, self._collect_state()
 
             def _done(payload):
@@ -1652,6 +1963,9 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._run_async("Сохранение умного диагностического лога...", _work, _done)
 
         def _on_clear_logs(self):
+            if not self._can_start_action():
+                return
+
             def _work():
                 res = clear_diagnostic_logs(remove_reports=False)
                 return res, self._collect_state()
@@ -1665,13 +1979,15 @@ def run_gui(skip_update_check=False, _test_hook=None):
 
         def _refresh_state_quiet(self):
             """Тихо обновляет карточки целей в фоне (например, после обновления Antigravity)."""
-            if self._busy or self._updating_self:
+            if not self._can_start_action():
                 return
 
             def _bg():
                 try:
+                    if self._closed:
+                        return
                     st = self._collect_state()
-                    self.root.after(0, lambda: self._render_state(st) if not self._busy else None)
+                    self._post_ui(lambda: self._render_state(st) if self._can_start_action() else None)
                 except Exception:
                     pass
 
@@ -1679,14 +1995,19 @@ def run_gui(skip_update_check=False, _test_hook=None):
 
         def _sync_watch_ui(self, active):
             self._watch_active = bool(active)
-            if self._watch_active:
-                self._log_state_lbl.configure(text="· активны", fg=THEME["ok"])
-                self._btn_watch.set_text("Выкл. логи")
-                self._btn_watch.set_variant("secondary")
-            else:
-                self._log_state_lbl.configure(text="· выключены", fg=THEME["text_muted"])
-                self._btn_watch.set_text("Логи выкл.")
-                self._btn_watch.set_variant("secondary")
+            if not self._ui_alive():
+                return
+            try:
+                if self._watch_active:
+                    self._log_state_lbl.configure(text="· активны", fg=THEME["ok"])
+                    self._btn_watch.set_text("Выкл. логи")
+                    self._btn_watch.set_variant("secondary")
+                else:
+                    self._log_state_lbl.configure(text="· выключены", fg=THEME["text_muted"])
+                    self._btn_watch.set_text("Вкл. логи")
+                    self._btn_watch.set_variant("secondary")
+            except tk.TclError:
+                pass
 
         def _stop_log_poll(self):
             if self._log_poll_after_id is not None:
@@ -1698,11 +2019,15 @@ def run_gui(skip_update_check=False, _test_hook=None):
 
         def _schedule_log_poll(self):
             self._stop_log_poll()
-            self._log_poll_after_id = self.root.after(1800, self._poll_external_guard_log)
+            if not self._ui_alive():
+                return
+            self._log_poll_after_id = self._post_ui(self._poll_external_guard_log, delay_ms=1800)
 
         def _poll_external_guard_log(self):
             """Синхронизирует журнал и карточки GUI, если фоновый Update Guard обновил guard.log."""
             self._log_poll_after_id = None
+            if not self._ui_alive():
+                return
             try:
                 log_path = os.path.join(get_state_dir(), "guard.log")
                 sig = None
@@ -1730,21 +2055,40 @@ def run_gui(skip_update_check=False, _test_hook=None):
                             self._refresh_state_quiet()
             except Exception:
                 pass
-            if _test_hook is None:
-                self._log_poll_after_id = self.root.after(1800, self._poll_external_guard_log)
+            if _test_hook is None and self._ui_alive():
+                self._log_poll_after_id = self._post_ui(self._poll_external_guard_log, delay_ms=1800)
 
         def _start_watch(self, silent=False):
-            if self._watch_thread is not None and self._watch_thread.is_alive():
+            if not self._ui_alive():
+                return
+            if (
+                self._watch_active
+                and self._watch_stop is not None
+                and not self._watch_stop.is_set()
+                and self._watch_thread is not None
+                and self._watch_thread.is_alive()
+            ):
                 self._sync_watch_ui(True)
                 return
 
-            self._watch_stop = threading.Event()
+            prev_stop = self._watch_stop
+            prev_thread = self._watch_thread
+            if prev_stop is not None:
+                prev_stop.set()
+
+            stop_ev = threading.Event()
+            self._watch_stop = stop_ev
             self._sync_watch_ui(True)
             if not silent:
                 self._set_status("Умные логи включены — отслеживаю запуск и вход Antigravity.", THEME["ok"])
 
             def _on_event(ev):
+                if stop_ev.is_set() or self._closed:
+                    return
+
                 def _ui():
+                    if stop_ev.is_set() or not self._watch_active:
+                        return
                     logs = read_guard_logs(limit=40)
                     self._last_log_tail = logs[-1] if logs else ""
                     self._render_logs(logs)
@@ -1760,10 +2104,15 @@ def run_gui(skip_update_check=False, _test_hook=None):
                     elif ev["kind"] == "error" and "dns" in ev["title"].lower():
                         threading.Thread(target=self._bg_network_check, daemon=True).start()
 
-                self.root.after(0, _ui)
+                self._post_ui(_ui)
 
             def _on_error_report(rep, ev):
+                if stop_ev.is_set() or self._closed:
+                    return
+
                 def _ui():
+                    if stop_ev.is_set() or not self._watch_active:
+                        return
                     copied = copy_to_clipboard(rep["report_text"], tk_root=self.root)
                     self._render_logs(read_guard_logs(limit=40))
                     tail = "скопирован в буфер (Ctrl+V)" if copied else "сохранён в ~/.depatch/reports/"
@@ -1772,22 +2121,35 @@ def run_gui(skip_update_check=False, _test_hook=None):
                         THEME["err"],
                     )
 
-                self.root.after(0, _ui)
+                self._post_ui(_ui)
 
             def _runner():
-                watch_antigravity_session(
-                    on_event=_on_event,
-                    on_error_report=_on_error_report,
-                    stop_event=self._watch_stop,
-                    poll_interval=0.5,
-                    use_lock=True,
-                    quiet_lifecycle=True,
-                )
+                # Дожидаемся освобождения monitor.lock предыдущим потоком при быстром Выкл -> Вкл без блокировки UI
+                if prev_thread is not None and prev_thread.is_alive():
+                    try:
+                        prev_thread.join(timeout=1.5)
+                    except Exception:
+                        pass
+                if stop_ev.is_set() or self._closed:
+                    return
+                try:
+                    watch_antigravity_session(
+                        on_event=_on_event,
+                        on_error_report=_on_error_report,
+                        stop_event=stop_ev,
+                        poll_interval=0.5,
+                        use_lock=True,
+                        quiet_lifecycle=True,
+                    )
+                except Exception:
+                    pass
 
             self._watch_thread = threading.Thread(target=_runner, daemon=True)
             self._watch_thread.start()
 
         def _on_toggle_watch(self):
+            if not self._ui_alive() or self._updating_self:
+                return
             if self._watch_active:
                 set_monitor_enabled(False)
                 if self._watch_stop is not None:
@@ -1800,13 +2162,18 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._start_watch(silent=False)
 
         def _on_close(self):
+            self._closed = True
             self._stop_busy_anim()
             self._stop_log_poll()
             if self._watch_stop is not None:
                 self._watch_stop.set()
-            self.root.destroy()
+            try:
+                self.root.destroy()
+            except Exception:
+                pass
 
         def _exit_for_restart(self):
+            self._closed = True
             self._stop_busy_anim()
             self._stop_log_poll()
             if self._watch_stop is not None:
@@ -1952,10 +2319,16 @@ def run_gui(skip_update_check=False, _test_hook=None):
             }
 
         def _on_uninstall_depatch(self):
-            if self._busy or self._updating_self:
+            if not self._can_start_action():
                 return
-            choice = self._open_uninstall_dialog(_modal=True)
-            if not choice.get("confirmed"):
+            self._dialog_open = True
+            try:
+                choice = self._open_uninstall_dialog(_modal=True)
+            except tk.TclError:
+                return
+            finally:
+                self._dialog_open = False
+            if not choice.get("confirmed") or not self._can_start_action():
                 return
 
             self._stop_log_poll()
@@ -1975,12 +2348,12 @@ def run_gui(skip_update_check=False, _test_hook=None):
                 msg = res.get("message", "DePatch удалён.")
                 self._set_status(msg, THEME["ok"] if res.get("ok") else THEME["err"])
                 if res.get("ok") and res.get("exit_required"):
-                    self.root.after(250, self._exit_for_restart)
+                    self._post_ui(self._exit_for_restart, delay_ms=250)
 
             self._run_async("Полное удаление DePatch...", _work, _done, active_targets=set())
 
         def _on_self_update(self):
-            if self._busy or self._updating_self:
+            if not self._can_start_action():
                 return
             self._updating_self = True
             tag = self._upd_tag or "новую версию"
@@ -1989,6 +2362,9 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._upd_label.configure(text=f"Загрузка обновления DePatch {tag} с GitHub...")
 
             def _on_progress(downloaded, total):
+                if self._closed:
+                    return
+
                 def _ui():
                     if total and total > 0:
                         pct = min(100, int(downloaded * 100 / total))
@@ -2001,14 +2377,17 @@ def run_gui(skip_update_check=False, _test_hook=None):
                     self._upd_label.configure(text=msg)
                     self._set_status(msg, THEME["text_sec"])
 
-                self.root.after(0, _ui)
+                self._post_ui(_ui)
 
             def _on_status(msg):
+                if self._closed:
+                    return
+
                 def _ui():
                     self._upd_label.configure(text=msg)
                     self._set_status(msg, THEME["text_sec"])
 
-                self.root.after(0, _ui)
+                self._post_ui(_ui)
 
             def _work():
                 return perform_self_update(
@@ -2022,12 +2401,13 @@ def run_gui(skip_update_check=False, _test_hook=None):
                     msg = res.get("message", "Обновление установлено — перезапуск...")
                     self._upd_label.configure(text=msg)
                     self._set_status(msg, THEME["ok"])
-                    self.root.after(200, self._exit_for_restart)
+                    self._post_ui(self._exit_for_restart, delay_ms=200)
                     return
 
                 self._updating_self = False
                 self._upd_btn.set_text("Обновить")
                 self._upd_btn.set_enabled(True)
+                self._restore_controls_idle()
                 if res.get("ok"):
                     self._render_update_banner(get_last_update_result())
                     self._set_status(res.get("message", "Установлена актуальная версия."), THEME["ok"])
@@ -2035,16 +2415,26 @@ def run_gui(skip_update_check=False, _test_hook=None):
                     self._upd_label.configure(text=f"Доступна новая версия DePatch {tag} (текущая v{VERSION})")
                     err_msg = res.get("message", "Не удалось выполнить самообновление.")
                     self._set_status(err_msg, THEME["err"])
-                    if messagebox.askyesno(
-                        "Ошибка самообновления",
-                        f"{err_msg}\n\nОткрыть страницу релизов GitHub в браузере?",
-                        parent=self.root,
-                    ):
+                    self._dialog_open = True
+                    try:
+                        open_rel = messagebox.askyesno(
+                            "Ошибка самообновления",
+                            f"{err_msg}\n\nОткрыть страницу релизов GitHub в браузере?",
+                            parent=self.root,
+                        )
+                    except tk.TclError:
+                        open_rel = False
+                    finally:
+                        self._dialog_open = False
+                    if open_rel:
                         webbrowser.open(self._upd_url)
 
             self._run_async(f"Обновление DePatch до {tag}...", _work, _done, active_targets=set())
 
         def _on_check_updates(self):
+            if not self._can_start_action():
+                return
+
             def _work():
                 check_for_updates(silent=True)
                 return get_last_update_result()

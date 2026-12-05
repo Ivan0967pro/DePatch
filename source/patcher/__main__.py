@@ -2,28 +2,78 @@
 
 import ctypes
 import os
+import shutil
 import sys
+
+if not __package__:
+    _pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _pkg_parent not in sys.path:
+        sys.path.insert(0, _pkg_parent)
 
 from patcher.constants import APP_NAME, VERSION
 from patcher.utils.admin import (
     acquire_single_instance_lock,
+    build_posix_elevation_cmd,
     focus_existing_window,
     is_admin,
     release_single_instance_lock,
     run_as_admin,
 )
-from patcher.utils.console import setup_console
+from patcher.utils.console import ensure_std_streams, safe_print, setup_console
 from patcher.utils.update import ISSUES_URL
+
+_KNOWN_CLI_FLAGS = {
+    "--gui",
+    "--cli",
+    "--patch-all",
+    "--rollback",
+    "-r",
+    "--status",
+    "--diagnose",
+    "--fix-dns",
+    "--restore-dns",
+    "--watch-launch",
+    "--clear-logs",
+    "--cleanup",
+    "--clean-hosts",
+    "--guard",
+    "--guard-once",
+    "--uninstall",
+    "--no-color",
+    "--skip-update-check",
+    "-v",
+    "--version",
+    "-h",
+    "--help",
+}
+
+
+def _has_interactive_stdin():
+    return bool(
+        sys.stdin is not None
+        and not getattr(sys.stdin, "_is_depatch_null", False)
+        and hasattr(sys.stdin, "isatty")
+        and sys.stdin.isatty()
+    )
 
 
 def _attach_windows_console(allocate_if_missing=False):
     """Подключает консоль для frozen --windowed exe на Windows, если переданы CLI-флаги."""
     if os.name != "nt" or not getattr(sys, "frozen", False):
         return
-    if sys.stdout is not None and hasattr(sys.stdout, "write"):
+    if (
+        sys.stdout is not None
+        and not getattr(sys.stdout, "_is_depatch_null", False)
+        and hasattr(sys.stdout, "write")
+    ):
         return
     try:
         k32 = ctypes.windll.kernel32
+        k32.AttachConsole.argtypes = [ctypes.c_int]
+        k32.AttachConsole.restype = ctypes.c_int
+        k32.AllocConsole.argtypes = []
+        k32.AllocConsole.restype = ctypes.c_int
+
         attached = bool(k32.AttachConsole(-1))  # ATTACH_PARENT_PROCESS
         if not attached and allocate_if_missing:
             attached = bool(k32.AllocConsole())
@@ -36,67 +86,70 @@ def _attach_windows_console(allocate_if_missing=False):
 
 
 def _print_help():
-    script_name = os.path.basename(sys.argv[0]) or "depatch"
+    script_name = os.path.basename(sys.argv[0]) if (sys.argv and sys.argv[0]) else "depatch"
+    if not script_name:
+        script_name = "depatch"
     if script_name == "__main__.py":
         cmd = "python3 -m patcher"
     elif getattr(sys, "frozen", False) or script_name.lower().startswith("depatch"):
         cmd = script_name
     else:
         cmd = f"python3 {script_name}"
-    print(f"{APP_NAME} v{VERSION} — снятие региональных ограничений Google Antigravity")
-    print()
-    print("Использование:")
-    print(f"  {cmd} [параметры] [путь_к_цели]")
-    print()
-    print("Режимы запуска:")
-    print("  --gui                    Открыть нативное десктопное окно (по умолчанию)")
-    print("  --cli                    Открыть консольное меню в терминале")
-    print("  --patch-all              Применить ко всем найденным компонентам без меню и выйти")
-    print("  --status                 Показать найденные цели, статус и Update Guard")
-    print("  --diagnose               Умная диагностика входа Antigravity (отчёт в файл и буфер)")
-    print("  --fix-dns                Безопасно исправить сбой DNS/hosts (1.1.1.1 / 8.8.8.8, с бэкапом)")
-    print("  --restore-dns            Вернуть прежние настройки DNS/hosts из бэкапа DePatch")
-    print("  --watch-launch           Отслеживать запуск/вход Antigravity в реальном времени")
-    print("  --clear-logs             Очистить локальный журнал и хронологию монитора")
-    print("  --cleanup                Удалить следы прошлых патчеров, конфликты автозапуска и временные файлы")
-    print("  --guard                  Запустить фоновый Update Guard (защита от обновлений)")
-    print("  --guard-once             Однократно проверить и восстановить доступ после обновлений")
-    print("  --uninstall              Полностью удалить DePatch с подтверждением")
-    print("  --no-color               Отключить ANSI-цвета в консоли")
-    print("  --skip-update-check      Не проверять обновления GitHub при запуске")
-    print("  -v, --version            Показать версию")
-    print("  -h, --help               Показать справку")
+    safe_print(f"{APP_NAME} v{VERSION} — снятие региональных ограничений Google Antigravity")
+    safe_print()
+    safe_print("Использование:")
+    safe_print(f"  {cmd} [параметры] [путь_к_цели]")
+    safe_print()
+    safe_print("Режимы запуска:")
+    safe_print("  --gui                    Открыть нативное десктопное окно (по умолчанию)")
+    safe_print("  --cli                    Открыть консольное меню в терминале")
+    safe_print("  --patch-all              Применить ко всем найденным компонентам без меню и выйти")
+    safe_print("  -r, --rollback           Восстановить все компоненты из резервных копий и выйти")
+    safe_print("  --status                 Показать найденные цели, статус и Update Guard")
+    safe_print("  --diagnose               Умная диагностика входа Antigravity (отчёт в файл и буфер)")
+    safe_print("  --fix-dns                Безопасно исправить сбой DNS/hosts (1.1.1.1 / 8.8.8.8, с бэкапом)")
+    safe_print("  --restore-dns            Вернуть прежние настройки DNS/hosts из бэкапа DePatch")
+    safe_print("  --watch-launch           Отслеживать запуск/вход Antigravity в реальном времени")
+    safe_print("  --clear-logs             Очистить локальный журнал и хронологию монитора")
+    safe_print("  --cleanup                Удалить следы прошлых патчеров, конфликты автозапуска и временные файлы")
+    safe_print("  --guard                  Запустить фоновый Update Guard (защита от обновлений)")
+    safe_print("  --guard-once             Однократно проверить и восстановить доступ после обновлений")
+    safe_print("  --uninstall              Полностью удалить DePatch с подтверждением")
+    safe_print("  --no-color               Отключить ANSI-цвета в консоли")
+    safe_print("  --skip-update-check      Не проверять обновления GitHub при запуске")
+    safe_print("  -v, --version            Показать версию")
+    safe_print("  -h, --help               Показать справку")
 
 
-def _maybe_elevate(gui_mode=False):
+def _maybe_elevate(gui_mode=False, argv=None):
     if os.environ.get("SKIP_ELEVATION") == "1":
         return
     if os.name == "nt" and not is_admin():
         if run_as_admin(gui_mode=gui_mode):
             sys.exit(0)
         if not gui_mode:
-            print("  [!] Не удалось получить права администратора — возможны ошибки записи.")
+            safe_print("  [!] Не удалось получить права администратора — возможны ошибки записи.")
     elif os.name == "posix" and not is_admin() and not gui_mode:
+        if not _has_interactive_stdin() or not shutil.which("sudo"):
+            return
         from patcher.cli import confirmed
-        print("  [!] Для модификации системных каталогов (/usr, /opt, /Applications) может потребоваться sudo.")
+        safe_print("  [!] Для модификации системных каталогов (/usr, /opt, /Applications) может потребоваться sudo.")
         if confirmed("Перезапустить с sudo?"):
             try:
-                if getattr(sys, "frozen", False):
-                    args = ["sudo", "-E", sys.executable] + sys.argv[1:]
-                else:
-                    args = ["sudo", "-E", sys.executable] + sys.argv
-                os.execvp("sudo", args)
+                cmd = build_posix_elevation_cmd(argv=argv, gui_mode=False)
+                os.execvp(cmd[0], cmd)
             except Exception as e:
-                print(f"  [!] Не удалось перезапустить через sudo: {e}")
+                safe_print(f"  [!] Не удалось перезапустить через sudo: {e}")
                 sys.exit(1)
         else:
             from patcher.constants import COLOR_YELLOW
             from patcher.utils.console import color
-            print(color("  [!] Продолжаем без root-прав (для ~/.local и пользовательских папок их достаточно).", COLOR_YELLOW))
-            print()
+            safe_print(color("  [!] Продолжаем без root-прав (для ~/.local и пользовательских папок их достаточно).", COLOR_YELLOW))
+            safe_print()
 
 
 def _show_gui_error(title, text):
+    ensure_std_streams()
     try:
         import tkinter as tk
         from tkinter import messagebox
@@ -105,51 +158,65 @@ def _show_gui_error(title, text):
         messagebox.showerror(title, text)
         r.destroy()
     except Exception:
-        if sys.stderr:
-            print(f"[!] {title}: {text}", file=sys.stderr)
+        safe_print(f"[!] {title}: {text}", file=sys.stderr)
 
 
-def main(argv=None):
-    argv = list(sys.argv[1:] if argv is None else argv)
+def _run_main_inner(argv):
+    argv = [
+        a for a in argv
+        if not (sys.platform == "darwin" and a.startswith("-psn_"))
+    ]
+    no_color = "--no-color" in argv or os.environ.get("NO_COLOR") is not None
 
     if "-h" in argv or "--help" in argv:
         _attach_windows_console(allocate_if_missing=False)
-        setup_console()
+        setup_console(no_color=no_color)
         _print_help()
         return 0
 
     if "-v" in argv or "--version" in argv:
         _attach_windows_console(allocate_if_missing=False)
-        setup_console()
-        print(f"{APP_NAME} v{VERSION}")
+        setup_console(no_color=no_color)
+        safe_print(f"{APP_NAME} v{VERSION}")
         return 0
 
+    unknown_flags = [a for a in argv if a.startswith("-") and len(a) > 1 and a not in _KNOWN_CLI_FLAGS]
+    if unknown_flags:
+        _attach_windows_console(allocate_if_missing=False)
+        setup_console(no_color=no_color)
+        from patcher.utils.console import err, hint
+        err(f"Неизвестный параметр: {unknown_flags[0]}")
+        hint("Используйте --help для просмотра списка поддерживаемых параметров.")
+        return 2
+
     if "--guard" in argv:
+        ensure_std_streams()
         from patcher.core.guard import run_guard_loop
         run_guard_loop()
         return 0
 
     if "--guard-once" in argv:
+        ensure_std_streams()
         from patcher.core.guard import run_guard_once
         res = run_guard_once(auto_close=False)
         return 0 if res.get("ok") else 1
 
     if "--status" in argv:
         _attach_windows_console(allocate_if_missing=False)
-        setup_console()
+        setup_console(no_color=no_color)
         from patcher.cli import run_status
-        run_status()
+        run_status(cli_args=argv)
         return 0
 
     if "--diagnose" in argv:
         _attach_windows_console(allocate_if_missing=False)
-        setup_console()
+        setup_console(no_color=no_color)
         from patcher.cli import run_diagnose
         return run_diagnose()
 
     if "--fix-dns" in argv:
         _attach_windows_console(allocate_if_missing=False)
-        setup_console()
+        setup_console(no_color=no_color)
         from patcher.core.engine import repair_network_dns
         from patcher.utils.console import ok, warn, info
         res = repair_network_dns()
@@ -160,7 +227,7 @@ def main(argv=None):
 
     if "--restore-dns" in argv:
         _attach_windows_console(allocate_if_missing=False)
-        setup_console()
+        setup_console(no_color=no_color)
         from patcher.core.engine import restore_network_dns
         from patcher.utils.console import ok, warn
         res = restore_network_dns()
@@ -169,13 +236,13 @@ def main(argv=None):
 
     if "--watch-launch" in argv:
         _attach_windows_console(allocate_if_missing=False)
-        setup_console()
+        setup_console(no_color=no_color)
         from patcher.cli import run_watch_launch
         return run_watch_launch()
 
     if "--clear-logs" in argv:
         _attach_windows_console(allocate_if_missing=False)
-        setup_console()
+        setup_console(no_color=no_color)
         from patcher.core.diagnostics import clear_diagnostic_logs
         from patcher.utils.console import ok
         res = clear_diagnostic_logs(remove_reports=False)
@@ -184,7 +251,7 @@ def main(argv=None):
 
     if "--cleanup" in argv:
         _attach_windows_console(allocate_if_missing=False)
-        setup_console()
+        setup_console(no_color=no_color)
         from patcher.core.cleanup import cleanup_legacy_traces
         from patcher.core.engine import discover_all
         from patcher.utils.console import info, ok, warn
@@ -207,7 +274,7 @@ def main(argv=None):
 
     if "--uninstall" in argv:
         _attach_windows_console(allocate_if_missing=True)
-        setup_console()
+        setup_console(no_color=no_color)
         from patcher.cli import confirmed
         from patcher.core.engine import has_dns_fix_backup
         from patcher.core.uninstall import perform_full_uninstall
@@ -229,9 +296,33 @@ def main(argv=None):
         (ok if res.get("ok") else warn)(res.get("message", ""))
         return 0 if res.get("ok") else 1
 
+    if "--rollback" in argv or "-r" in argv:
+        _attach_windows_console(allocate_if_missing=False)
+        setup_console(no_color=no_color)
+        from patcher.core.engine import discover_all, restore_target
+        from patcher.utils.console import info, ok, step, warn
+        items = discover_all()
+        backed_up = [it for it in items if it.get("found") and it.get("has_backup")]
+        if not backed_up:
+            info("Резервные копии для отката не найдены.")
+            return 0
+        all_ok = True
+        for it in backed_up:
+            r = restore_target(it["id"], path=it.get("path") or None)
+            step(it["name"], r.get("ok"), r.get("message", ""))
+            if not r.get("ok"):
+                all_ok = False
+        (ok if all_ok else warn)(
+            "Все изменения восстановлены из резервных копий."
+            if all_ok
+            else "Откат завершён с предупреждениями."
+        )
+        return 0 if all_ok else 1
+
     if "--patch-all" in argv:
         _attach_windows_console(allocate_if_missing=False)
-        setup_console()
+        setup_console(no_color=no_color)
+        from patcher.cli import _relaunch_closed_targets
         from patcher.core.engine import patch_all
         from patcher.core.guard import ensure_guard_enabled_by_default
         from patcher.utils.console import step, ok, warn
@@ -239,6 +330,7 @@ def main(argv=None):
         res = patch_all(auto_close=True)
         for r in res.get("results", []):
             step(r["name"], r["ok"], r["message"])
+        _relaunch_closed_targets(res.get("results", []))
         (ok if res.get("ok") else warn)(res.get("message", ""))
         return 0 if res.get("ok") else 1
 
@@ -248,16 +340,32 @@ def main(argv=None):
 
     from patcher.gui.app import has_gui_support, run_gui
 
-    use_gui = force_gui or (not force_cli and has_gui_support())
+    gui_available = has_gui_support()
+    want_gui = force_gui or not force_cli
 
-    if not use_gui:
+    if want_gui and not gui_available:
         _attach_windows_console(allocate_if_missing=True)
-        setup_console()
+        setup_console(no_color=no_color)
+        from patcher.utils.console import warn, err, hint
+        if force_gui and not _has_interactive_stdin():
+            err("Графический интерфейс недоступен: не найдена сессия X11/Wayland ($DISPLAY) или модуль tkinter.")
+            hint("Запустите с параметром --cli в интерактивном терминале или используйте --patch-all / --status.")
+            return 1
+        if force_gui:
+            warn("Графический интерфейс недоступен (нет X11/Wayland $DISPLAY или python3-tk) — переход в консольный режим CLI.")
+        use_gui = False
+    else:
+        use_gui = want_gui and gui_available
+        if not use_gui:
+            _attach_windows_console(allocate_if_missing=True)
+            setup_console(no_color=no_color)
 
     if os.name == "nt":
-        _maybe_elevate(gui_mode=use_gui)
+        _maybe_elevate(gui_mode=use_gui, argv=argv)
     elif not use_gui:
-        _maybe_elevate(gui_mode=False)
+        _maybe_elevate(gui_mode=False, argv=argv)
+
+    ensure_std_streams()
 
     try:
         if use_gui:
@@ -267,34 +375,59 @@ def main(argv=None):
                 return 0
             try:
                 run_gui(skip_update_check=skip_upd)
+            except Exception as gui_exc:
+                # Если X11/Wayland дисплей отверг подключение при старте Tk — аккуратно переключаемся в CLI
+                if gui_exc.__class__.__name__ in ("TclError", "ImportError", "ModuleNotFoundError"):
+                    release_single_instance_lock("DePatch_GUI")
+                    _attach_windows_console(allocate_if_missing=True)
+                    setup_console(no_color=no_color)
+                    from patcher.utils.console import warn, err
+                    if _has_interactive_stdin():
+                        warn(f"Не удалось инициализировать графическое окно ({gui_exc}) — запуск в режиме CLI.")
+                        if os.name == "posix":
+                            _maybe_elevate(gui_mode=False, argv=argv)
+                        from patcher.cli import run_cli
+                        run_cli(cli_args=argv, skip_update_check=skip_upd)
+                        return 0
+                    err(f"Графическое окно недоступно: {gui_exc}")
+                    return 1
+                raise
             finally:
                 release_single_instance_lock("DePatch_GUI")
         else:
             from patcher.cli import run_cli
-            run_cli()
-    except KeyboardInterrupt:
-        if not use_gui:
-            print("\n  [i] Выход...")
-        return 0
+            run_cli(cli_args=argv, skip_update_check=skip_upd)
     except (PermissionError, OSError) as e:
         if use_gui:
             _show_gui_error(f"{APP_NAME} — Ошибка доступа", f"Ошибка файловой системы:\n{e}")
         else:
-            print(f"\n  [!] Ошибка файловой системы: {e}")
+            safe_print(f"\n  [!] Ошибка файловой системы: {e}")
             if sys.platform == "darwin":
-                print("  [i] macOS заблокировала запись внутри Antigravity.app.")
-                print("  [i] Закройте Antigravity и запустите с sudo: sudo ./DePatch_macOS")
+                safe_print("  [i] macOS заблокировала запись внутри Antigravity.app.")
+                safe_print("  [i] Закройте Antigravity и запустите с sudo: sudo ./DePatch_macOS")
             else:
-                print("  [i] Нет прав на запись — запустите от имени администратора/root и закройте Antigravity.")
+                safe_print("  [i] Нет прав на запись — запустите от имени администратора/root и закройте Antigravity.")
         return 1
     except Exception as e:
         if use_gui:
             _show_gui_error(f"{APP_NAME} — Ошибка", f"Непредвиденная ошибка:\n{e}\n\n{ISSUES_URL}")
         else:
-            print(f"\n  [!] Непредвиденная ошибка: {e}")
-            print(f"  [i] Сообщить о проблеме: {ISSUES_URL}")
+            safe_print(f"\n  [!] Непредвиденная ошибка: {e}")
+            safe_print(f"  [i] Сообщить о проблеме: {ISSUES_URL}")
         return 1
     return 0
+
+
+def main(argv=None):
+    arg_list = list(sys.argv[1:] if argv is None else argv)
+    try:
+        return _run_main_inner(arg_list)
+    except KeyboardInterrupt:
+        safe_print("\n  [i] Выход...")
+        return 0
+    except BrokenPipeError:
+        ensure_std_streams()
+        return 0
 
 
 if __name__ == "__main__":

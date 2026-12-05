@@ -39,6 +39,14 @@ from patcher.utils.binary import (
     find_regex_matches_in_ranges,
     inspect_binary_layout,
 )
+from patcher.manager.patcher import (
+    MANAGER_GATE_X64,
+    MANAGER_GATE_X64_DISP32,
+    MANAGER_GATE_ARM64,
+    MANAGER_GATE_ARM64_WIDE,
+    ONBOARD_GATE_X64,
+    resolve_manager_gates,
+)
 
 BAK_EXT = ".agybak"
 
@@ -87,6 +95,21 @@ class Gate:
 
     def resolve_all(self, data, ranges=None):
         return [self.resolve(data, ranges=ranges)]
+
+    def verify_at_offset(self, f, write_offset):
+        """Мгновенная (<0.2 мс) проверка реальных байтов файла вокруг известного смещения."""
+        match_start = int(write_offset) - self.offset
+        if match_start < 0:
+            return None
+        f.seek(match_start)
+        window = f.read(64)
+        if not window:
+            return None
+        if self.patched.match(window, 0) is not None:
+            return "patched"
+        if self.sig.match(window, 0) is not None:
+            return "unpatched"
+        return None
 
 
 class MultiGate:
@@ -179,6 +202,114 @@ ALL_GATES = [
     (CLI_GATE, "eligibility screen off"),
 ]
 
+_ALL_AGY_CONCRETE_GATES = {
+    g.desc: g
+    for g in (
+        CLI_GATE_X64,
+        CLI_GATE_ARM64,
+        CLI_GATE_ARM64_W2,
+        CLI_GATE_ARM64_W4,
+        MANAGER_GATE_X64,
+        MANAGER_GATE_X64_DISP32,
+        MANAGER_GATE_ARM64,
+        MANAGER_GATE_ARM64_WIDE,
+        ONBOARD_GATE_X64,
+    )
+}
+
+
+def resolve_agy_gates(data):
+    """Находит все гейты в объединённом бинаре agy:
+    1) CLI eligibility screen (`CLI_GATE`, терминальный режим),
+    2) Hub / LanguageServer auth гейты (`hasValidAuth=true` + `onboardUser bypass`, режим `--hub` для IDE v2.8+ и VS Code).
+
+    Возвращает `(overall_kind, matches)`, где `matches = [(kind, write_offset, gate), ...]`.
+    """
+    layout = inspect_binary_layout(data)
+    cli_flat = []
+    cli_err = None
+    try:
+        for kind, offsets, g in CLI_GATE.resolve_all(data, layout=layout):
+            for off in offsets:
+                cli_flat.append((kind, off, g))
+    except LookupError as e:
+        cli_err = e
+
+    mgr_matches = []
+    mgr_err = None
+    try:
+        _overall_m, _pk, mgr_matches = resolve_manager_gates(data)
+    except LookupError as e:
+        mgr_err = e
+
+    # Сохраняем порядок и исключаем теоретические дубли смещений
+    seen = set()
+    all_matches = []
+    for item in cli_flat + list(mgr_matches):
+        key = (item[1], item[2].desc)
+        if key not in seen:
+            seen.add(key)
+            all_matches.append(item)
+
+    if not all_matches:
+        raise cli_err or mgr_err or LookupError("сигнатура гейта не найдена (возможно, неподдерживаемая версия)")
+
+    overall = "patched" if all(k == "patched" for k, _, _ in all_matches) else "unpatched"
+    return overall, all_matches
+
+
+def verify_agy_gate_hints(path, gate_hints):
+    """Быстро проверяет сохранённые смещения гейтов agy чтением 64 байт (без mmap 240 МБ)."""
+    if not path or not gate_hints or not os.path.isfile(path):
+        return None
+    try:
+        verified = []
+        with open(path, "rb") as f:
+            for item in gate_hints:
+                desc = item.get("desc", "")
+                off = int(item.get("offset", -1))
+                gate = _ALL_AGY_CONCRETE_GATES.get(desc)
+                if gate is None or off < 0:
+                    return None
+                kind = gate.verify_at_offset(f, off)
+                if kind is None:
+                    return None
+                verified.append((kind, off, gate))
+        if not verified:
+            return None
+        overall = "patched" if all(k == "patched" for k, _, _ in verified) else "unpatched"
+        # Убираем дубли описаний (если один gate встречается в нескольких смещениях)
+        descs = []
+        for _, _, g in verified:
+            if g.desc not in descs:
+                descs.append(g.desc)
+        full_desc = " + ".join(descs)
+        hints_out = [{"desc": g.desc, "offset": o} for _, o, g in verified]
+        return overall, full_desc, hints_out
+    except Exception:
+        return None
+
+
+def get_detailed_status(path):
+    """Возвращает `(overall, full_desc, gate_hints)` без исключений наружу."""
+    if not path or not os.path.isfile(path):
+        return ("unknown", "", [])
+    try:
+        with _mapped(path) as d:
+            try:
+                overall, matches = resolve_agy_gates(d)
+                descs = []
+                for _, _, g in matches:
+                    if g.desc not in descs:
+                        descs.append(g.desc)
+                full_desc = " + ".join(descs)
+                hints = [{"desc": g.desc, "offset": o} for _, o, g in matches]
+                return (overall, full_desc, hints)
+            except LookupError:
+                return ("unknown", "", [])
+    except OSError:
+        return ("unknown", "", [])
+
 
 @contextlib.contextmanager
 def _scan_data(f):
@@ -218,23 +349,16 @@ def is_locked(path):
 
 def get_status(path):
     """('patched'|'unpatched'|'unknown', None) — без исключений наружу.
-    'patched' только если ВСЕ гейты применены."""
+    'patched' только если ВСЕ обнаруженные гейты (CLI + --hub) применены."""
     if not path or not os.path.isfile(path):
         return ("unknown", None)
     try:
         with _mapped(path) as d:
-            states = []
-            for gate, _ in ALL_GATES:
-                try:
-                    for state, _offsets, _g in gate.resolve_all(d):
-                        states.append(state)
-                except LookupError:
-                    return ("unknown", None)
-            if all(s == "patched" for s in states):
-                return ("patched", None)
-            if all(s == "unpatched" for s in states):
-                return ("unpatched", None)
-            return ("unpatched", None)  # частично применён — считаем unpatched
+            try:
+                overall, _matches = resolve_agy_gates(d)
+                return (overall, None)
+            except LookupError:
+                return ("unknown", None)
     except OSError:
         return ("unknown", None)
 
@@ -335,29 +459,19 @@ def do_patch_agy(path):
         patches = []
         try:
             with _mapped(path) as d:
-                all_patched = True
-                for gate_obj, gate_label in ALL_GATES:
-                    try:
-                        matches = gate_obj.resolve_all(d)
-                    except LookupError as e:
-                        err(f"{gate_label}: {e}")
-                        handle_patch_failure()
-                        return
-                    for kind, offsets, g in matches:
-                        if kind == "unpatched":
-                            all_patched = False
-                            for off in offsets:
-                                patches.append((off, g))
-                if all_patched:
-                    hint("agy уже пропатчен (все сигнатуры применены).")
+                try:
+                    overall, matches = resolve_agy_gates(d)
+                except LookupError as e:
+                    err(f"agy: {e}")
+                    handle_patch_failure()
+                    return
+                if overall == "patched":
+                    hint("agy уже пропатчен (все сигнатуры CLI + --hub применены).")
                     if not confirm_with_captcha("Применить патч повторно?"):
                         return
-                    # re-patch: перезаписываем все гейты
-                    patches = []
-                    for gate_obj, _ in ALL_GATES:
-                        for _kind, offsets, g in gate_obj.resolve_all(d):
-                            for off in offsets:
-                                patches.append((off, g))
+                    patches = [(off, g) for _kind, off, g in matches]
+                else:
+                    patches = [(off, g) for kind, off, g in matches if kind == "unpatched"]
         except OSError as e:
             err(f"Ошибка чтения: {e}")
             return

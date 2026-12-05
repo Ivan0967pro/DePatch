@@ -1,6 +1,7 @@
 """Полное безопасное удаление DePatch (Windows, Linux, macOS) с опциональным откатом."""
 
 import os
+import re
 import sys
 import glob
 import base64
@@ -44,12 +45,39 @@ def _windows_downloads_dir():
     return dl or os.path.join(_real_home(), "Downloads")
 
 
+_WIN_DEPATCH_BIN_RE = re.compile(
+    r"(?i)^(?:depatch\.exe|depatch_windows_(?:x64|arm64)(?:\s*\(\d+\))?\.exe)"
+    r"(?:\.(?:update_new|update_old|update_tmp|sync_new|sync_old)[^\s\\/]*)?$"
+)
+_MACOS_DEPATCH_BIN_RE = re.compile(
+    r"^DePatch_macOS(?:\s*\(\d+\))?(?:\.(?:update_new|update_old|update_tmp|sync_new|sync_old)[^\s\\/]*)?$"
+)
+_LINUX_DEPATCH_BIN_RE = re.compile(
+    r"^DePatch_Linux_(?:x64|arm64)(?:\s*\(\d+\))?(?:\.(?:update_new|update_old|update_tmp|sync_new|sync_old)[^\s\\/]*)?$"
+)
+
+
+def _is_regular_or_link(path):
+    return os.path.islink(path) or os.path.isfile(path)
+
+
+def _is_safe_uninstall_dir(path):
+    if not path:
+        return False
+    ap = os.path.abspath(path)
+    parent = os.path.dirname(ap)
+    if not parent or ap == parent:
+        return False
+    return os.path.basename(ap).lower() in (".depatch", "depatch")
+
+
 def collect_uninstall_paths(current_exe=None):
     """Собирает список ярлыков, бинарников и каталогов DePatch, подлежащих удалению."""
     home = _real_home()
     state_dir = get_state_dir()
     frozen = bool(getattr(sys, "frozen", False))
-    cur = os.path.abspath(current_exe or (sys.executable if frozen else ""))
+    raw_cur = current_exe if current_exe else (sys.executable if frozen else "")
+    cur = os.path.abspath(raw_cur) if raw_cur else ""
 
     shortcuts = []
     binaries = []
@@ -75,9 +103,11 @@ def collect_uninstall_paths(current_exe=None):
             os.path.join(home, "OneDrive", "Desktop"),
         ):
             if folder and os.path.isdir(folder):
-                for pat in ("DePatch_Windows_*.exe", "DePatch_Windows_*.exe.update_*", "DePatch.exe"):
-                    for p in glob.glob(os.path.join(folder, pat)):
-                        binaries.append(os.path.abspath(p))
+                esc_folder = glob.escape(folder)
+                for pat in ("DePatch_Windows_*", "DePatch.exe*"):
+                    for p in glob.glob(os.path.join(esc_folder, pat)):
+                        if _is_regular_or_link(p) and _WIN_DEPATCH_BIN_RE.match(os.path.basename(p)):
+                            binaries.append(os.path.abspath(p))
         if local_app:
             dirs_to_remove.append(os.path.join(local_app, "DePatch"))
     elif sys.platform == "darwin":
@@ -88,8 +118,9 @@ def collect_uninstall_paths(current_exe=None):
         ])
         dl_dir = os.path.join(home, "Downloads")
         if os.path.isdir(dl_dir):
-            for pat in ("DePatch_macOS", "DePatch_macOS.*"):
-                for p in glob.glob(os.path.join(dl_dir, pat)):
+            esc_dl = glob.escape(dl_dir)
+            for p in glob.glob(os.path.join(esc_dl, "DePatch_macOS*")):
+                if _is_regular_or_link(p) and _MACOS_DEPATCH_BIN_RE.match(os.path.basename(p)):
                     binaries.append(os.path.abspath(p))
     else:
         shortcuts.extend([
@@ -99,11 +130,12 @@ def collect_uninstall_paths(current_exe=None):
         ])
         dl_dir = os.path.join(home, "Downloads")
         if os.path.isdir(dl_dir):
-            for pat in ("DePatch_Linux_*",):
-                for p in glob.glob(os.path.join(dl_dir, pat)):
+            esc_dl = glob.escape(dl_dir)
+            for p in glob.glob(os.path.join(esc_dl, "DePatch_Linux_*")):
+                if _is_regular_or_link(p) and _LINUX_DEPATCH_BIN_RE.match(os.path.basename(p)):
                     binaries.append(os.path.abspath(p))
 
-    if cur and frozen and os.path.isfile(cur):
+    if cur and (frozen or bool(current_exe)) and os.path.isfile(cur):
         binaries.append(cur)
 
     def _dedup(seq):
@@ -120,7 +152,7 @@ def collect_uninstall_paths(current_exe=None):
 
     return {
         "frozen": frozen,
-        "current_exe": cur if frozen else "",
+        "current_exe": cur if (frozen or bool(current_exe)) else "",
         "shortcuts": _dedup(shortcuts),
         "binaries": _dedup(binaries),
         "dirs": _dedup(dirs_to_remove),
@@ -139,6 +171,9 @@ def _spawn_windows_self_delete(plan):
         "$pids = @($env:DEPATCH_UNINST_PIDS -split ',' | Where-Object { $_ -match '^\\d+$' } | ForEach-Object { [int]$_ })\n"
         "$files = @($env:DEPATCH_UNINST_FILES -split '\\|' | Where-Object { $_.Trim() })\n"
         "$dirs = @($env:DEPATCH_UNINST_DIRS -split '\\|' | Where-Object { $_.Trim() })\n"
+        "$binSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)\n"
+        "foreach ($f in $files) { if ($f) { [void]$binSet.Add($f) } }\n"
+        "$exactNames = @('DePatch', 'DePatch_Windows_x64', 'DePatch_Windows_arm64')\n"
         "$deadline = (Get-Date).AddSeconds(15)\n"
         "while ((Get-Date) -lt $deadline) {\n"
         "  $alive = $false\n"
@@ -148,7 +183,7 @@ def _spawn_windows_self_delete(plan):
         "  if (-not $alive) { break }\n"
         "  Start-Sleep -Milliseconds 200\n"
         "}\n"
-        "Get-Process | Where-Object { $_.ProcessName -like 'DePatch*' } | Stop-Process -Force -ErrorAction SilentlyContinue\n"
+        "Get-Process | Where-Object { ($_.Path -and $binSet.Contains($_.Path)) -or ($exactNames -contains $_.ProcessName) } | Stop-Process -Force -ErrorAction SilentlyContinue\n"
         "Start-Sleep -Milliseconds 250\n"
         "$deskLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'DePatch.lnk'\n"
         "$startLnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'DePatch.lnk'\n"
@@ -199,22 +234,30 @@ def perform_full_uninstall(restore_targets=False, restore_dns=False):
     """Полностью удаляет DePatch (Update Guard, ярлыки, конфиги/логи и исполняемые файлы)."""
     steps = []
 
-    # 1. Опциональный откат обработанных целей Antigravity
+    # 1. СНАЧАЛА останавливаем и удаляем Update Guard, чтобы фоновый сторож не перепатчил цели во время отката!
+    g_res = uninstall_autostart()
+    steps.append(g_res.get("message", "Update Guard отключён."))
+
+    # 2. Опциональный откат обработанных целей Antigravity (пока ~/.depatch/config.json с путями ещё на месте)
     if restore_targets:
         items = discover_all()
         for it in items:
-            if it.get("found") and it.get("has_backup") and it["id"] in TARGET_ORDER:
+            if not it.get("found") or it["id"] not in TARGET_ORDER:
+                continue
+            extra = it.get("extra") if isinstance(it.get("extra"), dict) else {}
+            can_restore = bool(
+                it.get("has_backup")
+                or it.get("status") == "patched"
+                or extra.get("agy_has_backup")
+            )
+            if can_restore:
                 r = restore_target(it["id"])
                 steps.append(f"Откат {it['name']}: {r.get('message', '')}")
 
-    # 2. Опциональный возврат DNS / hosts из резервной копии
+    # 3. Опциональный возврат DNS / hosts из резервной копии
     if restore_dns and has_dns_fix_backup():
         r_dns = restore_network_dns()
         steps.append(f"Откат DNS/hosts: {r_dns.get('message', '')}")
-
-    # 3. Остановка и удаление Update Guard (Планировщик / Startup / systemd / LaunchAgent)
-    g_res = uninstall_autostart()
-    steps.append(g_res.get("message", "Update Guard отключён."))
 
     plan = collect_uninstall_paths()
 
@@ -244,7 +287,7 @@ def perform_full_uninstall(restore_targets=False, restore_dns=False):
     # 6. На POSIX (или в режиме исходников) удаляем сразу на месте
     removed_bins = 0
     for bp in plan["binaries"]:
-        if os.path.lexists(bp):
+        if _is_regular_or_link(bp):
             try:
                 os.remove(bp)
                 removed_bins += 1
@@ -254,7 +297,14 @@ def perform_full_uninstall(restore_targets=False, restore_dns=False):
         steps.append(f"Удалено исполняемых файлов: {removed_bins}.")
 
     for d in plan["dirs"]:
-        if os.path.isdir(d):
+        if not _is_safe_uninstall_dir(d):
+            continue
+        if os.path.islink(d):
+            try:
+                os.unlink(d)
+            except OSError:
+                pass
+        elif os.path.isdir(d):
             try:
                 shutil.rmtree(d, ignore_errors=True)
             except OSError:

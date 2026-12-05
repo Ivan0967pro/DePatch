@@ -22,7 +22,13 @@ tests/__pycache__/
 htmlcov/
 *.pyc
 source/*.spec
+!source/DePatch_Windows_x64.spec
 *.sha256
+*.sync_new.*
+*.sync_old.*
+*.update_new*
+*.update_old*
+*.update_tmp*
 
 # Temporary local app files & backups
 main.js

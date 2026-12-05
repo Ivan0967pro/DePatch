@@ -42,7 +42,7 @@ body:
     attributes:
       label: Версия DePatch
       description: Укажите вывод `depatch --version` или тег релиза.
-      placeholder: "v2.4.1"
+      placeholder: "v1.0.3"
     validations:
       required: true
 
@@ -69,5 +69,5 @@ body:
     id: logs
     attributes:
       label: Логи и вывод диагностики
-      description: Приложите вывод `depatch --status --no-color` или последние строки `~/.depatch/guard.log` (удалив личные пути, если нужно).
+      description: Приложите отчёт `depatch --diagnose`, вывод `depatch --status --no-color` или последние строки `~/.depatch/guard.log` (санитайзер скрывает личные данные автоматически).
       render: text

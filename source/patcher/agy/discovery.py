@@ -2,6 +2,22 @@ import os
 import glob
 import shutil
 
+from patcher.utils.file import get_posix_invoking_user_home
+
+
+def _user_home():
+    if os.name == "posix":
+        home = get_posix_invoking_user_home()
+        if home:
+            return home
+    return os.path.expanduser("~")
+
+
+def default_gemini_agy_path():
+    """Стандартный путь внутреннего бинаря ~/.gemini/bin/agy[.exe], который IDE v2.8+ / VS Code скачивают сами при работе локально."""
+    name = "agy.exe" if os.name == "nt" else "agy"
+    return os.path.join(_user_home(), ".gemini", "bin", name)
+
 
 def clean_path(raw_path):
     """Убирает кавычки/пробелы по краям — как ide/discovery.clean_path."""

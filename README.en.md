@@ -1,4 +1,4 @@
-# DePatch (`v1.0.2`)
+# DePatch (`v1.0.3`)
 
 [Русский](README.md) | **English**
 
@@ -20,7 +20,7 @@ Removes client-side regional/eligibility blocks (*"Sorry, this account is inelig
 
 Download [`DePatch_Windows_x64.exe`](https://github.com/Ivan0967pro/DePatch/releases/latest) (or `arm64.exe`) and double-click — no Python required.
 
-Or run in PowerShell (saves to **Downloads**, creates a shortcut, and launches):
+Or run in PowerShell (installs to `%LOCALAPPDATA%\DePatch` with SHA-256 verification, creates Desktop & Start Menu shortcuts, and launches):
 ```powershell
 irm https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/quick_install_windows.ps1 | iex
 ```
@@ -41,11 +41,11 @@ curl -fsSL https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/qu
 
 ## Highlights
 
-- **Full Google Antigravity lineup:** Antigravity 2.0, Antigravity IDE, CLI (`agy`), and VS Code extension (x64 & ARM64, including Rudex).
+- **Full Google Antigravity lineup & SSH/WSL Remote:** Antigravity 2.0, Antigravity IDE (including built-in `extensions/agy`, `--hub`, and InnoSetup `_/` in v2.8+/v2.9+), CLI (`agy`), and VS Code / remote `~/.antigravity-ide-server` extensions (x64, ARM64, and macOS `universal2`, including Rudex). For **SSH/WSL Remote** workspaces, DePatch auto-patches the remote host on connect and sets up a built-in **SSH VPN relay tunnel** (or you can run the Linux one-liner directly on the remote host).
 - **Survives updates & runs 24/7 in background (`Update Guard`):** Lightweight 3-second background watcher with Windows hot-swap for locked `language_server.exe`, automatic task migration, and 24/7 Smart Logs even when the GUI window is closed.
 - **Safe 1-click DNS / `hosts` repair:** Detects `no such host` / broken proxy DNS automatically, cleans conflicting entries with backup, auto-rollback on failure, and a 1-click restore button (`--fix-dns` / `--restore-dns`).
 - **1-click self-update in GUI:** Click **Update** in the banner to download the latest GitHub release, verify SHA-256, sync copies & shortcuts/icons across Windows/Linux/macOS, and relaunch automatically.
-- **Auto-launch after processing:** Automatically opens Antigravity right after processing completes (toggleable in the UI).
+- **Auto-launch & isolated Antigravity IDE restart:** Automatically opens the processed client and gracefully restarts only **Antigravity IDE** before clearing V8 `CachedData` without disturbing a running **Antigravity 2.0** instance (toggleable in the UI).
 - **Safe, reversible & cleanly uninstallable:** Local backups before every write, atomic POSIX replacement, 1-click restore, and a full confirmed self-uninstaller in GUI and `--uninstall`.
 - **Native desktop app + CLI:** No browser tabs, no local ports, no telemetry.
 - **Smart diagnostics & logs (on by default):** Tracks launch, sign-in, chat, Antigravity auto-updates/version changes, and errors locally (opt-out anytime via **Disable logs**), with 1-click copy/save/clear and automatic token, email, and username redaction.
@@ -63,7 +63,7 @@ pip install -e ".[dev]"
 python3 -m unittest discover -s tests -v
 ```
 
-CLI flags: `--gui`, `--cli`, `--patch-all`, `--status`, `--diagnose`, `--fix-dns`, `--restore-dns`, `--watch-launch`, `--clear-logs`, `--guard`, `--uninstall`, `--version`.
+CLI flags: `--gui`, `--cli`, `--patch-all`, `--status`, `--diagnose`, `--fix-dns`, `--restore-dns`, `--watch-launch`, `--clear-logs`, `--cleanup` (`--clean-hosts`), `--guard`, `--guard-once`, `--uninstall`, `--no-color`, `--skip-update-check`, `--version`, `--help`.
 
 - [Architecture](docs/ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Notices](NOTICE)
 - **License:** [GPL-3.0](LICENSE) — based on open-source work by AvenCores and QNIX-Dev ([eligibility-antigravity-patcher](https://github.com/QNIX-Dev/eligibility-antigravity-patcher), MIT).

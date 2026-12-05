@@ -33,7 +33,7 @@ class DummyGate:
 class TestConstantsAndAtomic(unittest.TestCase):
     def test_versions(self):
         self.assertEqual(constants.APP_NAME, "DePatch")
-        self.assertEqual(constants.VERSION, "1.0.2")
+        self.assertEqual(constants.VERSION, "1.0.3")
         self.assertEqual(constants.MIN_AG_VERSION, "2.5.5")
         self.assertEqual(constants.MIN_ANTIGRAVITY_VERSION, "2.15.0")
 
@@ -169,7 +169,9 @@ class TestVscodePatcherAndDiscovery(unittest.TestCase):
 class TestEngineAndDesktopGUI(unittest.TestCase):
     def test_antigravity_2_is_first_in_priority(self):
         self.assertEqual(engine.TARGET_ORDER[0], "manager")
-        items = engine.discover_all()
+        empty_paths = {"manager": "", "ide": "", "agy": "", "vscode": "", "vscode_agy": ""}
+        with mock.patch.object(engine, "_resolve_target_paths", return_value=empty_paths):
+            items = engine.discover_all()
         self.assertEqual(items[0]["id"], "manager")
         self.assertEqual(items[0]["name"], "Antigravity 2.0")
         self.assertTrue(items[0]["featured"])
@@ -225,11 +227,12 @@ class TestLauncherScriptsLineEndings(unittest.TestCase):
             raw = script.read_bytes()
             self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"UTF-8 BOM breaks irm|iex in {script}")
         ps1_text = (REPO_ROOT / "scripts" / "quick_install_windows.ps1").read_text(encoding="utf-8")
-        self.assertIn("Downloads", ps1_text)
+        self.assertIn("LOCALAPPDATA", ps1_text)
         self.assertIn("installed_release.txt", ps1_text)
         self.assertIn("Ensure-DesktopEntry", ps1_text)
         self.assertIn("DePatch.lnk", ps1_text)
-        self.assertIn("DePatch.exe", ps1_text)
+        self.assertIn("guard.stop", ps1_text)
+        self.assertNotIn("schtasks", ps1_text)
 
     def test_posix_quick_installers_use_atomic_move(self):
         for name in ("quick_install_linux.sh", "quick_install_macos.sh"):
@@ -247,6 +250,8 @@ class TestUpdateGuardAndLocalization(unittest.TestCase):
         self.assertIn("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", xml)
         self.assertIn("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>", xml)
         self.assertIn("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>", xml)
+        self.assertIn("<Hidden>false</Hidden>", xml)
+        self.assertNotIn("<Hidden>true</Hidden>", xml)
         self.assertIn("<Command>C:\\Program Files\\DePatch\\DePatch.exe</Command>", xml)
         self.assertIn("<Arguments>--guard</Arguments>", xml)
 
@@ -284,6 +289,19 @@ class TestUpdateGuardAndLocalization(unittest.TestCase):
             mock_patch.assert_called_once_with("manager", auto_close=False)
 
     def test_guard_enabled_by_default_and_respects_opt_out(self):
+        # On Windows (default allow_silent_install=None), Guard is strictly opt-in and must not auto-install when disabled
+        if os.name == "nt":
+            with (
+                mock.patch.object(guard, "load_config", return_value={"guard_opt_out": False}),
+                mock.patch.object(guard, "ensure_protected_targets_initialized", return_value=[]),
+                mock.patch.object(guard, "get_autostart_status", return_value={"enabled": False, "platform": "windows", "method": "не настроено"}),
+                mock.patch.object(guard, "install_autostart") as mock_nt_install,
+            ):
+                res_nt = guard.ensure_guard_enabled_by_default()
+                self.assertFalse(res_nt["auto_installed"])
+                mock_nt_install.assert_not_called()
+
+        # When allow_silent_install=True (POSIX default or explicit opt-in), installs if not opted out
         with (
             mock.patch.object(guard, "load_config", return_value={"guard_opt_out": False}),
             mock.patch.object(guard, "ensure_protected_targets_initialized", return_value=[]),
@@ -294,16 +312,33 @@ class TestUpdateGuardAndLocalization(unittest.TestCase):
             mock.patch.object(guard, "install_autostart", return_value={"ok": True, "message": "ok"}) as mock_install,
             mock.patch.object(guard, "append_guard_log"),
         ):
-            res = guard.ensure_guard_enabled_by_default()
+            res = guard.ensure_guard_enabled_by_default(allow_silent_install=True)
             self.assertTrue(res["auto_installed"])
             mock_install.assert_called_once()
+
+        # Already-enabled Guard on Windows still upgrades silently when exe signature/version changes
+        with (
+            mock.patch.object(guard, "load_config", return_value={"guard_opt_out": False, "guard_version": "1.0.0"}),
+            mock.patch.object(guard, "ensure_protected_targets_initialized", return_value=[]),
+            mock.patch.object(guard, "get_autostart_status", side_effect=[
+                {"enabled": True, "platform": "windows", "method": "Планировщик задач Windows (без UAC)"},
+                {"enabled": True, "platform": "windows", "method": "Планировщик задач Windows (без UAC)"},
+            ]),
+            mock.patch.object(guard, "_is_existing_guard_newer", return_value=False),
+            mock.patch.object(guard, "_needs_autostart_upgrade", return_value=True),
+            mock.patch.object(guard, "install_autostart", return_value={"ok": True, "message": "upgraded"}) as mock_upg,
+            mock.patch.object(guard, "append_guard_log"),
+        ):
+            res_upg = guard.ensure_guard_enabled_by_default()
+            self.assertTrue(res_upg["auto_installed"])
+            mock_upg.assert_called_once()
 
         with (
             mock.patch.object(guard, "load_config", return_value={"guard_opt_out": True}),
             mock.patch.object(guard, "get_autostart_status", return_value={"enabled": False}),
             mock.patch.object(guard, "install_autostart") as mock_install2,
         ):
-            res2 = guard.ensure_guard_enabled_by_default()
+            res2 = guard.ensure_guard_enabled_by_default(allow_silent_install=True)
             self.assertFalse(res2["auto_installed"])
             mock_install2.assert_not_called()
 
@@ -807,6 +842,7 @@ class TestV250Features(unittest.TestCase):
                     mock_popen.assert_not_called()
 
                 with (
+                    mock.patch.object(engine, "is_admin", return_value=False),
                     mock.patch.object(engine, "is_target_app_running", return_value=False),
                     mock.patch.object(engine.subprocess, "Popen") as mock_popen2,
                 ):
@@ -909,7 +945,12 @@ class TestV250Features(unittest.TestCase):
             win._set_busy(False)
             win.root.update_idletasks()
 
-        gui_app.run_gui(skip_update_check=True, _test_hook=_verify)
+        with tempfile.TemporaryDirectory() as gui_tmp:
+            with (
+                mock.patch.object(engine, "get_state_dir", return_value=gui_tmp),
+                mock.patch.object(gui_app, "get_state_dir", return_value=gui_tmp),
+            ):
+                gui_app.run_gui(skip_update_check=True, _test_hook=_verify)
         self.assertEqual(checked["targets_rendered"], ["ide", "manager"])
         self.assertEqual(checked["active_targets"], {"manager"})
         self.assertEqual(checked["upd_btn_text"], "Обновить")
@@ -1254,7 +1295,12 @@ class TestV250Features(unittest.TestCase):
                 dlg_checked["has_link"] = bool(win._link_uninstall.winfo_manager())
                 dlg.destroy()
 
-            gui_app.run_gui(skip_update_check=True, _test_hook=_verify_uninstall_ui)
+            with tempfile.TemporaryDirectory() as gui_tmp:
+                with (
+                    mock.patch.object(engine, "get_state_dir", return_value=gui_tmp),
+                    mock.patch.object(gui_app, "get_state_dir", return_value=gui_tmp),
+                ):
+                    gui_app.run_gui(skip_update_check=True, _test_hook=_verify_uninstall_ui)
             self.assertIn("Удаление", dlg_checked["title"])
             self.assertFalse(dlg_checked["restore_default"])
             self.assertTrue(dlg_checked["has_link"])
@@ -1562,6 +1608,1618 @@ class TestV250Features(unittest.TestCase):
             release_single_instance_lock(lock_name)
         self.assertTrue(acquire_single_instance_lock(lock_name, wait_sec=0.0))
         release_single_instance_lock(lock_name)
+
+
+class TestIdeV28AndUnifiedAgyV103(unittest.TestCase):
+    def test_closure_minified_v112_extension_js_patch_and_idempotency(self):
+        minified = (
+            'async function td(a){let m=a.outputChannel,Yc="1.12.0";'
+            'm.appendLine(`[INSTALL] Initializing update check. Platform: ${process.platform}-${process.arch}, Extension Version: ${Yc}`);'
+            'let pj=Eb&&Zc&&!a&&!Kl;return ta;}'
+            'class Srv{async spawnAndWaitForPort(a){return a.binaryPath;}}'
+        )
+        self.assertFalse(vs_patcher.is_already_patched(minified))
+        out1, s1 = vs_patcher._apply_part1(minified)
+        out2, s2 = vs_patcher._apply_part2(out1)
+        self.assertEqual((s1, s2), ("applied", "already"))
+        self.assertIn(vs_patcher.V3_MARKER, out2)
+        self.assertIn(vs_patcher.V3_SPAWN_MARKER, out2)
+        self.assertIn('m.appendLine("[INSTALL] Existing binary found at "+__p+', out2)
+        self.assertTrue(vs_patcher.is_already_patched(out2))
+
+        out3, s1b = vs_patcher._apply_part1(out2)
+        out4, s2b = vs_patcher._apply_part2(out3)
+        self.assertEqual((s1b, s2b), ("already", "already"))
+        self.assertEqual(out4, out2)
+
+        # Legacy V2_MARKER (exact real brace structure) must be stripped cleanly without corrupting clean .vscodebak
+        v2_legacy = (
+            'async function td(a){let m=a.outputChannel;'
+            'm.appendLine(`[INSTALL] Initializing update check.`);'
+            '/*DEPATCH_VSCODE_V2*/{const __fs=require("fs");for(const __n of["agy"]){const __p=__n;try{if(__fs.existsSync(__p)){return __p;}}catch{}}}'
+            'return ta;}'
+            'class Srv{async spawnAndWaitForPort(a){return a.binaryPath;}}'
+        )
+        self.assertFalse(vs_patcher.is_already_patched(v2_legacy))
+        self.assertNotIn(vs_patcher.LEGACY_V2_MARKER, vs_patcher.strip_legacy_depatch_markers(v2_legacy))
+        with tempfile.TemporaryDirectory() as tmp:
+            ext_p = Path(tmp) / "extension.js"
+            bak_p = Path(tmp) / "extension.js.vscodebak"
+            bak_p.write_text(minified, encoding="utf-8")
+            ext_p.write_text(v2_legacy, encoding="utf-8")
+            res = engine._patch_extension_js_file(str(ext_p))
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["changed"])
+            updated = ext_p.read_text(encoding="utf-8")
+            self.assertIn(vs_patcher.V3_MARKER, updated)
+            self.assertIn(vs_patcher.V3_SPAWN_MARKER, updated)
+            self.assertNotIn(vs_patcher.LEGACY_V2_MARKER, updated)
+            # Clean original backup MUST remain untouched!
+            self.assertEqual(bak_p.read_text(encoding="utf-8"), minified)
+
+    def test_unified_agy_binary_requires_both_cli_and_hub_gates(self):
+        cli_unpatched = b"\x48\x85\xc0\x0f\x84\x11\x22\x33\x44\x80\x78\x08\x00\x0f\x85\x55\x66\x77\x88"
+        cli_patched = b"\x48\x85\xc0\x0f\x84\x11\x22\x33\x44\x48\x85\xc0\x90\x0f\x85\x55\x66\x77\x88"
+        mgr_unpatched = b"\x80\x78\x08\x00\x74\x12\x48\x8b\x44\x24\x18\x48\x89\x44\x60"
+        onb_unpatched = b"\xbe\x09\x00\x00\x00\x45\x31\xc0\x45\x31\xc9\xe8\x11\x22\x33\x44\x48\x85\xdb\x75\x10\x48\x8b\x44\x24\x20"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_path = Path(tmp) / ("agy.exe" if os.name == "nt" else "agy")
+            # Simulate old v1.0.2 half-patched binary: CLI_GATE patched, but --hub gates still unpatched
+            half_blob = b"\x90" * 64 + cli_patched + b"\x90" * 64 + mgr_unpatched + b"\x90" * 64 + onb_unpatched + b"\x90" * 64
+            bin_path.write_bytes(half_blob)
+
+            self.assertEqual(agy_patcher.get_status(str(bin_path))[0], "unpatched")
+            res = engine._patch_agy_core(str(bin_path), force=False, auto_close=False, copy_user_bin=False)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["changed"])
+            self.assertEqual(agy_patcher.get_status(str(bin_path))[0], "patched")
+
+            overall, desc, hints = agy_patcher.get_detailed_status(str(bin_path))
+            self.assertEqual(overall, "patched")
+            self.assertIn("hasValidAuth=true", desc)
+            self.assertIn("onboardUser bypass", desc)
+            self.assertEqual(len(hints), 3)
+            verified = agy_patcher.verify_agy_gate_hints(str(bin_path), hints)
+            self.assertIsNotNone(verified)
+            self.assertEqual(verified[0], "patched")
+
+            # Also confirm fresh all-unpatched binary patches all 3 gates in one pass
+            fresh_path = Path(tmp) / ("agy_fresh.exe" if os.name == "nt" else "agy_fresh")
+            fresh_path.write_bytes(b"\x90" * 64 + cli_unpatched + b"\x90" * 64 + mgr_unpatched + b"\x90" * 64 + onb_unpatched + b"\x90" * 64)
+            res2 = engine._patch_agy_core(str(fresh_path), force=False, auto_close=False, copy_user_bin=False)
+            self.assertTrue(res2["ok"])
+            self.assertEqual(len(res2["details"]), 3)
+            self.assertEqual(agy_patcher.get_status(str(fresh_path))[0], "patched")
+
+    def test_ide_v28_companions_staged_update_and_restore(self):
+        cli_unp = b"\x48\x85\xc0\x0f\x84\x11\x22\x33\x44\x80\x78\x08\x00\x0f\x85\x55\x66\x77\x88"
+        mgr_unp = b"\x80\x78\x08\x00\x74\x12\x48\x8b\x44\x24\x18\x48\x89\x44\x60"
+        onb_unp = b"\xbe\x09\x00\x00\x00\x45\x31\xc0\x45\x31\xc9\xe8\x11\x22\x33\x44\x48\x85\xdb\x75\x10\x48\x8b\x44\x24\x20"
+        ext_js_sample = (
+            'async function td(a){let m=a.outputChannel,Yc="1.12.0";'
+            'm.appendLine(`[INSTALL] Initializing update check. Platform: ${process.platform}-${process.arch}, Extension Version: ${Yc}`);'
+            'return ta;}'
+        )
+        main_js_unp = "function f(){if(this._cloudCodeMainService.resetIsTierGCPTos(),this._productService.isGoogleInternal){return 1;}}"
+        main_js_patched = "function f(){if(this._cloudCodeMainService.resetIsTierGCPTos(),true){return 1;}}"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Antigravity IDE"
+            app_dir = root / "resources" / "app"
+            staged_app = root / "_" / "resources" / "app"
+            (app_dir / "out").mkdir(parents=True)
+            (app_dir / "extensions" / "agy" / "vscode").mkdir(parents=True)
+            (staged_app / "out").mkdir(parents=True)
+            (staged_app / "extensions" / "agy" / "vscode").mkdir(parents=True)
+
+            main_js = app_dir / "out" / "main.js"
+            # Simulate main.js already patched, while extensions/agy, staged v2.9.0 and agy.exe are unpatched
+            main_js.write_text(main_js_patched, encoding="utf-8")
+            (app_dir / "out" / "main.js.bak").write_text(main_js_unp, encoding="utf-8")
+            (app_dir / "product.json").write_text('{"ideVersion":"2.8.0"}', encoding="utf-8")
+            builtin_ext = app_dir / "extensions" / "agy" / "vscode" / "extension.js"
+            builtin_ext.write_text(ext_js_sample, encoding="utf-8")
+
+            staged_main = staged_app / "out" / "main.js"
+            staged_main.write_text(main_js_unp, encoding="utf-8")
+            staged_ext = staged_app / "extensions" / "agy" / "vscode" / "extension.js"
+            staged_ext.write_text(ext_js_sample, encoding="utf-8")
+
+            gemini_agy = Path(tmp) / ("agy.exe" if os.name == "nt" else "agy")
+            gemini_agy.write_bytes(b"\x90" * 32 + cli_unp + b"\x90" * 32 + mgr_unp + b"\x90" * 32 + onb_unp + b"\x90" * 32)
+
+            comp = ide_discovery.find_ide_companion_files(str(main_js))
+            self.assertEqual(comp["builtin_agy_js"], str(builtin_ext))
+            self.assertEqual(comp["staged_main_js"], str(staged_main))
+            self.assertEqual(comp["staged_agy_js"], str(staged_ext))
+            self.assertEqual(ide_discovery._read_product_ide_version(str(main_js)), "2.8.0")
+
+            with (
+                mock.patch.object(engine, "find_gemini_antigravity_binary", return_value=str(gemini_agy)),
+                mock.patch.object(engine, "_ide_cache_dirs", return_value=[]),
+                mock.patch.object(engine, "get_protected_targets", return_value=[]),
+            ):
+                res = engine._patch_ide_core(str(main_js), force=False, auto_close=False)
+                self.assertTrue(res["ok"])
+                self.assertTrue(res["changed"])
+                self.assertEqual(res["status"], "patched")
+                self.assertTrue(vs_patcher.is_already_patched(builtin_ext.read_text(encoding="utf-8")))
+                self.assertTrue(ide_patcher.is_already_patched(staged_main.read_text(encoding="utf-8")))
+                self.assertTrue(vs_patcher.is_already_patched(staged_ext.read_text(encoding="utf-8")))
+                self.assertEqual(agy_patcher.get_status(str(gemini_agy))[0], "patched")
+
+                rest_msgs = engine._restore_ide_companions(str(main_js))
+                self.assertTrue(len(rest_msgs) >= 3)
+                self.assertFalse(vs_patcher.is_already_patched(builtin_ext.read_text(encoding="utf-8")))
+                self.assertFalse(ide_patcher.is_already_patched(staged_main.read_text(encoding="utf-8")))
+                self.assertEqual(agy_patcher.get_status(str(gemini_agy))[0], "unpatched")
+
+            # Also confirm IDE patches cleanly WITHOUT ~/.gemini/bin/agy on disk (no unsolicited download)
+            with (
+                mock.patch.object(engine, "find_gemini_antigravity_binary", return_value=""),
+                mock.patch.object(engine, "_ide_cache_dirs", return_value=[]),
+            ):
+                res_no_agy = engine._patch_ide_core(str(main_js), force=False, auto_close=False)
+                self.assertTrue(res_no_agy["ok"])
+                self.assertEqual(res_no_agy["status"], "patched")
+
+            # And standalone Antigravity CLI discovery must NEVER report ~/.gemini/bin/agy
+            from patcher.agy import discovery as agy_disc
+            with tempfile.TemporaryDirectory() as fake_home:
+                gem_bin = Path(fake_home) / ".gemini" / "bin"
+                gem_bin.mkdir(parents=True)
+                (gem_bin / ("agy.exe" if os.name == "nt" else "agy")).write_bytes(b"stub")
+                with (
+                    mock.patch.object(agy_disc, "_user_home", return_value=fake_home),
+                    mock.patch.object(agy_disc.shutil, "which", return_value=None),
+                    mock.patch.object(agy_disc, "_win_candidate_dirs", return_value=[]),
+                    mock.patch.object(agy_disc, "_posix_candidate_dirs", return_value=[]),
+                ):
+                    self.assertEqual(agy_disc.find_agy_binary(), "")
+
+    def test_remote_ssh_server_extension_discovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            srv_ext = home / ".antigravity-ide-server" / "bin" / "2.8.0-abc123" / "extensions" / "agy" / "vscode" / "extension.js"
+            srv_ext.parent.mkdir(parents=True)
+            srv_ext.write_text("console.log('remote');", encoding="utf-8")
+
+            with (
+                mock.patch.object(vs_discovery, "_user_home", return_value=str(home)),
+                mock.patch.object(vs_discovery, "_extension_roots", return_value=[]),
+            ):
+                found_all = vs_discovery.find_all_extension_js()
+                self.assertEqual(found_all, [str(srv_ext)])
+                self.assertEqual(vs_discovery.find_extension_js(), str(srv_ext))
+
+    def test_diagnostics_skips_empty_ide_session_ignores_exit0_and_detects_ssh_remote(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ide_logs = root / "ide" / "logs"
+            real_sess = ide_logs / "20261204T213746"
+            empty_sess = ide_logs / "20261204T213848"
+            (real_sess / "window1" / "exthost").mkdir(parents=True)
+            empty_sess.mkdir(parents=True)
+
+            (real_sess / "auth.log").write_text(
+                "2026-12-04 21:37:46.994 [info] [Auth] Auth state changed to: validatingLogin\n"
+                "2026-12-04 21:37:50.503 [info] [Auth] Auth state changed to: signedIn\n",
+                encoding="utf-8",
+            )
+            (real_sess / "main.log").write_text(
+                "2026-12-04 21:37:46.971 [info] [BrowserOnboardingClientServer] Browser onboarding server started on http://localhost:59049\n"
+                "2026-12-04 21:37:53.439 [info] Extension host with pid 21028 exited with code: 0, signal: unknown.\n"
+                "2026-12-04 21:39:42.699 [info] update#setState ready\n",
+                encoding="utf-8",
+            )
+            (real_sess / "window1" / "renderer.log").write_text(
+                "2026-12-04 21:38:17.220 [error] at /root/.antigravity-ide-server/bin/2.8.0-abc/extensions/agy/vscode/extension.js:1:1\n",
+                encoding="utf-8",
+            )
+            (real_sess / "window1" / "exthost" / "exthost.log").write_text(
+                "2026-12-04 21:37:54.576 [info] [resolveAuthority(ssh-remote,1)][0ms] activating resolver\n",
+                encoding="utf-8",
+            )
+
+            roots = {"ag2": str(root / "ag2"), "ide": str(root / "ide"), "gemini": str(root / "gemini")}
+            sources = diagnostics.discover_antigravity_log_sources(roots=roots)
+            self.assertEqual(Path(sources["ide_session_dir"]).name, "20261204T213746")
+            self.assertTrue(sources["ide_renderer"].endswith("renderer.log"))
+            self.assertTrue(sources["ide_exthost"].endswith("exthost.log"))
+
+            # Benign exit code 0 must not trigger error; non-zero exit code must
+            self.assertIsNone(
+                diagnostics.classify_live_log_line(
+                    "IDE/main",
+                    "2026-12-04 21:37:35.064 [info] Extension host with pid 23488 exited with code: 0, signal: unknown.",
+                )
+            )
+            nonzero = diagnostics.classify_live_log_line(
+                "AG2",
+                "[2026-12-04 21:37:35.064] [info] Language server crashed: exited with code 1",
+            )
+            self.assertIsNotNone(nonzero)
+            self.assertEqual(nonzero["kind"], "error")
+
+            fake_targets = [
+                {"id": "ide", "name": "Antigravity IDE", "found": True, "status": "patched", "version": "2.8.0", "size_human": "12 MB", "has_backup": True, "path": "main.js"},
+            ]
+            with (
+                mock.patch.object(diagnostics, "get_autostart_status", return_value={"enabled": True, "method": "test"}),
+                mock.patch.object(diagnostics, "get_protected_targets", return_value=["ide"]),
+                mock.patch.object(diagnostics, "_list_running_antigravity_processes", return_value={}),
+                mock.patch.object(diagnostics, "read_guard_logs", return_value=[]),
+                mock.patch.object(diagnostics, "read_session_trace", return_value=[]),
+            ):
+                analysis = diagnostics.analyze_antigravity_launch(roots=roots, targets=fake_targets, check_network=False)
+
+            codes = [p["code"] for p in analysis["problems"]]
+            self.assertIn("IDE_SSH_REMOTE_SESSION", codes)
+            stage_ids = [s["id"] for s in analysis["ide_stages"]]
+            self.assertIn("ide_ssh_remote", stage_ids)
+            self.assertIn("ide_updater", stage_ids)
+
+    def test_locksafe_copy_sync_and_guard_downgrade_protection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "DePatch_Windows_x64 (1).exe"
+            dst = root / "DePatch_Windows_x64.exe"
+            src.write_bytes(b"NEW_VERSION_PAYLOAD")
+            dst.write_bytes(b"OLD_VERSION")
+
+            # Normal lock-safe replace works cleanly
+            self.assertTrue(update_utils._replace_windows_file_locksafe(str(src), str(dst)))
+            self.assertEqual(dst.read_bytes(), b"NEW_VERSION_PAYLOAD")
+
+            # Simulated WinError 32 on os.replace triggers rename-aside fallback
+            dst.write_bytes(b"LOCKED_OLD")
+            real_replace = os.replace
+            calls = {"n": 0}
+
+            def _flaky_replace(a, b):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise PermissionError("locked by running --guard")
+                return real_replace(a, b)
+
+            with mock.patch.object(update_utils.os, "replace", side_effect=_flaky_replace):
+                self.assertTrue(update_utils._replace_windows_file_locksafe(str(src), str(dst)))
+            self.assertEqual(dst.read_bytes(), b"NEW_VERSION_PAYLOAD")
+            self.assertEqual(calls["n"], 2)
+
+            # _known_windows_install_copies finds canonical DePatch_Windows_x64.exe even if run as "(1).exe"
+            if os.name == "nt":
+                with mock.patch.object(update_utils, "_known_windows_install_dirs", return_value=[str(root)]):
+                    copies = update_utils._known_windows_install_copies("DePatch_Windows_x64 (1).exe", exclude_path=str(src))
+                    self.assertIn(str(dst), copies)
+
+        # Older binary must never downgrade a newer installed Update Guard
+        with (
+            mock.patch.object(guard, "load_config", return_value={"guard_opt_out": False, "guard_version": "9.9.9"}),
+            mock.patch.object(guard, "ensure_protected_targets_initialized", return_value=[]),
+            mock.patch.object(guard, "get_autostart_status", return_value={"enabled": True, "method": "test"}),
+            mock.patch.object(guard, "install_autostart") as mock_inst,
+        ):
+            res = guard.ensure_guard_enabled_by_default()
+            self.assertFalse(res["auto_installed"])
+            mock_inst.assert_not_called()
+
+    def test_remote_ssh_wsl_bootstrap_patch_and_restore(self):
+        sample_ssh = (
+            'const s = `\\n# Server installation script\\n'
+            'if [[ ! -f $SERVER_SCRIPT ]]; then\\n\\techo install\\n'
+            'else\\n\\techo "Server script already installed in $SERVER_SCRIPT"\\nfi\\n\\n'
+            '# Try to find if server is already running\\n'
+            'echo done\\n`;'
+        )
+        self.assertTrue(vs_patcher.can_patch_remote_bootstrap_js(sample_ssh))
+        self.assertFalse(vs_patcher.is_remote_bootstrap_patched(sample_ssh))
+
+        patched, st = vs_patcher.patch_remote_bootstrap_js(sample_ssh)
+        self.assertEqual(st, "applied")
+        self.assertTrue(vs_patcher.is_remote_bootstrap_patched(patched))
+        self.assertIn("# DEPATCH_REMOTE_V3", patched)
+        self.assertIn("# END_DEPATCH_REMOTE_V3", patched)
+
+        # Idempotent repeat
+        patched2, st2 = vs_patcher.patch_remote_bootstrap_js(patched)
+        self.assertEqual(st2, "already")
+        self.assertEqual(patched2, patched)
+
+        # Companion discovery includes SSH & WSL remote extensions and restores cleanly
+        main_unp = "function f(){if(this._cloudCodeMainService.resetIsTierGCPTos(),this._productService.isGoogleInternal){return 1;}}"
+        ext_sample = (
+            'async function td(a){let m=a.outputChannel;'
+            'm.appendLine(`[INSTALL] Initializing update check.`);return a;}'
+            'class Srv{async spawnAndWaitForPort(a){return a.binaryPath;}}'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp) / "Antigravity IDE" / "resources" / "app"
+            (app_dir / "out").mkdir(parents=True)
+            (app_dir / "extensions" / "agy" / "vscode").mkdir(parents=True)
+            (app_dir / "extensions" / "antigravity-remote-openssh" / "dist").mkdir(parents=True)
+            (app_dir / "extensions" / "antigravity-remote-wsl" / "dist").mkdir(parents=True)
+
+            main_js = app_dir / "out" / "main.js"
+            agy_js = app_dir / "extensions" / "agy" / "vscode" / "extension.js"
+            ssh_js = app_dir / "extensions" / "antigravity-remote-openssh" / "dist" / "extension.js"
+            wsl_js = app_dir / "extensions" / "antigravity-remote-wsl" / "dist" / "extension.js"
+            main_js.write_text(main_unp, encoding="utf-8")
+            agy_js.write_text(ext_sample, encoding="utf-8")
+            ssh_js.write_text(sample_ssh, encoding="utf-8")
+            wsl_js.write_text(sample_ssh, encoding="utf-8")
+
+            comp = ide_discovery.find_ide_companion_files(str(main_js))
+            self.assertEqual(comp["builtin_openssh_js"], str(ssh_js))
+            self.assertEqual(comp["builtin_wsl_js"], str(wsl_js))
+
+            with (
+                mock.patch.object(engine, "find_gemini_antigravity_binary", return_value=""),
+                mock.patch.object(engine, "_ide_cache_dirs", return_value=[]),
+                mock.patch.object(engine, "get_protected_targets", return_value=[]),
+            ):
+                res = engine._patch_ide_core(str(main_js), force=False, auto_close=False)
+                self.assertTrue(res["ok"])
+                self.assertIn("SSH/WSL Remote", res["message"])
+                self.assertTrue(vs_patcher.is_remote_bootstrap_patched(ssh_js.read_text(encoding="utf-8")))
+                self.assertTrue(vs_patcher.is_remote_bootstrap_patched(wsl_js.read_text(encoding="utf-8")))
+
+                engine._restore_ide_companions(str(main_js))
+                self.assertEqual(ssh_js.read_text(encoding="utf-8"), sample_ssh)
+                self.assertEqual(wsl_js.read_text(encoding="utf-8"), sample_ssh)
+
+    def test_node_agy_patcher_and_remote_payload_execution(self):
+        import struct
+        import shutil
+        import subprocess
+
+        # Find Node runtime (node on PATH, or Antigravity IDE Electron with ELECTRON_RUN_AS_NODE=1)
+        node_cmd = None
+        node_env = dict(os.environ)
+        node_exe = shutil.which("node")
+        if node_exe:
+            node_cmd = [node_exe]
+        elif os.name == "nt":
+            ag_ide_exe = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Antigravity IDE" / "Antigravity IDE.exe"
+            if ag_ide_exe.is_file():
+                node_cmd = [str(ag_ide_exe)]
+                node_env["ELECTRON_RUN_AS_NODE"] = "1"
+        if not node_cmd:
+            self.skipTest("Node.js runtime not available in test environment")
+
+        cli_x64 = b"\x48\x85\xc0\x0f\x84\x11\x22\x33\x44\x80\x78\x08\x00\x0f\x85\x55\x66\x77\x88"
+        mgr_x64 = b"\x80\x78\x08\x00\x74\x12\x48\x8b\x44\x24\x18\x48\x89\x44\x60"
+        onb_x64 = b"\xbe\x09\x00\x00\x00\x45\x31\xc0\x45\x31\xc9\xe8\x11\x22\x33\x44\x48\x85\xdb\x75\x10\x48\x8b\x44\x24"
+        cli_a64_w4 = b"\x20\x01\x00\xb4\x04\x20\x40\x39\x44\x01\x00\x37\x04\x94\x44\xa9"
+        mgr_a64 = b"\x03\x20\x40\x39\x43\x01\x00\x36\x1f\x20\x03\xd5\x03\x10\x06\xa9"
+
+        def _make_pe_x64():
+            buf = bytearray(1056768)  # > 1 MB
+            buf[0:2] = b"MZ"
+            struct.pack_into("<I", buf, 0x3C, 0x80)
+            struct.pack_into("<4sHHIIIHH", buf, 0x80, b"PE\x00\x00", 0x8664, 2, 0, 0, 0, 0, 0)
+            sec = 0x80 + 24
+            struct.pack_into("<8sIIIIIIHHI", buf, sec, b".text\x00\x00\x00", 0x1000, 0x1000, 0x1000, 0x200, 0, 0, 0, 0, 0x60000020)
+            struct.pack_into("<8sIIIIIIHHI", buf, sec + 40, b".rdata\x00\x00", 0x1000, 0x2000, 0x1000, 0x1200, 0, 0, 0, 0, 0x40000040)
+            buf[0x240 : 0x240 + len(cli_x64)] = cli_x64
+            buf[0x300 : 0x300 + len(mgr_x64)] = mgr_x64
+            buf[0x380 : 0x380 + len(onb_x64)] = onb_x64
+            # Duplicate inside non-exec .rdata must be ignored by Node PE parser just like Python!
+            buf[0x1300 : 0x1300 + len(mgr_x64)] = mgr_x64
+            return bytes(buf)
+
+        def _make_elf_x64():
+            buf = bytearray(1056768)
+            buf[0:4] = b"\x7fELF"
+            buf[4] = 2  # ELF64
+            buf[5] = 1  # LE
+            struct.pack_into("<H", buf, 18, 62)  # EM_X86_64
+            struct.pack_into("<Q", buf, 32, 64)  # e_phoff
+            struct.pack_into("<H", buf, 54, 56)  # e_phentsize
+            struct.pack_into("<H", buf, 56, 1)   # e_phnum
+            # PT_LOAD (1), PF_X|PF_R (5), p_offset=0x200, p_filesz=0x1000
+            struct.pack_into("<IIQQQQQQ", buf, 64, 1, 5, 0x200, 0x400200, 0x400200, 0x1000, 0x1000, 0x1000)
+            buf[0x260 : 0x260 + len(cli_x64)] = cli_x64
+            buf[0x320 : 0x320 + len(mgr_x64)] = mgr_x64
+            buf[0x3a0 : 0x3a0 + len(onb_x64)] = onb_x64
+            return bytes(buf)
+
+        def _make_macho_arm64():
+            buf = bytearray(1056768)
+            # MH_MAGIC_64=0xfeedfacf, CPU_TYPE_ARM64=0x0100000c, ncmds=1, sizeofcmds=152
+            struct.pack_into("<IIIIIIII", buf, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 1, 152, 0, 0)
+            # LC_SEGMENT_64 (0x19), cmdsize=72+80=152, nsects=1
+            struct.pack_into("<II16sQQQQIIII", buf, 32, 0x19, 152, b"__TEXT".ljust(16, b"\x00"), 0, 0x2000, 0, 0x2000, 5, 5, 1, 0)
+            # section_64: __text at offset 0x200, size 0x1000, S_ATTR_PURE_INSTRUCTIONS (0x80000000)
+            struct.pack_into("<16s16sQQIIIIIIII", buf, 32 + 72, b"__text".ljust(16, b"\x00"), b"__TEXT".ljust(16, b"\x00"), 0, 0x1000, 0x200, 2, 0, 0, 0x80000000, 0, 0, 0)
+            buf[0x280 : 0x280 + len(cli_a64_w4)] = cli_a64_w4
+            buf[0x340 : 0x340 + len(mgr_a64)] = mgr_a64
+            return bytes(buf)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            srv = Path(tmp) / "srv"
+            (home / ".gemini" / "bin").mkdir(parents=True)
+            (srv / "extensions" / "agy" / "vscode").mkdir(parents=True)
+
+            pe_p = Path(tmp) / "agy_pe.exe"
+            elf_p = home / ".gemini" / "bin" / "agy"
+            mac_p = Path(tmp) / "agy_mac"
+            pe_p.write_bytes(_make_pe_x64())
+            elf_p.write_bytes(_make_elf_x64())
+            mac_p.write_bytes(_make_macho_arm64())
+
+            ext_p = srv / "extensions" / "agy" / "vscode" / "extension.js"
+            orig_ext = (
+                'async function td(a){let m=a.outputChannel;'
+                'm.appendLine(`[INSTALL] Initializing update check.`);return a;}'
+                'class Srv{async spawnAndWaitForPort(a){return a.binaryPath;}}'
+            )
+            ext_p.write_text(orig_ext, encoding="utf-8")
+
+            env_run = dict(node_env)
+            env_run["USERPROFILE"] = str(home)
+            env_run["HOME"] = str(home)
+
+            # 1. Verify __depatchEnsureAgy on PE x64 + Mach-O ARM64 + cache hit on repeat
+            runner_js = (
+                vs_patcher._build_node_agy_patcher_js()
+                + "\nconst r1=globalThis.__depatchEnsureAgy(process.argv[1],null);"
+                + "\nconst r2=globalThis.__depatchEnsureAgy(process.argv[1],null);"
+                + "\nconst r3=globalThis.__depatchEnsureAgy(process.argv[2],null);"
+                + "\nconsole.log(JSON.stringify({r1,r2,r3}));\n"
+            )
+            p_res = subprocess.run(
+                node_cmd + ["-e", runner_js, str(pe_p), str(mac_p)],
+                capture_output=True,
+                text=True,
+                env=env_run,
+                timeout=20,
+            )
+            self.assertEqual(p_res.returncode, 0, msg=p_res.stderr)
+            import json as _json
+            out_lines = [ln for ln in p_res.stdout.splitlines() if ln.strip().startswith("{")]
+            self.assertTrue(out_lines, msg=p_res.stdout)
+            parsed = _json.loads(out_lines[-1])
+            self.assertTrue(parsed["r1"]["ok"] and parsed["r1"]["changed"])
+            self.assertEqual(parsed["r1"]["gates"], 3)
+            self.assertTrue(parsed["r2"]["ok"] and not parsed["r2"]["changed"] and parsed["r2"].get("cached"))
+            self.assertTrue(parsed["r3"]["ok"] and parsed["r3"]["changed"])
+            self.assertEqual(parsed["r3"]["gates"], 2)
+
+            # Verify Python's resolve_agy_gates agrees 100% that both PE x64 and Mach-O ARM64 are patched!
+            self.assertEqual(agy_patcher.get_status(str(pe_p))[0], "patched")
+            self.assertEqual(agy_patcher.get_status(str(mac_p))[0], "patched")
+
+            # 2. Verify remote bootstrap zlib+Base64 payload patches $SERVER_DIR/extensions/agy + ~/.gemini/bin/agy (exit 10 -> exit 0)
+            b64_str = vs_patcher._current_remote_bootstrap_b64()
+            eval_code = f'eval(require("zlib").inflateSync(Buffer.from("{b64_str}","base64")).toString("utf8"))'
+
+            r_first = subprocess.run(
+                node_cmd + ["-e", eval_code, str(srv)],
+                capture_output=True,
+                text=True,
+                env=env_run,
+                timeout=20,
+            )
+            self.assertEqual(r_first.returncode, 10, msg=r_first.stdout + r_first.stderr)
+            self.assertIn("[DePatch] Remote server patched:", r_first.stdout)
+            self.assertTrue(vs_patcher.is_already_patched(ext_p.read_text(encoding="utf-8")))
+            self.assertEqual(agy_patcher.get_status(str(elf_p))[0], "patched")
+            self.assertEqual((srv / "extensions" / "agy" / "vscode" / "extension.js.vscodebak").read_text(encoding="utf-8"), orig_ext)
+
+            r_second = subprocess.run(
+                node_cmd + ["-e", eval_code, str(srv)],
+                capture_output=True,
+                text=True,
+                env=env_run,
+                timeout=20,
+            )
+            self.assertEqual(r_second.returncode, 0, msg=r_second.stdout + r_second.stderr)
+            self.assertIn("[DePatch] Remote server already patched.", r_second.stdout)
+
+    def test_diagnostics_filters_telemetry_eof_slices_ls_and_tracks_patched_ssh(self):
+        # 1. Benign telemetry / listExperiments / cascadeNuxes EOF must NOT fail ag2_cloudcode
+        ls_lines = [
+            "I1204 22:00:00.000 1 main.go:1] Starting language server process with pid 1000",
+            'E1204 22:00:05.000 1 a.go:1] Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF',
+            "I1204 22:32:49.000 1 main.go:1] Starting language server process with pid 7868",
+            "I1204 22:33:06.000 1 a.go:1] POST https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+            "I1204 22:33:08.000 1 a.go:1] POST https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
+            'W1204 22:41:50.000 1 a.go:1] AICode request for fetch_config failed (Get "https://aicode.googleapis.com/v1alpha:fetchConfig": context deadline exceeded); falling back to CCPA',
+            'E1204 22:41:52.000 1 a.go:1] Post "https://play.googleapis.com/log": unexpected EOF',
+            'E1204 22:41:54.000 1 a.go:1] Failed to poll ListExperiments: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:listExperiments": EOF',
+            'E1204 22:41:55.000 1 a.go:1] /exa.language_server_pb.LanguageServerService/GetCascadeNuxes (unknown): Get "https://daily-cloudcode-pa.googleapis.com/v1internal/cascadeNuxes?page_size=1000": EOF',
+            "I1204 22:43:41.000 1 a.go:1] POST https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent",
+        ]
+        sliced = diagnostics._slice_last_ls_session(ls_lines)
+        self.assertEqual(len(sliced), 8)  # old PID 1000 lines sliced away
+        stages, errs, _ = diagnostics._parse_ag2_stages([], sliced)
+        by_id = {s["id"]: s for s in stages}
+        self.assertEqual(by_id["ag2_cloudcode"]["status"], "ok")
+        self.assertEqual(by_id["ag2_chat_ready"]["status"], "ok")
+        self.assertEqual(errs, [])
+
+        # 2. Honest IDE/auth labels & suppressed redundant `success`
+        self.assertIsNone(
+            diagnostics.classify_live_log_line("IDE/auth", "2026-12-04 22:46:24.674 [info] [Auth] Auth state changed to: success")
+        )
+        ev_signed = diagnostics.classify_live_log_line(
+            "IDE/auth", "2026-12-04 22:46:24.674 [info] [Auth] Auth state changed to: signedIn"
+        )
+        self.assertIsNotNone(ev_signed)
+        self.assertIn("оболочки IDE", ev_signed["title"])
+
+        # 3. IDE/SSH patched marker turns ide_ssh_remote stage green (no IDE_SSH_REMOTE_SESSION warn!)
+        ev_ssh_ok = diagnostics.classify_live_log_line(
+            "IDE/SSH", "2026-12-04 22:55:00.000 [info] [Trace] [DePatch] Remote server patched: extensions/agy + ~/.gemini/bin/agy"
+        )
+        self.assertEqual(ev_ssh_ok["kind"], "stage")
+        self.assertIn("SSH", ev_ssh_ok["title"])
+
+        # Benign noise on IDE/agent and IDE/SSH must be ignored
+        self.assertIsNone(
+            diagnostics.classify_live_log_line("IDE/agent", "2026-12-04 22:46:24.583 [error] [vscode.git]: property `title` is mandatory")
+        )
+        self.assertIsNone(
+            diagnostics.classify_live_log_line("IDE/SSH", "2026-12-04 22:46:21.743 [info] [stderr] OpenSSH_for_Windows_9.5p2, LibreSSL 3.8.2")
+        )
+
+        ide_stages, _ = diagnostics._parse_ide_stages(
+            [],
+            [
+                "2026-12-04 23:16:22 [error] Failed to make POST request: https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist failed, reason: Client network socket disconnected",
+                "2026-12-04 23:16:24 [error] Failed to fetch NUXes: https://daily-cloudcode-pa.googleapis.com/v1internal/cascadeNuxes failed, reason: Client network socket disconnected",
+                "2026-12-04 23:21:19 [info] [CloudCode] POST v1internal:loadCodeAssist traceId: aaa",
+                "2026-12-04 23:21:20 [info] [CloudCode] POST v1internal:fetchAvailableModels traceId: bbb",
+            ],
+            [],
+            [],
+            exthost_lines=["2026-12-04 22:55:00 [info] [resolveAuthority(ssh-remote,1)] activating"],
+            ssh_lines=["2026-12-04 22:55:01 [info] [DePatch] Remote server already patched."],
+        )
+        cc_stage = next(s for s in ide_stages if s["id"] == "ide_cloudcode")
+        self.assertEqual(cc_stage["status"], "ok")
+        ssh_stage = next(s for s in ide_stages if s["id"] == "ide_ssh_remote")
+        self.assertEqual(ssh_stage["status"], "ok")
+        probs = diagnostics.classify_problems([], {"ok": True}, [], ide_stages, [])
+        self.assertNotIn("IDE_SSH_REMOTE_SESSION", [p["code"] for p in probs])
+        self.assertNotIn("STAGE_FAILED_IDE_CLOUDCODE", [p["code"] for p in probs])
+
+        # 4. Forwarded [HUB STDERR] error from remote agy --hub is captured by both live monitor and diagnostic report
+        ev_hub_geo = diagnostics.classify_live_log_line(
+            "IDE/agent",
+            "2026-12-04 23:51:10.000 [error] [Extension Host] [HUB STDERR] E1204 23:51:10.000 1 a.go:1] HTTP 403 PERMISSION_DENIED: User location is not supported",
+        )
+        self.assertIsNotNone(ev_hub_geo)
+        self.assertEqual(ev_hub_geo["kind"], "error")
+        self.assertIn("IP/регион", ev_hub_geo["title"])
+
+        ide_stages_err, ide_errs = diagnostics._parse_ide_stages(
+            [],
+            [],
+            [],
+            [],
+            renderer_lines=[
+                "2026-12-04 23:51:10.000 [error] [Extension Host] [HUB STDERR] E1204 23:51:10.000 1 a.go:1] HTTP 403 PERMISSION_DENIED: User location is not supported"
+            ],
+            exthost_lines=["2026-12-04 23:50:13 [info] [resolveAuthority(ssh-remote,1)] activating"],
+            ssh_lines=["2026-12-04 23:50:20 [info] [DePatch] Remote server patched: extensions/agy + ~/.gemini/bin/agy"],
+        )
+        self.assertTrue(any("[IDE agy --hub]" in e for e in ide_errs))
+        probs_err = diagnostics.classify_problems([], {"ok": True}, [], ide_stages_err, ide_errs)
+        self.assertIn("SSH_REMOTE_AGENT_API_ERROR", [p["code"] for p in probs_err])
+
+        # 5. V3 + V3_LOG hook and stale V2+V3 collision detection
+        sample_with_log = (
+            'async function td(a){let m=a.outputChannel;'
+            'm.appendLine(`[INSTALL] Initializing update check.`);return a;}'
+            'class Srv{attach(a){console.log(`[HUB STDERR] ${c}`)}async spawnAndWaitForPort(a){return a.binaryPath;}}'
+        )
+        out_v3, s1_v3 = vs_patcher._apply_part1(sample_with_log)
+        self.assertEqual(s1_v3, "applied")
+        self.assertIn(vs_patcher.V3_LOG_MARKER, out_v3)
+        self.assertTrue(vs_patcher.is_already_patched(out_v3))
+        # Collision with legacy V2 marker forces clean re-patch
+        self.assertFalse(vs_patcher.is_already_patched(out_v3 + vs_patcher.LEGACY_V2_MARKER))
+
+        # 6. Same-version rebuild forces Update Guard upgrade via guard_exe_sig mismatch
+        with (
+            mock.patch.object(guard.sys, "frozen", True, create=True),
+            mock.patch.object(guard, "load_config", return_value={"guard_version": guard.VERSION, "guard_exe_sig": "111:222"}),
+            mock.patch.object(guard, "_current_exe_signature", return_value="111:333"),
+            mock.patch.object(guard, "_windows_startup_vbs", return_value=""),
+            mock.patch.object(guard, "_get_windows_task_command", return_value=""),
+            mock.patch.object(guard, "_get_windows_run_entry", return_value=""),
+        ):
+            self.assertTrue(guard._needs_autostart_upgrade({"enabled": True}))
+
+        # 7. File-IPC stop signal stops run_guard_loop cleanly without powershell/taskkill
+        with tempfile.TemporaryDirectory() as tmp:
+            stop_file = Path(tmp) / "guard.stop"
+            with (
+                mock.patch.object(guard, "get_state_dir", return_value=tmp),
+                mock.patch.object(guard, "get_protected_targets", return_value=["manager"]),
+                mock.patch.object(guard, "resolve_watch_paths", return_value=[]),
+                mock.patch.object(guard, "run_guard_once", return_value={"ok": True}),
+                mock.patch.object(guard, "append_guard_log"),
+                mock.patch.object(guard, "_write_guard_pid"),
+                mock.patch.object(guard, "_clear_guard_pid"),
+                mock.patch.object(guard.time, "sleep", side_effect=lambda _s: guard._write_guard_stop_signal()),
+            ):
+                guard.run_guard_loop(interval=10, max_iterations=5)
+                self.assertTrue(stop_file.is_file())
+                self.assertTrue(guard._is_stop_requested(0.0))
+
+        # 8. Windows single-install directory never includes Desktop or Downloads
+        if os.name == "nt":
+            with tempfile.TemporaryDirectory() as tmp:
+                local_depatch = Path(tmp) / "DePatch"
+                local_depatch.mkdir()
+                with mock.patch.dict(os.environ, {"LOCALAPPDATA": tmp}):
+                    dirs = update_utils._known_windows_install_dirs()
+                    self.assertEqual(dirs, [str(local_depatch.resolve())])
+
+    def test_ssh_relay_injection_v3_rev4_hub_logs_and_geo_check(self):
+        import json
+        import shutil
+        import subprocess
+
+        # 1. openssh bootstrap injection adds # DEPATCH_REMOTE_V3 + SSH_RELAY + SSH_STDIN and strips cleanly byte-for-byte
+        sample_openssh = (
+            'async function connect(){'
+            'const M=`\\nelse\\n\\techo "Server script already installed in $SERVER_SCRIPT"\\nfi\\n\\n'
+            '# Try to find if server is already running\\n`;'
+            'const $=["-v","-T"];'
+            'this.opensshProcess.stdin.write(M);'
+            '}'
+        )
+        patched_ssh, st = vs_patcher.patch_remote_bootstrap_js(sample_openssh)
+        self.assertEqual(st, "applied")
+        self.assertIn(vs_patcher.REMOTE_V3_MARKER, patched_ssh)
+        self.assertIn(vs_patcher.SSH_RELAY_MARKER, patched_ssh)
+        self.assertIn(vs_patcher.SSH_STDIN_MARKER, patched_ssh)
+        self.assertTrue(vs_patcher.is_remote_bootstrap_patched(patched_ssh))
+        self.assertEqual(vs_patcher.patch_remote_bootstrap_js(patched_ssh)[1], "already")
+        self.assertEqual(vs_patcher.strip_remote_bootstrap_markers(patched_ssh), sample_openssh)
+        self.assertLess(len(vs_patcher._current_remote_bootstrap_b64()), 16000)
+
+        # 2. V3_LOG hook executed in real Node.js catches ERROR: logging before google.Init: E1205 & streamGenerateContent
+        node_bin = shutil.which("node")
+        if node_bin:
+            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
+                tf.write(patched_ssh)
+                tf_path = tf.name
+            try:
+                chk = subprocess.run([node_bin, "--check", tf_path], capture_output=True, text=True, timeout=10)
+                self.assertEqual(chk.returncode, 0, f"openssh JS syntax error: {chk.stderr}")
+            finally:
+                os.unlink(tf_path)
+
+            log_js = (
+                "const errs=[]; console.log=()=>{}; console.error=s=>errs.push(String(s));\n"
+                "function testLine(c){console.log(`[HUB STDERR] ${c}`)"
+                + vs_patcher._build_v3_log_inject("c")
+                + "}\n"
+                'testLine("ERROR: logging before google.Init: E1205 00:35:00.123 1 a.go:10] failed to generate content: 403 Forbidden, body: User location is not supported");\n'
+                'testLine("ERROR: logging before google.Init: E1205 00:35:01.000 1 t.go:1] play.googleapis.com/log EOF");\n'
+                'testLine("ERROR: logging before google.Init: I1205 00:35:02.000 1 h.go:816] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse");\n'
+                'process.stdout.write(JSON.stringify(errs));\n'
+            )
+            r_node = subprocess.run([node_bin, "-e", log_js], capture_output=True, text=True, timeout=10)
+            self.assertEqual(r_node.returncode, 0, r_node.stderr)
+            emitted = json.loads(r_node.stdout)
+            self.assertTrue(any("[HUB STDERR]" in x and "failed to generate content" in x for x in emitted), emitted)
+            self.assertFalse(any("play.googleapis.com/log" in x for x in emitted), emitted)
+            self.assertTrue(any("[DEPATCH_HUB_STAGE]" in x and "streamGenerateContent" in x for x in emitted), emitted)
+
+        # 3. Diagnostics parse ERROR: logging before google.Init, [DEPATCH_HUB_STAGE], multi-window window2, and geo_blocked
+        sev, ts, src, body = diagnostics.parse_glog_line(
+            "ERROR: logging before google.Init: E1205 00:35:00.123 1 a.go:10] failed to generate content: 403 Forbidden"
+        )
+        self.assertEqual(sev, "E")
+        self.assertEqual(ts, "00:35:00")
+        self.assertIn("failed to generate content", body)
+
+        ev_stage = diagnostics.classify_live_log_line(
+            "IDE/agent",
+            "2026-12-05 01:05:00.000 [error] [Extension Host] [DEPATCH_HUB_STAGE] [DePatch] SSH API tunnel active for remote agy --hub (http://127.0.0.1:44444)",
+        )
+        self.assertIsNotNone(ev_stage)
+        self.assertEqual(ev_stage["kind"], "stage")
+        self.assertIn("SSH VPN-туннель", ev_stage["title"])
+
+        ev_err = diagnostics.classify_live_log_line(
+            "IDE/agent",
+            "2026-12-05 01:05:01.000 [error] [Extension Host] [HUB STDERR] ERROR: logging before google.Init: E1205 01:05:01.000 1 a.go:1] failed to generate content: 403 Forbidden",
+        )
+        self.assertIsNotNone(ev_err)
+        self.assertEqual(ev_err["kind"], "error")
+
+        stages_ok, errs_ok = diagnostics._parse_ide_stages(
+            [],
+            [],
+            [],
+            [],
+            renderer_lines=[
+                "2026-12-05 01:05:00.000 [error] [Extension Host] [DEPATCH_HUB_STAGE] [DePatch] SSH API tunnel active for remote agy --hub (http://127.0.0.1:44444)",
+                "2026-12-05 01:05:05.000 [error] [Extension Host] [DEPATCH_HUB_STAGE] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+            ],
+            ssh_lines=[
+                "2026-12-05 01:04:58 [info] [DePatch] SSH API relay ready: local 127.0.0.1:50001 <- remote 127.0.0.1:43210",
+                "2026-12-05 01:04:59 [info] [DePatch] Remote server patched: extensions/agy",
+            ],
+        )
+        self.assertEqual(errs_ok, [])
+        ssh_st = next(s for s in stages_ok if s["id"] == "ide_ssh_remote")
+        self.assertEqual(ssh_st["status"], "ok")
+        self.assertIn("VPN-туннель", ssh_st["detail"])
+        hub_st = next(s for s in stages_ok if s["id"] == "ide_agent_hub")
+        self.assertEqual(hub_st["status"], "ok")
+
+        # Multi-window discovery picks window2/renderer.log when window1 is empty/older
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sess = root / "ide" / "logs" / "20261205T010500"
+            (sess / "window1").mkdir(parents=True)
+            (sess / "window2").mkdir(parents=True)
+            (sess / "window1" / "renderer.log").write_text("", encoding="utf-8")
+            w2_ren = sess / "window2" / "renderer.log"
+            w2_ren.write_text("2026-12-05 01:05:01 [info] active window2\n", encoding="utf-8")
+            srcs = diagnostics.discover_antigravity_log_sources(
+                roots={"ag2": str(root / "ag2"), "ide": str(root / "ide"), "gemini": str(root / ".gemini" / "antigravity")}
+            )
+            self.assertEqual(Path(srcs["ide_renderer"]).resolve(), w2_ren.resolve())
+
+        # Direct test of _probe_google_api_geo (aistudio.google.com 302 Location) without mocking it away
+        import io
+        import urllib.error
+        import urllib.request
+        from email.message import Message
+
+        def _make_hdrs(loc):
+            m = Message()
+            if loc:
+                m["Location"] = loc
+            return m
+
+        def _fake_opener(loc, code=302, body=b""):
+            class _Op:
+                def open(self, _req, timeout=2.5):
+                    if code in (301, 302, 303, 307, 308):
+                        err = urllib.error.HTTPError(
+                            "https://aistudio.google.com/",
+                            code,
+                            "Found",
+                            _make_hdrs(loc),
+                            None,
+                        )
+                        err.read = lambda _n=-1: body
+                        raise err
+
+                    class _Resp:
+                        headers = _make_hdrs(loc)
+
+                        def read(self, _n=-1):
+                            return body
+
+                        def __enter__(self):
+                            return self
+
+                        def __exit__(self, *a):
+                            return False
+
+                    return _Resp()
+
+            return _Op()
+
+        with mock.patch.object(
+            urllib.request,
+            "build_opener",
+            return_value=_fake_opener("https://notebooklm.google/?location=unsupported"),
+        ):
+            self.assertEqual(engine._probe_google_api_geo(timeout=1.0), "blocked")
+        with mock.patch.object(
+            urllib.request,
+            "build_opener",
+            return_value=_fake_opener("https://notebook.google.com/", code=301),
+        ):
+            self.assertEqual(engine._probe_google_api_geo(timeout=1.0), "ok")
+        with mock.patch.object(
+            urllib.request,
+            "build_opener",
+            return_value=_fake_opener("", code=200, body=b"<html>ambiguous</html>"),
+        ):
+            self.assertEqual(engine._probe_google_api_geo(timeout=1.0), "unknown")
+
+        # Geo-blocked network check produces LOCAL_IP_GEO_BLOCKED problem
+        class _OkSock:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        with (
+            mock.patch.object(engine.socket, "getaddrinfo", return_value=[(0, 0, 0, "", ("172.217.116.4", 443))]),
+            mock.patch.object(engine.socket, "create_connection", return_value=_OkSock()),
+            mock.patch.object(engine, "_inspect_hosts_file_overrides", return_value=[]),
+            mock.patch.object(engine, "_get_system_dns_servers", return_value=["1.1.1.1"]),
+            mock.patch.object(engine, "_probe_google_api_geo", return_value="blocked"),
+        ):
+            net_geo = engine.check_network_diagnostics(timeout=1.0)
+        self.assertFalse(net_geo["ok"])
+        self.assertTrue(net_geo.get("geo_blocked"))
+        probs_geo = diagnostics.classify_problems([], net_geo, [], [], [])
+        self.assertIn("LOCAL_IP_GEO_BLOCKED", [p["code"] for p in probs_geo])
+
+    def test_v3_rev5_smart_ssh_bridge_and_ctx_error_e2e(self):
+        import json
+        import shutil
+        import subprocess
+        import zlib
+        import base64
+
+        sample_ext = (
+            'async function td(a){let m=a.outputChannel;'
+            'm.appendLine(`[INSTALL] Initializing update check.`);return a;}'
+            'class Srv{'
+            'attach(c){console.log(`[HUB STDERR] ${c}`)}'
+            'async spawnAndWaitForPort(a){return a;}'
+            'updateAgentStatusContext(a){return a.conversations;}'
+            '}'
+        )
+        patched_ext, st = vs_patcher._apply_part1(sample_ext)
+        self.assertEqual(st, "applied")
+        self.assertIn(vs_patcher.EXT_REV_MARKER, patched_ext)
+        self.assertIn(vs_patcher.V3_CTX_MARKER, patched_ext)
+        self.assertTrue(vs_patcher.is_already_patched(patched_ext))
+        self.assertEqual(vs_patcher.strip_legacy_depatch_markers(patched_ext), sample_ext)
+
+        # Simulated REV4 file must be detected as outdated and upgraded cleanly without overwriting clean .vscodebak
+        rev4_stale = patched_ext.replace(vs_patcher.EXT_REV_MARKER, "/*DEPATCH_EXT_REV4*/")
+        self.assertFalse(vs_patcher.is_already_patched(rev4_stale))
+        with tempfile.TemporaryDirectory() as tmp:
+            ep = Path(tmp) / "extension.js"
+            bp = Path(tmp) / "extension.js.vscodebak"
+            bp.write_text(sample_ext, encoding="utf-8")
+            ep.write_text(rev4_stale, encoding="utf-8")
+            res_up = engine._patch_extension_js_file(str(ep))
+            self.assertTrue(res_up["ok"] and res_up["changed"])
+            self.assertIn(vs_patcher.EXT_REV_MARKER, ep.read_text(encoding="utf-8"))
+            self.assertEqual(bp.read_text(encoding="utf-8"), sample_ext)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not installed")
+
+        # Syntax-check patched extension.js and inflated remote bootstrap payload
+        sample_openssh = (
+            'async function connect(){'
+            'const M=`\\nelse\\n\\techo "Server script already installed in $SERVER_SCRIPT"\\nfi\\n\\n'
+            '# Try to find if server is already running\\n`;'
+            'const r=["-v","-T"];'
+            'this.opensshProcess.stdin.write(M);'
+            '}'
+        )
+        patched_ssh, st_ssh = vs_patcher.patch_remote_bootstrap_js(sample_openssh)
+        self.assertEqual(st_ssh, "applied")
+        inflated_payload = zlib.decompress(base64.b64decode(vs_patcher._current_remote_bootstrap_b64())).decode("utf-8")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for nm, txt in (("ext.js", patched_ext), ("ssh.js", patched_ssh), ("payload.js", inflated_payload)):
+                fp = Path(tmp) / nm
+                fp.write_text(txt, encoding="utf-8")
+                chk = subprocess.run([node_bin, "--check", str(fp)], capture_output=True, text=True, timeout=10)
+                self.assertEqual(chk.returncode, 0, f"{nm} syntax error: {chk.stderr}")
+
+            # Real end-to-end Node.js test:
+            # 1) Smart bridge sets HTTPS_PROXY + GLOG_logtostderr=1 without geo-probe;
+            # 2) Google CONNECT tunnels through simulated ssh -R -> local relay (and hits relay's 200/403 logic);
+            # 3) Non-Google CONNECT routes directly to local mock echo server without touching relay;
+            # 4) Closing simulated ssh -R causes direct fallback cleanly;
+            # 5) updateAgentStatusContext + cli.log poller emit [HUB STDERR] & [DEPATCH_HUB_STAGE].
+            home = Path(tmp) / "fake_home"
+            (home / ".depatch").mkdir(parents=True)
+            (home / ".gemini" / "antigravity").mkdir(parents=True)
+            cli_log = home / ".gemini" / "antigravity" / "cli.log"
+            cli_log.write_text("I1205 00:00:00.000 1 old.go:1] old historical line\n", encoding="utf-8")
+
+            e2e_script = (
+                'const net=require("net"),http=require("http"),fs=require("fs"),path=require("path"),os=require("os");\n'
+                'const errs=[]; const origErr=console.error; console.error=s=>errs.push(String(s));\n'
+                + vs_patcher._build_node_agy_patcher_js() + "\n"
+                + vs_patcher._build_hub_diag_helper_js() + "\n"
+                + vs_patcher._build_prepare_spawn_js() + "\n"
+                + 'async function initRelay(){ const args=[]; ' + vs_patcher._build_local_ssh_relay_inject("args") + ' return {localPort: globalThis.__depatchLocalRelayPort, args}; }\n'
+                + 'function runCtx(a){' + vs_patcher._build_v3_ctx_inject("a") + '}\n'
+                + r"""
+(async () => {
+  // 1. Start local echo target (non-Google)
+  const echoSrv = net.createServer(sock => {
+    sock.on("data", d => sock.write(Buffer.concat([Buffer.from("DIRECT:"), d])));
+  });
+  await new Promise(r => echoSrv.listen(0, "127.0.0.1", r));
+  const echoPort = echoSrv.address().port;
+
+  // 2. Start mock SSH -R receiver that captures Google CONNECT requests & echoes via a mock tunnel handler
+  let relayHits = 0;
+  const mockSocks = new Set();
+  const mockSshR = http.createServer((q, s) => { s.writeHead(405); s.end(); });
+  mockSshR.on("connection", s => { mockSocks.add(s); s.on("close", () => mockSocks.delete(s)); });
+  mockSshR.on("connect", (req, cSock, head) => {
+    relayHits++;
+    mockSocks.add(cSock);
+    cSock.on("close", () => mockSocks.delete(cSock));
+    cSock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    cSock.on("data", d => cSock.write(Buffer.concat([Buffer.from("TUNNELED:" + req.url + ":"), d])));
+  });
+  await new Promise(r => mockSshR.listen(0, "127.0.0.1", r));
+  const sshRPort = mockSshR.address().port;
+  fs.writeFileSync(path.join(os.homedir(), ".depatch", "ssh_relay_port"), String(sshRPort), "utf8");
+
+  // Also verify real local relay boots and enforces Google-domain whitelist (403 on non-Google)
+  const rel = await initRelay();
+  const nonGoogle403 = await new Promise(res => {
+    const rq = http.request({ host: "127.0.0.1", port: rel.localPort, method: "CONNECT", path: "evil.example.com:443" });
+    rq.on("connect", (r, s) => { s.destroy(); res(r.statusCode); });
+    rq.on("error", () => res(0));
+    rq.end();
+  });
+
+  // 3. Run __depatchPrepareSpawn with platform="linux"
+  Object.defineProperty(process, "platform", { value: "linux" });
+  const spawnArg = { binaryPath: "", serverEnv: {} };
+  await globalThis.__depatchPrepareSpawn(spawnArg, null);
+  const bridgePort = globalThis.__depatchBridgePort;
+
+  function sendConnect(target, payload) {
+    return new Promise((resolve, reject) => {
+      const rq = http.request({ host: "127.0.0.1", port: bridgePort, method: "CONNECT", path: target });
+      rq.on("connect", (res, sock) => {
+        if (res.statusCode !== 200) { sock.destroy(); return resolve({ status: res.statusCode, data: "" }); }
+        sock.once("data", d => { sock.destroy(); resolve({ status: res.statusCode, data: d.toString("utf8") }); });
+        sock.write(payload);
+      });
+      rq.on("error", reject);
+      rq.end();
+    });
+  }
+
+  // Google API host -> goes through mockSshR tunnel
+  const gRes = await sendConnect("daily-cloudcode-pa.googleapis.com:443", "PING1");
+  // Non-Google host -> goes directly to echoSrv (not 403!)
+  const dRes = await sendConnect("127.0.0.1:" + echoPort, "PING2");
+
+  // Close mockSshR to test fallback error handling (should not crash bridge)
+  for (const s of mockSocks) { try { s.destroy(); } catch {} }
+  await new Promise(r => mockSshR.close(r));
+  // Non-Google still works directly after tunnel closed
+  const dRes2 = await sendConnect("127.0.0.1:" + echoPort, "PING3");
+
+  // 4. Test cli.log polling + updateAgentStatusContext error/stage capture + benign marketplace warning filter
+  // Also confirm SEND_USER_CASCADE_MESSAGE does NOT throttle streamGenerateContent right after it!
+  fs.appendFileSync(path.join(os.homedir(), ".gemini", "antigravity", "cli.log"),
+    'W1205 02:36:46.829 269 httpjson.go:129] Failed to refresh marketplace "https://www.gstatic.com/antigravity/plugins/marketplace.json", serving the cached copy: context deadline exceeded\n' +
+    "I1205 03:04:15.129 2060 latency_breakdown.go:168] SEND_USER_CASCADE_MESSAGE_LATENCY status:OK\n" +
+    "I1205 03:04:16.794 2061 http_helpers.go:816] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse\n" +
+    "E1205 02:10:00.000 1 llm.go:99] failed to generate content: HTTP 403 User location is not supported\n", "utf8");
+  globalThis.__depatchPollCliLogs(false);
+
+  // First call seeds initial history (no alarm for old error)
+  runCtx({ conversations: [{ cascadeId: "old-1111", summary: { latestExecutorTerminationReason: 1, stepCount: 5, notFullyIdle: false } }] });
+  // Second call starts chat -> completes -> then another fails with ERROR (1)
+  runCtx({ conversations: [{ cascadeId: "8dd34818-401d", summary: { latestExecutorTerminationReason: 0, stepCount: 1, notFullyIdle: true } }] });
+  runCtx({ conversations: [{ cascadeId: "8dd34818-401d", summary: { latestExecutorTerminationReason: 1, stepCount: 2, notFullyIdle: false } }] });
+
+  try { echoSrv.close(); } catch {}
+  try { if (globalThis.__depatchLocalRelaySrv) globalThis.__depatchLocalRelaySrv.close(); } catch {}
+  if (globalThis.__depatchCliTimer) clearInterval(globalThis.__depatchCliTimer);
+
+  process.stdout.write(JSON.stringify({
+    httpsProxy: spawnArg.serverEnv.HTTPS_PROXY || "",
+    glogStd: spawnArg.serverEnv.GLOG_logtostderr || "",
+    nonGoogle403,
+    relayHits,
+    gRes,
+    dRes,
+    dRes2,
+    errs,
+  }));
+  process.exit(0);
+})().catch(e => { origErr(e); process.exit(1); });
+"""
+            )
+            e2e_file = Path(tmp) / "e2e.js"
+            e2e_file.write_text(e2e_script, encoding="utf-8")
+            env_run = dict(os.environ)
+            env_run["HOME"] = str(home)
+            env_run["USERPROFILE"] = str(home)
+            run_p = subprocess.run([node_bin, str(e2e_file)], capture_output=True, text=True, env=env_run, timeout=15)
+            self.assertEqual(run_p.returncode, 0, msg=run_p.stderr)
+            out = json.loads(run_p.stdout)
+
+            self.assertTrue(out["httpsProxy"].startswith("http://127.0.0.1:"), out)
+            self.assertEqual(out["nonGoogle403"], 403)
+            self.assertEqual(out["relayHits"], 1)
+            self.assertEqual(out["gRes"], {"status": 200, "data": "TUNNELED:daily-cloudcode-pa.googleapis.com:443:PING1"})
+            self.assertEqual(out["dRes"], {"status": 200, "data": "DIRECT:PING2"})
+            self.assertEqual(out["dRes2"], {"status": 200, "data": "DIRECT:PING3"})
+
+            errs = out["errs"]
+            self.assertTrue(any("[DEPATCH_HUB_STAGE]" in x and "SSH API tunnel active" in x for x in errs), errs)
+            self.assertTrue(any("[DEPATCH_HUB_STAGE]" in x and "SEND_USER_CASCADE_MESSAGE" in x for x in errs), errs)
+            self.assertTrue(any("[DEPATCH_HUB_STAGE]" in x and "v1internal:streamGenerateContent" in x for x in errs), errs)
+            self.assertTrue(any("[HUB STDERR]" in x and "failed to generate content" in x for x in errs), errs)
+            self.assertFalse(any("Failed to refresh marketplace" in x for x in errs), errs)
+            self.assertTrue(any("[HUB STDERR]" in x and "Agent execution terminated due to error" in x and "8dd34818" in x for x in errs), errs)
+            self.assertFalse(any("old-1111" in x for x in errs), errs)
+
+            # Verify benign marketplace/triggers noise is filtered in diagnostics too
+            self.assertIsNone(
+                diagnostics.classify_live_log_line(
+                    "IDE/agent",
+                    '2026-12-05 02:36:41 [error] [Extension Host] [HUB STDERR] W1205 02:36:46.829 269 httpjson.go:129] Failed to refresh marketplace "https://www.gstatic.com/antigravity/plugins/marketplace.json", serving the cached copy: context deadline exceeded',
+                )
+            )
+            self.assertIsNone(
+                diagnostics.classify_live_log_line(
+                    "LS",
+                    'E1205 02:34:20.000 1 a.go:1] /exa.language_server_pb.LanguageServerService/ListTriggers (unknown): cloudproxy: list triggers: Get "https://aicode.googleapis.com/v1alpha/remote:listTriggers?pageSize=50": net/http: TLS handshake timeout',
+                )
+            )
+
+            # Verify diagnostics classifies all emitted lines accurately
+            for ln in errs:
+                if "[HUB STDERR]" in ln:
+                    ev = diagnostics.classify_live_log_line("IDE/agent", f"2026-12-05 02:10:01.000 [error] [Extension Host] {ln}")
+                    self.assertIsNotNone(ev, ln)
+                    self.assertEqual(ev["kind"], "error", ev)
+
+            # Verify newer streamGenerateContent clears stale earlier error in _parse_ide_stages
+            st_rec, _ = diagnostics._parse_ide_stages(
+                [], [], [], [],
+                renderer_lines=[
+                    "2026-12-05 02:10:01.000 [error] [Extension Host] [HUB STDERR] Agent execution terminated due to error (cascade=8dd34818, steps=2)",
+                    "2026-12-05 02:11:00.000 [error] [Extension Host] [DEPATCH_HUB_STAGE] v1internal:streamGenerateContent (turn completed)",
+                ],
+            )
+            hub_rec = next(s for s in st_rec if s["id"] == "ide_agent_hub")
+            self.assertEqual(hub_rec["status"], "ok")
+
+
+class TestIdeAutoRestartAndIsolation(unittest.TestCase):
+    """Hermetic tests verifying Antigravity IDE close/cache-clear/relaunch and strict Antigravity 2.0 isolation."""
+
+    def test_close_target_app_windows_graceful_and_force_tree_never_touches_antigravity_2(self):
+        # 1. IDE not running -> no subprocess calls at all
+        with (
+            mock.patch.object(engine.os, "name", "nt"),
+            mock.patch.object(engine, "is_target_app_running", return_value=False),
+            mock.patch.object(engine.subprocess, "run") as mock_run0,
+        ):
+            r0 = engine.close_target_app("ide")
+            self.assertTrue(r0["ok"])
+            self.assertFalse(r0["closed"])
+            self.assertFalse(r0["was_running"])
+            mock_run0.assert_not_called()
+
+        # 2. Unsupported target (e.g. manager / Antigravity 2.0) -> rejected without subprocess calls
+        with mock.patch.object(engine.subprocess, "run") as mock_run_mgr:
+            r_mgr = engine.close_target_app("manager")
+            self.assertFalse(r_mgr["ok"])
+            self.assertFalse(r_mgr["closed"])
+            mock_run_mgr.assert_not_called()
+
+        # 3. Graceful close succeeds on 2nd poll -> never calls /F /T and never touches Antigravity.exe
+        with (
+            mock.patch.object(engine.os, "name", "nt"),
+            mock.patch.object(engine, "is_target_app_running", side_effect=[True, True, False]),
+            mock.patch.object(engine.subprocess, "run") as mock_run_grace,
+            mock.patch.object(engine.time, "sleep"),
+        ):
+            r_grace = engine.close_target_app("ide")
+            self.assertTrue(r_grace["ok"])
+            self.assertTrue(r_grace["closed"])
+            self.assertTrue(r_grace["was_running"])
+            self.assertFalse(r_grace["forced"])
+            cmds = [c.args[0] for c in mock_run_grace.call_args_list]
+            self.assertEqual(cmds, [["taskkill", "/IM", "Antigravity IDE.exe"]])
+
+        # 4. Graceful close times out -> falls back to taskkill /F /T /IM "Antigravity IDE.exe"
+        # Even if find_target_app_executable returns "Antigravity.exe", it MUST NEVER kill Antigravity.exe!
+        running_seq = [True] + ([True] * 12) + [True, False]
+        with (
+            mock.patch.object(engine.os, "name", "nt"),
+            mock.patch.object(engine, "find_target_app_executable", return_value=r"C:\Fake\Antigravity.exe"),
+            mock.patch.object(engine, "is_target_app_running", side_effect=running_seq),
+            mock.patch.object(engine.subprocess, "run") as mock_run_force,
+            mock.patch.object(engine.time, "sleep"),
+        ):
+            r_force = engine.close_target_app("ide", target_path=r"C:\Fake\resources\app\out\main.js", timeout=4.0)
+            self.assertTrue(r_force["ok"])
+            self.assertTrue(r_force["closed"])
+            self.assertTrue(r_force["forced"])
+            cmds_force = [c.args[0] for c in mock_run_force.call_args_list]
+            self.assertEqual(
+                cmds_force,
+                [
+                    ["taskkill", "/IM", "Antigravity IDE.exe"],
+                    ["taskkill", "/F", "/T", "/IM", "Antigravity IDE.exe"],
+                ],
+            )
+            for cmd in cmds_force:
+                self.assertNotIn("Antigravity.exe", cmd)
+                self.assertNotIn("antigravity.exe", [x.lower() for x in cmd])
+
+    def test_close_target_app_macos_and_linux_exact_isolation(self):
+        # macOS: osascript quit -> pkill -x fallback, never touching "Antigravity" / "antigravity"
+        mac_seq = [True] + ([True] * 12) + [False]
+        with (
+            mock.patch.object(engine.os, "name", "posix"),
+            mock.patch.object(engine.sys, "platform", "darwin"),
+            mock.patch.object(engine, "is_target_app_running", side_effect=mac_seq),
+            mock.patch.object(engine.subprocess, "run") as mock_mac_run,
+            mock.patch.object(engine.time, "sleep"),
+        ):
+            r_mac = engine.close_target_app("ide", timeout=3.0)
+            self.assertTrue(r_mac["ok"] and r_mac["closed"] and r_mac["forced"])
+            mac_cmds = [c.args[0] for c in mock_mac_run.call_args_list]
+            self.assertEqual(mac_cmds[0], ["osascript", "-e", 'tell application "Antigravity IDE" to quit'])
+            self.assertIn(["pkill", "-x", "Antigravity IDE"], mac_cmds)
+            for cmd in mac_cmds:
+                self.assertNotIn("Antigravity", cmd)
+                self.assertNotIn("antigravity", cmd)
+
+        # Linux: pkill -x "antigravity-ide" / "Antigravity IDE" -> pkill -9 -x, never "antigravity"
+        lin_seq = [True] + ([True] * 12) + [False]
+        with (
+            mock.patch.object(engine.os, "name", "posix"),
+            mock.patch.object(engine.sys, "platform", "linux"),
+            mock.patch.object(engine, "is_target_app_running", side_effect=lin_seq),
+            mock.patch.object(engine.subprocess, "run") as mock_lin_run,
+            mock.patch.object(engine.time, "sleep"),
+        ):
+            r_lin = engine.close_target_app("ide", timeout=3.0)
+            self.assertTrue(r_lin["ok"] and r_lin["closed"] and r_lin["forced"])
+            lin_cmds = [c.args[0] for c in mock_lin_run.call_args_list]
+            self.assertIn(["pkill", "-x", "antigravity-ide"], lin_cmds)
+            self.assertIn(["pkill", "-9", "-x", "antigravity-ide"], lin_cmds)
+            for cmd in lin_cmds:
+                self.assertNotIn("antigravity", cmd)
+                self.assertNotIn("Antigravity", cmd)
+
+    def test_patch_ide_closes_before_clearing_v8_cache_and_sets_closed_for_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            state_dir.mkdir()
+            ide_out = root / "Antigravity IDE" / "resources" / "app" / "out"
+            ide_out.mkdir(parents=True)
+            main_js = ide_out / "main.js"
+            main_js.write_text("function a(){return resetIsTierGCPTos(),this.authSvc.isGoogleInternal}", encoding="utf-8")
+
+            cache_dir = root / "CachedData"
+            cache_dir.mkdir()
+            (cache_dir / "v8_bytecode.bin").write_bytes(b"STALE_V8_CACHE")
+
+            call_order = []
+            ide_still_open = {"open": True}
+
+            def _fake_close(tid, target_path="", timeout=4.0):
+                self.assertEqual(tid, "ide")
+                # CachedData MUST still exist at the moment close_target_app is called!
+                self.assertTrue(cache_dir.is_dir(), "V8 cache cleared before IDE was closed!")
+                call_order.append("close_ide")
+                ide_still_open["open"] = False
+                return {"ok": True, "closed": True, "was_running": True}
+
+            orig_clear = engine._clear_ide_v8_caches
+
+            def _tracked_clear():
+                self.assertFalse(ide_still_open["open"], "IDE must already be closed when clearing V8 caches!")
+                call_order.append("clear_cache")
+                return orig_clear()
+
+            with (
+                mock.patch.object(engine, "get_state_dir", return_value=str(state_dir)),
+                mock.patch.object(engine, "_ide_cache_dirs", return_value=[str(cache_dir)]),
+                mock.patch.object(engine, "find_gemini_antigravity_binary", return_value=""),
+                mock.patch.object(engine, "is_target_app_running", side_effect=lambda tid: ide_still_open["open"] if tid == "ide" else False),
+                mock.patch.object(engine, "close_target_app", side_effect=_fake_close) as mock_close,
+                mock.patch.object(engine, "_clear_ide_v8_caches", side_effect=_tracked_clear),
+            ):
+                res = engine.patch_target("ide", path=str(main_js), auto_close=True)
+
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["changed"])
+            self.assertTrue(res.get("closed_for_restart"))
+            self.assertEqual(call_order, ["close_ide", "clear_cache"])
+            self.assertFalse(cache_dir.exists())
+            mock_close.assert_called_once()
+
+            # Also verify PermissionError retry in _patch_ide_single_main_js never terminates Antigravity (2.0)
+            unpatched_js = ide_out / "main2.js"
+            unpatched_js.write_text("function b(){return resetIsTierGCPTos(),this.authSvc.isGoogleInternal}", encoding="utf-8")
+            write_calls = {"n": 0}
+            orig_write = engine._write_text_atomic
+
+            def _flaky_write(p, txt):
+                write_calls["n"] += 1
+                if write_calls["n"] == 1:
+                    raise PermissionError("simulated AV lock")
+                return orig_write(p, txt)
+
+            with (
+                mock.patch.object(engine.sys, "platform", "win32"),
+                mock.patch.object(engine, "_write_text_atomic", side_effect=_flaky_write),
+                mock.patch.object(engine, "terminate_processes") as mock_term,
+                mock.patch.object(engine.time, "sleep"),
+            ):
+                r_retry = engine._patch_ide_single_main_js(str(unpatched_js), auto_close=True)
+            self.assertTrue(r_retry["ok"] and r_retry["changed"] and r_retry.get("closed_on_retry"))
+            mock_term.assert_called_once_with(["Antigravity IDE", "antigravity-ide"])
+
+    def test_guard_once_auto_close_false_patches_ide_without_closing_running_ide(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            state_dir.mkdir()
+            main_js = root / "main.js"
+            main_js.write_text("function a(){return resetIsTierGCPTos(),this.authSvc.isGoogleInternal}", encoding="utf-8")
+
+            fake_paths = {"manager": "", "ide": str(main_js), "agy": "", "vscode": "", "vscode_agy": ""}
+            with (
+                mock.patch.object(engine, "get_state_dir", return_value=str(state_dir)),
+                mock.patch.object(engine, "_resolve_target_paths", return_value=fake_paths),
+                mock.patch.object(engine, "_ide_cache_dirs", return_value=[]),
+                mock.patch.object(engine, "find_gemini_antigravity_binary", return_value=""),
+                mock.patch.object(engine, "is_target_app_running", return_value=True),
+                mock.patch.object(engine, "close_target_app") as mock_close,
+                mock.patch.object(guard, "get_protected_targets", return_value=["ide"]),
+                mock.patch.object(guard, "append_guard_log"),
+                mock.patch.object(guard, "_record_update_trace"),
+            ):
+                res = guard.run_guard_once(auto_close=False)
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(res["repatched"]), 1)
+            self.assertEqual(res["repatched"][0]["id"], "ide")
+            self.assertTrue(ide_patcher.is_already_patched(main_js.read_text(encoding="utf-8")))
+            mock_close.assert_not_called()
+
+    def test_launch_target_app_windows_admin_explorer_poll_and_direct_popen_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ide_dir = Path(tmp) / "Antigravity IDE"
+            out_dir = ide_dir / "resources" / "app" / "out"
+            out_dir.mkdir(parents=True)
+            ide_exe = ide_dir / "Antigravity IDE.exe"
+            ide_exe.write_bytes(b"MZ_STUB")
+            main_js = out_dir / "main.js"
+            main_js.write_text("// stub", encoding="utf-8")
+
+            # 1. Elevated: explorer.exe spawns process successfully on 2nd poll -> no fallback Popen
+            with (
+                mock.patch.object(engine.os, "name", "nt"),
+                mock.patch.object(engine, "is_admin", return_value=True),
+                mock.patch.object(engine, "find_target_app_executable", return_value=str(ide_exe)),
+                mock.patch.object(engine, "is_target_app_running", side_effect=[False, True]),
+                mock.patch.object(engine.subprocess, "Popen") as mock_popen_ok,
+                mock.patch.object(engine.time, "sleep"),
+            ):
+                r1 = engine.launch_target_app("ide", target_path=str(main_js), skip_if_running=False)
+                self.assertTrue(r1["ok"] and r1["launched"])
+                mock_popen_ok.assert_called_once()
+                self.assertEqual(mock_popen_ok.call_args.args[0], ["explorer.exe", str(ide_exe)])
+
+            # 2. Elevated: explorer.exe silently drops launch (process stays False for 2.0s) -> falls back to direct Popen([app_path])
+            with (
+                mock.patch.object(engine.os, "name", "nt"),
+                mock.patch.object(engine, "is_admin", return_value=True),
+                mock.patch.object(engine, "find_target_app_executable", return_value=str(ide_exe)),
+                mock.patch.object(engine, "is_target_app_running", return_value=False),
+                mock.patch.object(engine.subprocess, "Popen") as mock_popen_fb,
+                mock.patch.object(engine.time, "sleep"),
+            ):
+                r2 = engine.launch_target_app("ide", target_path=str(main_js), skip_if_running=False)
+                self.assertTrue(r2["ok"] and r2["launched"])
+                self.assertEqual(mock_popen_fb.call_count, 2)
+                self.assertEqual(mock_popen_fb.call_args_list[0].args[0], ["explorer.exe", str(ide_exe)])
+                self.assertEqual(mock_popen_fb.call_args_list[1].args[0], [str(ide_exe)])
+                self.assertEqual(mock_popen_fb.call_args_list[1].kwargs.get("cwd"), str(ide_dir))
+
+    def test_gui_cli_and_main_relaunch_ide_end_to_end_hermetic(self):
+        from patcher import __main__ as pkg_main
+        from patcher import cli
+
+        # 1. GUI _post_patch_one_launch: closed_for_restart=True -> relaunches IDE with skip_if_running=False
+        with (
+            mock.patch.object(
+                gui_app,
+                "launch_target_app",
+                return_value={"ok": True, "launched": True, "path": r"C:\App\Antigravity IDE.exe"},
+            ) as mock_gui_launch,
+            mock.patch.object(gui_app, "append_guard_log") as mock_gui_log,
+        ):
+            note = gui_app._post_patch_one_launch(
+                "ide",
+                "Antigravity IDE",
+                r"C:\App\resources\app\out\main.js",
+                {"ok": True, "changed": True, "closed_for_restart": True},
+                auto_close=True,
+                auto_launch=True,
+            )
+            self.assertEqual(note, " Antigravity IDE перезапущен.")
+            mock_gui_launch.assert_called_once_with(
+                "ide", target_path=r"C:\App\resources\app\out\main.js", skip_if_running=False
+            )
+            self.assertTrue(any("Перезапущен Antigravity IDE" in c.args[0] for c in mock_gui_log.call_args_list))
+
+        # 2. GUI _post_patch_one_launch edge case: IDE still running when changed=False (e.g. Guard patched on disk earlier)
+        # while user explicitly clicked patch on IDE with auto_close=True & auto_launch=True -> closes, clears cache, relaunches!
+        order = []
+        with (
+            mock.patch.object(gui_app, "is_target_app_running", return_value=True),
+            mock.patch.object(
+                gui_app,
+                "close_target_app",
+                side_effect=lambda *a, **kw: (order.append("close"), {"ok": True, "closed": True})[1],
+            ),
+            mock.patch.object(gui_app, "_clear_ide_v8_caches", side_effect=lambda: order.append("clear") or 1),
+            mock.patch.object(
+                gui_app,
+                "launch_target_app",
+                side_effect=lambda *a, **kw: (order.append("launch"), {"ok": True, "launched": True, "path": "Antigravity IDE.exe"})[1],
+            ),
+            mock.patch.object(gui_app, "append_guard_log"),
+        ):
+            note2 = gui_app._post_patch_one_launch(
+                "ide",
+                "Antigravity IDE",
+                r"C:\App\main.js",
+                {"ok": True, "changed": False, "closed_for_restart": False},
+                auto_close=True,
+                auto_launch=True,
+            )
+            self.assertEqual(note2, " Antigravity IDE перезапущен.")
+            self.assertEqual(order, ["close", "clear", "launch"])
+
+        # 3. GUI _post_patch_all_launches: restarts IDE when closed_for_restart=True, skips unchanged already-patched IDE
+        batch_res = {
+            "ok": True,
+            "results": [
+                {"id": "manager", "name": "Antigravity 2.0", "path": "ls.exe", "ok": True, "changed": True, "hot_swapped": True},
+                {"id": "ide", "name": "Antigravity IDE", "path": "main.js", "ok": True, "changed": True, "closed_for_restart": True},
+            ],
+        }
+        with (
+            mock.patch.object(gui_app, "is_target_app_running", side_effect=lambda tid: tid == "manager"),
+            mock.patch.object(
+                gui_app,
+                "launch_target_app",
+                return_value={"ok": True, "launched": True, "path": "Antigravity IDE.exe"},
+            ) as mock_batch_launch,
+            mock.patch.object(gui_app, "append_guard_log"),
+        ):
+            launched, restarted = gui_app._post_patch_all_launches(batch_res, auto_launch=True)
+            self.assertEqual(launched, [])
+            self.assertEqual(restarted, ["Antigravity IDE"])
+            mock_batch_launch.assert_called_once_with("ide", target_path="main.js", skip_if_running=False)
+
+        unchanged_batch = {
+            "ok": True,
+            "results": [
+                {"id": "ide", "name": "Antigravity IDE", "path": "main.js", "ok": True, "changed": False, "closed_for_restart": False},
+            ],
+        }
+        with mock.patch.object(gui_app, "launch_target_app") as mock_noop_launch:
+            self.assertEqual(gui_app._post_patch_all_launches(unchanged_batch, auto_launch=True), ([], []))
+            mock_noop_launch.assert_not_called()
+
+        # 4. __main__.py --patch-all relaunches IDE when closed_for_restart=True and get_auto_launch_enabled() is True
+        import io
+        buf = io.StringIO()
+        with (
+            mock.patch.object(sys, "stdout", buf),
+            mock.patch.object(pkg_main, "_attach_windows_console"),
+            mock.patch.object(pkg_main, "setup_console"),
+            mock.patch.object(guard, "ensure_guard_enabled_by_default"),
+            mock.patch.object(
+                engine,
+                "patch_all",
+                return_value={
+                    "ok": True,
+                    "results": [
+                        {
+                            "id": "ide",
+                            "name": "Antigravity IDE",
+                            "path": r"C:\IDE\main.js",
+                            "ok": True,
+                            "changed": True,
+                            "closed_for_restart": True,
+                            "message": "ok",
+                        }
+                    ],
+                    "message": "done",
+                },
+            ),
+            mock.patch.object(engine, "get_auto_launch_enabled", return_value=True),
+            mock.patch.object(
+                engine,
+                "launch_target_app",
+                return_value={"ok": True, "launched": True, "path": r"C:\IDE\Antigravity IDE.exe"},
+            ) as mock_cli_relaunch,
+        ):
+            rc = pkg_main.main(["--patch-all"])
+            self.assertEqual(rc, 0)
+            mock_cli_relaunch.assert_called_once_with("ide", target_path=r"C:\IDE\main.js", skip_if_running=False)
+
+        # 5. cli._run_cli_ide_patch closes running IDE, clears cache, and relaunches when main.js changed
+        with tempfile.TemporaryDirectory() as tmp:
+            js_p = Path(tmp) / "main.js"
+            js_p.write_text("before", encoding="utf-8")
+            cli_events = []
+            with (
+                mock.patch.object(sys, "stdout", io.StringIO()),
+                mock.patch.object(cli, "do_patch", side_effect=lambda p, **_kw: Path(p).write_text("after", encoding="utf-8")),
+                mock.patch.object(cli, "mark_target_protected"),
+                mock.patch.object(engine, "invalidate_scan_cache"),
+                mock.patch.object(engine, "is_target_app_running", return_value=True),
+                mock.patch.object(
+                    engine,
+                    "close_target_app",
+                    side_effect=lambda *a, **kw: (cli_events.append("close"), {"ok": True, "closed": True})[1],
+                ),
+                mock.patch.object(engine, "_clear_ide_v8_caches", side_effect=lambda: cli_events.append("clear") or 1),
+                mock.patch.object(engine, "get_auto_launch_enabled", return_value=True),
+                mock.patch.object(
+                    engine,
+                    "launch_target_app",
+                    side_effect=lambda *a, **kw: (cli_events.append("launch"), {"ok": True, "launched": True})[1],
+                ),
+            ):
+                cli._run_cli_ide_patch(str(js_p), show_search_line=False)
+            self.assertEqual(cli_events, ["close", "clear", "launch"])
+
+    def test_ide_patcher_isolation_executable_lookup_guard_relaunch_and_cli_reapply(self):
+        import io
+        from patcher import cli
+        from patcher.utils import captcha
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. find_target_app_executable("ide") on Windows NEVER resolves to Antigravity.exe (Antigravity 2.0)
+            shared_dir = root / "MixedDir"
+            out_dir = shared_dir / "resources" / "app" / "out"
+            out_dir.mkdir(parents=True)
+            (shared_dir / "Antigravity.exe").write_bytes(b"AG2_EXE")
+            fake_main = out_dir / "main.js"
+            fake_main.write_text("function a(){return resetIsTierGCPTos(),this.authSvc.isGoogleInternal}", encoding="utf-8")
+
+            with (
+                mock.patch.object(engine.os, "name", "nt"),
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": str(root / "empty_localapp")}, clear=False),
+            ):
+                self.assertEqual(engine.find_target_app_executable("ide", target_path=str(fake_main)), "")
+                ide_exe = shared_dir / "Antigravity IDE.exe"
+                ide_exe.write_bytes(b"IDE_EXE")
+                self.assertEqual(
+                    os.path.normcase(engine.find_target_app_executable("ide", target_path=str(fake_main))),
+                    os.path.normcase(str(ide_exe)),
+                )
+
+            # 2. ide/patcher.py do_patch PermissionError retry terminates ONLY ["Antigravity IDE", "antigravity-ide"]
+            orig_open = open
+            write_attempts = {"n": 0}
+
+            def _flaky_open(file, mode="r", *a, **kw):
+                if str(file) == str(fake_main) and "w" in mode:
+                    write_attempts["n"] += 1
+                    if write_attempts["n"] == 1:
+                        raise PermissionError("locked main.js")
+                return orig_open(file, mode, *a, **kw)
+
+            with (
+                mock.patch.object(sys, "stdout", io.StringIO()),
+                mock.patch.object(ide_patcher.os, "name", "nt"),
+                mock.patch.object(ide_patcher.sys, "platform", "win32"),
+                mock.patch.object(ide_patcher, "check_ag_version", return_value=(ide_discovery.VersionStatus.OK, "2.9.0")),
+                mock.patch.object(ide_patcher, "_ide_cache_dirs", return_value=[]),
+                mock.patch.object(engine, "_patch_ide_companions", return_value={"ok": True, "changed": False, "details": []}),
+                mock.patch.object(cli, "confirmed", return_value=True),
+                mock.patch.object(ide_patcher, "terminate_processes") as mock_ide_term,
+                mock.patch.object(ide_patcher.time, "sleep"),
+                mock.patch("builtins.open", side_effect=_flaky_open),
+            ):
+                ok_first = ide_patcher.do_patch(str(fake_main))
+            self.assertTrue(ok_first)
+            mock_ide_term.assert_called_once_with(["Antigravity IDE", "antigravity-ide"])
+            self.assertTrue(ide_patcher.is_already_patched(fake_main.read_text(encoding="utf-8")))
+
+            # 3. CLI re-apply when main.js is ALREADY patched on disk (after_hash == before_hash):
+            # cancelling captcha returns False and does NOT close running IDE;
+            # confirming captcha runs _patch_ide_companions(force=True), returns True, and _run_cli_ide_patch restarts IDE!
+            with (
+                mock.patch.object(sys, "stdout", io.StringIO()),
+                mock.patch.object(ide_patcher, "check_ag_version", return_value=(ide_discovery.VersionStatus.OK, "2.9.0")),
+                mock.patch.object(captcha, "confirm_with_captcha", return_value=False),
+                mock.patch.object(cli, "mark_target_protected") as mock_prot_cancel,
+                mock.patch.object(engine, "is_target_app_running", return_value=True),
+                mock.patch.object(engine, "close_target_app") as mock_close_cancel,
+            ):
+                self.assertFalse(cli._run_cli_ide_patch(str(fake_main)))
+                mock_prot_cancel.assert_not_called()
+                mock_close_cancel.assert_not_called()
+
+            reapply_events = []
+            with (
+                mock.patch.object(sys, "stdout", io.StringIO()),
+                mock.patch.object(ide_patcher, "check_ag_version", return_value=(ide_discovery.VersionStatus.OK, "2.9.0")),
+                mock.patch.object(ide_patcher, "_ide_cache_dirs", return_value=[]),
+                mock.patch.object(captcha, "confirm_with_captcha", return_value=True),
+                mock.patch.object(
+                    engine,
+                    "_patch_ide_companions",
+                    side_effect=lambda p, force=False, auto_close=False: (
+                        reapply_events.append(("companions", force)),
+                        {"ok": True, "changed": False, "details": []},
+                    )[1],
+                ),
+                mock.patch.object(cli, "mark_target_protected"),
+                mock.patch.object(engine, "invalidate_scan_cache"),
+                mock.patch.object(engine, "is_target_app_running", return_value=True),
+                mock.patch.object(
+                    engine,
+                    "close_target_app",
+                    side_effect=lambda *a, **kw: (reapply_events.append("close"), {"ok": True, "closed": True})[1],
+                ),
+                mock.patch.object(engine, "_clear_ide_v8_caches", side_effect=lambda: reapply_events.append("clear") or 1),
+                mock.patch.object(engine, "get_auto_launch_enabled", return_value=True),
+                mock.patch.object(
+                    engine,
+                    "launch_target_app",
+                    side_effect=lambda *a, **kw: (reapply_events.append("launch"), {"ok": True, "launched": True})[1],
+                ),
+            ):
+                self.assertTrue(cli._run_cli_ide_patch(str(fake_main)))
+            self.assertEqual(reapply_events, [("companions", True), "close", "clear", "launch"])
+
+            # 4. guard.run_guard_once(auto_close=True) preserves path + closed_for_restart in repatched,
+            # and gui_app._post_guard_once_launches relaunches closed IDE when auto_launch=True
+            state_dir = root / "state_guard"
+            state_dir.mkdir()
+            guard_js = root / "guard_main.js"
+            guard_js.write_text("function g(){return resetIsTierGCPTos(),this.authSvc.isGoogleInternal}", encoding="utf-8")
+            fake_paths = {"manager": "", "ide": str(guard_js), "agy": "", "vscode": "", "vscode_agy": ""}
+            with (
+                mock.patch.object(engine, "get_state_dir", return_value=str(state_dir)),
+                mock.patch.object(engine, "_resolve_target_paths", return_value=fake_paths),
+                mock.patch.object(engine, "_ide_cache_dirs", return_value=[]),
+                mock.patch.object(engine, "find_gemini_antigravity_binary", return_value=""),
+                mock.patch.object(engine, "is_target_app_running", return_value=True),
+                mock.patch.object(engine, "close_target_app", return_value={"ok": True, "closed": True, "was_running": True}),
+                mock.patch.object(guard, "get_protected_targets", return_value=["ide"]),
+                mock.patch.object(guard, "append_guard_log"),
+                mock.patch.object(guard, "_record_update_trace"),
+            ):
+                g_res = guard.run_guard_once(auto_close=True)
+            self.assertTrue(g_res["ok"])
+            self.assertEqual(len(g_res["repatched"]), 1)
+            self.assertTrue(g_res["repatched"][0]["closed_for_restart"])
+            self.assertEqual(g_res["repatched"][0]["path"], str(guard_js))
+
+            with (
+                mock.patch.object(
+                    gui_app,
+                    "launch_target_app",
+                    return_value={"ok": True, "launched": True, "path": str(ide_exe)},
+                ) as mock_guard_relaunch,
+                mock.patch.object(gui_app, "append_guard_log"),
+            ):
+                restarted = gui_app._post_guard_once_launches(g_res, auto_launch=True)
+                self.assertEqual(restarted, ["Antigravity IDE"])
+                mock_guard_relaunch.assert_called_once_with("ide", target_path=str(guard_js), skip_if_running=False)
 
 
 if __name__ == "__main__":

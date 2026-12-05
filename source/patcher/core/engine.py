@@ -10,6 +10,7 @@ import threading
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
+from patcher.constants import VERSION
 from patcher.utils.file import (
     file_hash,
     file_size,
@@ -21,10 +22,13 @@ from patcher.utils.file import (
     resign_macos_binary,
 )
 from patcher.utils.atomic import (
+    _normalize_and_check_overlaps,
+    atomic_copy_file_posix,
     atomic_patch_file_posix,
     atomic_replace_posix,
     apply_patches_to_data,
 )
+from patcher.utils.binary import inspect_binary_layout
 from patcher.utils.admin import is_admin, terminate_processes
 
 from patcher.manager.discovery import (
@@ -46,6 +50,7 @@ from patcher.manager.patcher import (
 from patcher.ide.discovery import (
     find_install_root,
     find_main_js,
+    find_ide_companion_files,
     get_ag_version,
     resolve_target_path,
 )
@@ -55,10 +60,17 @@ from patcher.ide.patcher import (
     _ide_cache_dirs,
 )
 
-from patcher.agy.discovery import find_agy_binary, resolve_agy_path
+from patcher.agy.discovery import (
+    find_agy_binary,
+    resolve_agy_path,
+    default_gemini_agy_path,
+)
 from patcher.agy.patcher import (
     BAK_EXT as AGY_BAK_EXT,
     ALL_GATES as AGY_ALL_GATES,
+    resolve_agy_gates,
+    verify_agy_gate_hints,
+    get_detailed_status as get_agy_detailed_status,
     _mapped as _agy_mapped,
     get_status as get_agy_status,
     is_locked as is_agy_locked,
@@ -67,6 +79,7 @@ from patcher.agy.patcher import (
 
 from patcher.vscode.discovery import (
     find_extension_js,
+    find_all_extension_js,
     resolve_extension_path,
     find_gemini_antigravity_binary,
     describe_gemini_binary_path,
@@ -74,6 +87,11 @@ from patcher.vscode.discovery import (
 from patcher.vscode.patcher import (
     BAK_EXT as VSCODE_BAK_EXT,
     is_already_patched as is_vscode_patched,
+    has_any_depatch_marker as has_vscode_depatch_marker,
+    strip_legacy_depatch_markers,
+    is_remote_bootstrap_patched,
+    can_patch_remote_bootstrap_js,
+    patch_remote_bootstrap_js,
     _apply_part1 as _vs_apply_part1,
     _apply_part2 as _vs_apply_part2,
 )
@@ -85,6 +103,130 @@ TARGET_ORDER = ("manager", "ide", "agy", "vscode")
 _SCAN_CACHE = {}
 _SCAN_CACHE_LOCK = threading.Lock()
 _DISK_CACHE_SCHEMA = 2
+_DISK_SCAN_CACHE_MEM = {"sig": None, "entries": {}}
+_CONFIG_LOCK = threading.RLock()
+
+
+def _unique_tmp_path(base_path, tag="tmp"):
+    return f"{base_path}.{os.getpid()}.{threading.get_ident()}.{tag}"
+
+
+def _replace_with_retry(src, dst, retries=5):
+    """Выполняет os.replace с короткими повторами при кратковременной блокировке антивирусом на Windows."""
+    last_err = None
+    for i in range(max(1, int(retries))):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as e:
+            last_err = e
+            if os.name != "nt" or i + 1 >= retries:
+                raise
+            time.sleep(0.04 * (i + 1))
+    if last_err is not None:
+        raise last_err
+
+
+def _resolve_manager_gates_multiarch(data):
+    """Разрешает гейты language_server, поддерживая оба среза (x64 + arm64) в macOS fat/universal2 бинарях."""
+    layout = inspect_binary_layout(data)
+    slices = layout.get("slices") or []
+    if layout.get("format") == "macho_fat" and len(slices) > 1:
+        combined_matches = []
+        primary_kinds = []
+        last_err = None
+        for sl in slices:
+            s_off = sl["slice_offset"]
+            s_end = s_off + sl["slice_size"]
+            try:
+                _ov, pk, sl_matches = resolve_manager_gates(data[s_off:s_end])
+                primary_kinds.append(pk)
+                for k, off, g in sl_matches:
+                    combined_matches.append((k, s_off + off, g))
+            except LookupError as e:
+                last_err = e
+        if not combined_matches:
+            raise last_err or LookupError("сигнатура гейта не найдена в universal2 бинаре")
+        overall = "patched" if all(k == "patched" for k, _, _ in combined_matches) else "unpatched"
+        p_kind = "unpatched" if all(pk == "unpatched" for pk in primary_kinds) else "patched"
+        return overall, p_kind, combined_matches
+    return resolve_manager_gates(data)
+
+
+def _resolve_agy_gates_multiarch(data):
+    """Разрешает гейты agy (CLI + --hub), поддерживая оба среза (x64 + arm64) в macOS fat/universal2 бинарях."""
+    layout = inspect_binary_layout(data)
+    slices = layout.get("slices") or []
+    if layout.get("format") == "macho_fat" and len(slices) > 1:
+        combined = []
+        seen = set()
+        last_err = None
+        for sl in slices:
+            s_off = sl["slice_offset"]
+            s_end = s_off + sl["slice_size"]
+            try:
+                _ov, sl_matches = resolve_agy_gates(data[s_off:s_end])
+                for k, off, g in sl_matches:
+                    abs_off = s_off + off
+                    key = (abs_off, g.desc)
+                    if key not in seen:
+                        seen.add(key)
+                        combined.append((k, abs_off, g))
+            except LookupError as e:
+                last_err = e
+        if not combined:
+            raise last_err or LookupError("сигнатура гейта не найдена в universal2 бинаре")
+        overall = "patched" if all(k == "patched" for k, _, _ in combined) else "unpatched"
+        return overall, combined
+    return resolve_agy_gates(data)
+
+
+def _mgr_detailed_status_multiarch(path):
+    """Возвращает (overall, primary_gate, full_desc, hints) с поддержкой fat/universal2 Mach-O."""
+    if not path or not os.path.isfile(path):
+        return ("unknown", None, "", [])
+    try:
+        with open(path, "rb") as f:
+            head4 = f.read(4)
+        if head4 in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca"):
+            with _mgr_mapped(path) as d:
+                try:
+                    overall, _pk, matches = _resolve_manager_gates_multiarch(d)
+                    descs = []
+                    for _, _, g in matches:
+                        if g.desc not in descs:
+                            descs.append(g.desc)
+                    hints = [{"desc": g.desc, "offset": o} for _, o, g in matches]
+                    return (overall, matches[0][2], " + ".join(descs), hints)
+                except LookupError:
+                    return ("unknown", None, "", [])
+    except OSError:
+        return ("unknown", None, "", [])
+    return get_mgr_detailed_status(path)
+
+
+def _agy_detailed_status_multiarch(path):
+    """Возвращает (overall, full_desc, hints) с поддержкой fat/universal2 Mach-O."""
+    if not path or not os.path.isfile(path):
+        return ("unknown", "", [])
+    try:
+        with open(path, "rb") as f:
+            head4 = f.read(4)
+        if head4 in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca"):
+            with _agy_mapped(path) as d:
+                try:
+                    overall, matches = _resolve_agy_gates_multiarch(d)
+                    descs = []
+                    for _, _, g in matches:
+                        if g.desc not in descs:
+                            descs.append(g.desc)
+                    hints = [{"desc": g.desc, "offset": o} for _, o, g in matches]
+                    return (overall, " + ".join(descs), hints)
+                except LookupError:
+                    return ("unknown", "", [])
+    except OSError:
+        return ("unknown", "", [])
+    return get_agy_detailed_status(path)
 
 
 def _disk_scan_cache_path():
@@ -93,15 +235,24 @@ def _disk_scan_cache_path():
 
 def _load_disk_scan_cache():
     p = _disk_scan_cache_path()
-    if not os.path.isfile(p):
+    try:
+        st = os.stat(p)
+    except OSError:
+        _DISK_SCAN_CACHE_MEM["sig"] = None
+        _DISK_SCAN_CACHE_MEM["entries"] = {}
         return {}
+    sig = (st.st_size, int(st.st_mtime_ns))
+    if _DISK_SCAN_CACHE_MEM["sig"] == sig:
+        return dict(_DISK_SCAN_CACHE_MEM["entries"])
     try:
         with open(p, "r", encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, dict) and data.get("schema") == _DISK_CACHE_SCHEMA:
             entries = data.get("entries")
             if isinstance(entries, dict):
-                return entries
+                _DISK_SCAN_CACHE_MEM["sig"] = sig
+                _DISK_SCAN_CACHE_MEM["entries"] = dict(entries)
+                return dict(entries)
     except Exception:
         pass
     return {}
@@ -109,7 +260,7 @@ def _load_disk_scan_cache():
 
 def _save_disk_scan_cache(entries):
     p = _disk_scan_cache_path()
-    tmp = p + ".tmp"
+    tmp = _unique_tmp_path(p, "tmp")
     try:
         if len(entries) > 32:
             keys = list(entries.keys())[-32:]
@@ -117,8 +268,19 @@ def _save_disk_scan_cache(entries):
         payload = {"schema": _DISK_CACHE_SCHEMA, "entries": entries}
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             json.dump(payload, f, indent=2, ensure_ascii=False)
-        os.replace(tmp, p)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        _replace_with_retry(tmp, p)
         fix_posix_permissions(p)
+        try:
+            st = os.stat(p)
+            _DISK_SCAN_CACHE_MEM["sig"] = (st.st_size, int(st.st_mtime_ns))
+            _DISK_SCAN_CACHE_MEM["entries"] = dict(entries)
+        except OSError:
+            _DISK_SCAN_CACHE_MEM["sig"] = None
     except Exception:
         try:
             if os.path.isfile(tmp):
@@ -156,12 +318,51 @@ def _scan_manager_fast(path):
             overall, _pg, full_desc, _vhints = verified
             return (overall, full_desc)
 
-    # 2. Полный быстрый скан секции .text (PE/ELF/Mach-O + Go pclntab при коллизии)
-    overall, _pg, full_desc, hints = get_mgr_detailed_status(path)
+    # 2. Полный быстрый скан секции .text (PE/ELF/Mach-O/universal2 + Go pclntab при коллизии)
+    overall, _pg, full_desc, hints = _mgr_detailed_status_multiarch(path)
     if hints:
         with _SCAN_CACHE_LOCK:
             entries = _load_disk_scan_cache()
             entries[norm] = {
+                "size": sig_size,
+                "mtime_ns": sig_mtime,
+                "hints": hints,
+            }
+            _save_disk_scan_cache(entries)
+    return (overall, full_desc)
+
+
+def _scan_agy_fast(path):
+    """Сканирует agy (CLI + --hub) с проверенным дисковым кэшем смещений (<0.5 мс при повторном запуске)."""
+    if not path or not os.path.isfile(path):
+        return ("unknown", "")
+    norm = os.path.normcase(os.path.abspath(path))
+    cache_key = f"agy::{norm}"
+    try:
+        st = os.stat(path)
+        sig_size, sig_mtime = st.st_size, int(st.st_mtime_ns)
+    except OSError:
+        return ("unknown", "")
+
+    with _SCAN_CACHE_LOCK:
+        entries = _load_disk_scan_cache()
+        entry = entries.get(cache_key)
+    if (
+        isinstance(entry, dict)
+        and entry.get("size") == sig_size
+        and entry.get("mtime_ns") == sig_mtime
+        and entry.get("hints")
+    ):
+        verified = verify_agy_gate_hints(path, entry["hints"])
+        if verified is not None:
+            overall, full_desc, _vhints = verified
+            return (overall, full_desc)
+
+    overall, full_desc, hints = _agy_detailed_status_multiarch(path)
+    if hints:
+        with _SCAN_CACHE_LOCK:
+            entries = _load_disk_scan_cache()
+            entries[cache_key] = {
                 "size": sig_size,
                 "mtime_ns": sig_mtime,
                 "hints": hints,
@@ -175,6 +376,8 @@ def invalidate_scan_cache(path=None):
     with _SCAN_CACHE_LOCK:
         if path is None:
             _SCAN_CACHE.clear()
+            _DISK_SCAN_CACHE_MEM["sig"] = None
+            _DISK_SCAN_CACHE_MEM["entries"] = {}
             try:
                 p = _disk_scan_cache_path()
                 if os.path.isfile(p):
@@ -187,8 +390,12 @@ def invalidate_scan_cache(path=None):
         for k in stale:
             _SCAN_CACHE.pop(k, None)
         entries = _load_disk_scan_cache()
-        if norm in entries:
-            entries.pop(norm, None)
+        removed_any = False
+        for ck in (norm, f"agy::{norm}"):
+            if ck in entries:
+                entries.pop(ck, None)
+                removed_any = True
+        if removed_any:
             _save_disk_scan_cache(entries)
 
 
@@ -255,8 +462,7 @@ def _config_path():
     return os.path.join(get_state_dir(), "config.json")
 
 
-def load_config():
-    p = _config_path()
+def _normalize_loaded_config(data):
     default = {
         "paths": {},
         "guard_interval_sec": 3,
@@ -264,21 +470,47 @@ def load_config():
         "monitor_opt_out": False,
         "auto_launch_after_patch": True,
     }
-    if not os.path.isfile(p):
+    if not isinstance(data, dict):
         return dict(default, paths={})
-    try:
-        with open(p, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
-            return dict(default, paths={})
-        data.setdefault("paths", {})
-        data.setdefault("guard_interval_sec", 3)
-        data.setdefault("guard_opt_out", False)
-        data.setdefault("monitor_opt_out", False)
-        data.setdefault("auto_launch_after_patch", True)
-        return data
-    except Exception:
-        return dict(default, paths={})
+    out = dict(data)
+    if not isinstance(out.get("paths"), dict):
+        out["paths"] = {}
+    else:
+        out["paths"] = dict(out["paths"])
+    out.setdefault("guard_interval_sec", 3)
+    out.setdefault("guard_opt_out", False)
+    out.setdefault("monitor_opt_out", False)
+    out.setdefault("auto_launch_after_patch", True)
+    return out
+
+
+def load_config():
+    with _CONFIG_LOCK:
+        p = _config_path()
+        bak = f"{p}.bak"
+        if not os.path.isfile(p) and not os.path.isfile(bak):
+            return _normalize_loaded_config(None)
+        for attempt in range(2):
+            if os.path.isfile(p):
+                try:
+                    with open(p, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    if isinstance(data, dict):
+                        return _normalize_loaded_config(data)
+                except Exception:
+                    if attempt == 0:
+                        time.sleep(0.015)
+                        continue
+            break
+        if os.path.isfile(bak):
+            try:
+                with open(bak, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    return _normalize_loaded_config(data)
+            except Exception:
+                pass
+        return _normalize_loaded_config(None)
 
 
 def get_auto_launch_enabled():
@@ -287,21 +519,45 @@ def get_auto_launch_enabled():
 
 
 def set_auto_launch_enabled(enabled):
-    cfg = load_config()
-    cfg["auto_launch_after_patch"] = bool(enabled)
-    save_config(cfg)
-    return bool(enabled)
+    with _CONFIG_LOCK:
+        cfg = load_config()
+        cfg["auto_launch_after_patch"] = bool(enabled)
+        save_config(cfg)
+        return bool(enabled)
 
 
 def save_config(cfg):
-    p = _config_path()
-    try:
-        with open(p, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, indent=2, ensure_ascii=False)
-        fix_posix_permissions(p)
-        return True
-    except Exception:
-        return False
+    with _CONFIG_LOCK:
+        p = _config_path()
+        tmp = _unique_tmp_path(p, "tmp")
+        bak = f"{p}.bak"
+        try:
+            payload = json.dumps(cfg, indent=2, ensure_ascii=False)
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                f.write(payload)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+            _replace_with_retry(tmp, p)
+            fix_posix_permissions(p)
+            try:
+                tmp_bak = _unique_tmp_path(bak, "tmp")
+                with open(tmp_bak, "w", encoding="utf-8", newline="\n") as fb:
+                    fb.write(payload)
+                _replace_with_retry(tmp_bak, bak)
+                fix_posix_permissions(bak)
+            except Exception:
+                pass
+            return True
+        except Exception:
+            try:
+                if os.path.isfile(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            return False
 
 
 def get_protected_targets():
@@ -315,30 +571,33 @@ def get_protected_targets():
 
 
 def set_protected_targets(target_ids):
-    cfg = load_config()
-    valid = set(TARGET_ORDER)
-    ordered = [t for t in TARGET_ORDER if t in target_ids and t in valid]
-    cfg["protected_targets"] = ordered
-    save_config(cfg)
-    return ordered
+    with _CONFIG_LOCK:
+        cfg = load_config()
+        valid = set(TARGET_ORDER)
+        ordered = [t for t in TARGET_ORDER if t in target_ids and t in valid]
+        cfg["protected_targets"] = ordered
+        save_config(cfg)
+        return ordered
 
 
 def mark_target_protected(target_id):
     """Добавляет конкретную цель в список защиты Update Guard (не затрагивая остальные)."""
     if target_id not in TARGET_ORDER:
         return []
-    cur = get_protected_targets()
-    items = list(cur) if cur is not None else []
-    if target_id not in items:
-        items.append(target_id)
-    return set_protected_targets(items)
+    with _CONFIG_LOCK:
+        cur = get_protected_targets()
+        items = list(cur) if cur is not None else []
+        if target_id not in items:
+            items.append(target_id)
+        return set_protected_targets(items)
 
 
 def unmark_target_protected(target_id):
     """Убирает цель из защиты Update Guard (например, при откате), чтобы сторож не перепатчивал её."""
-    cur = get_protected_targets()
-    items = [t for t in (cur or []) if t != target_id]
-    return set_protected_targets(items)
+    with _CONFIG_LOCK:
+        cur = get_protected_targets()
+        items = [t for t in (cur or []) if t != target_id]
+        return set_protected_targets(items)
 
 
 def ensure_protected_targets_initialized(items=None):
@@ -381,12 +640,12 @@ def _backup_if_needed(path, bak_ext):
             return bak, False
     if sys.platform == "darwin":
         ensure_macos_writable(path)
-    tmp_bak = f"{bak}.tmp"
+    tmp_bak = _unique_tmp_path(bak, "tmp")
 
     def _copy_atomic():
         try:
             shutil.copy2(path, tmp_bak)
-            os.replace(tmp_bak, bak)
+            _replace_with_retry(tmp_bak, bak)
         finally:
             if os.path.isfile(tmp_bak):
                 try:
@@ -418,14 +677,25 @@ def cleanup_stale_swap_files(path):
     prefixes = (
         base + ".depatch_old",
         base + ".depatch_new",
+        base + ".depatch_restore",
         base + ".old.",
         base + ".agybak.tmp",
         base + ".bak.tmp",
         base + ".vscodebak.tmp",
     )
+    tmp_bak_prefixes = (
+        base + ".",
+        base + ".agybak.",
+        base + ".bak.",
+        base + ".vscodebak.",
+    )
     try:
         for name in os.listdir(parent):
-            if any(name.startswith(pref) for pref in prefixes):
+            is_stale = any(name.startswith(pref) for pref in prefixes) or (
+                any(name.startswith(pref) for pref in tmp_bak_prefixes)
+                and (name.endswith(".tmp") or name.endswith(".depatch.tmp"))
+            )
+            if is_stale:
                 fp = os.path.join(parent, name)
                 try:
                     os.remove(fp)
@@ -452,33 +722,68 @@ def _remove_old_swap_with_wait(old_swap, max_wait=2.0):
             time.sleep(0.1)
 
 
+def _verify_and_write_nt_patches(f, file_len, patches):
+    """Валидирует смещения и актуальность байтов в открытом файле Windows перед записью (с авто-откатом при сбое)."""
+    dedup_patches = _normalize_and_check_overlaps(file_len, patches)
+    saved_orig = []
+    for off, g in dedup_patches:
+        if hasattr(g, "orig"):
+            f.seek(off)
+            cur = f.read(len(g.orig))
+            if cur != g.orig:
+                raise ValueError(f"Original bytes mismatch at offset 0x{off:x}")
+            saved_orig.append((off, cur))
+        else:
+            if callable(getattr(g, "verify_at_offset", None)):
+                if g.verify_at_offset(f, off) is None:
+                    raise ValueError(f"Сигнатура изменилась до записи по смещению 0x{off:x}")
+            f.seek(off)
+            saved_orig.append((off, f.read(len(g.fix))))
+
+    try:
+        for off, g in dedup_patches:
+            f.seek(off)
+            f.write(g.fix)
+        f.flush()
+        os.fsync(f.fileno())
+    except Exception:
+        for off, orig_bytes in saved_orig:
+            try:
+                f.seek(off)
+                f.write(orig_bytes)
+            except OSError:
+                pass
+        try:
+            f.flush()
+        except OSError:
+            pass
+        raise
+
+
 def _swap_locked_windows_binary(path, patches):
     """Горячая замена занятого .exe на Windows (NTFS разрешает rename запущенного образа):
     копирует -> правит копию -> переименовывает старый в .depatch_old -> ставит новый на место."""
     file_len = os.path.getsize(path)
-    for off, g in patches:
-        if off < 0 or off + len(g.fix) > file_len:
-            raise ValueError(f"Смещение за пределами файла: 0x{off:x}")
+    dedup_patches = _normalize_and_check_overlaps(file_len, patches)
 
-    stamp = f"{os.getpid()}_{int(time.time() * 1000) % 100000}"
+    stamp = f"{os.getpid()}_{threading.get_ident()}_{int(time.time() * 1000) % 100000}"
     new_path = f"{path}.depatch_new.{stamp}"
     old_path = f"{path}.depatch_old.{stamp}"
 
     try:
         shutil.copy2(path, new_path)
+        new_len = os.path.getsize(new_path)
+        if new_len != file_len:
+            raise ValueError(f"Размер файла изменился во время копирования ({file_len} -> {new_len})")
         with open(new_path, "r+b") as f:
-            for off, g in patches:
-                f.seek(off)
-                f.write(g.fix)
-            f.flush()
-            os.fsync(f.fileno())
+            _verify_and_write_nt_patches(f, new_len, dedup_patches)
 
-        os.rename(path, old_path)
+        os.replace(path, old_path)
         try:
-            os.rename(new_path, path)
+            _replace_with_retry(new_path, path)
         except Exception:
             try:
-                os.rename(old_path, path)
+                os.replace(old_path, path)
             except OSError:
                 pass
             raise
@@ -495,16 +800,15 @@ def _write_binary_patches(path, patches):
     """Применяет бинарные правки безопасно: на Windows точечная запись по смещению (<2 мс),
     на POSIX потоковая атомарная замена файла (пик RAM ~4 МБ)."""
     if os.name == "nt":
+        if os.path.islink(path):
+            raise ValueError("Refusing to patch symlink")
         file_len = os.path.getsize(path)
-        for off, g in patches:
-            if off < 0 or off + len(g.fix) > file_len:
-                raise ValueError(f"Смещение за пределами файла: 0x{off:x}")
+        dedup_patches = _normalize_and_check_overlaps(file_len, patches)
         with open(path, "r+b") as f:
-            for off, g in patches:
-                f.seek(off)
-                f.write(g.fix)
-            f.flush()
-            os.fsync(f.fileno())
+            actual_len = os.fstat(f.fileno()).st_size
+            if actual_len != file_len:
+                raise ValueError(f"Размер файла изменился до записи ({file_len} -> {actual_len})")
+            _verify_and_write_nt_patches(f, actual_len, dedup_patches)
     else:
         if sys.platform == "darwin":
             ensure_macos_writable(path)
@@ -513,12 +817,72 @@ def _write_binary_patches(path, patches):
 
 def _write_text_atomic(path, text):
     if os.name == "nt":
-        with open(path, "w", encoding="utf-8", newline="") as f:
-            f.write(text)
+        if os.path.islink(path):
+            raise ValueError("Refusing to patch symlink")
+        tmp = _unique_tmp_path(path, "depatch.tmp")
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+            _replace_with_retry(tmp, path)
+            return
+        except PermissionError:
+            try:
+                if os.path.isfile(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+                f.flush()
+        finally:
+            if os.path.isfile(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
     else:
         if sys.platform == "darwin":
             ensure_macos_writable(path)
         atomic_replace_posix(path, text.encode("utf-8"))
+
+
+def _restore_file_from_backup(bak_path, target_path):
+    """Атомарно и без всплесков RAM восстанавливает target_path из bak_path на Windows и POSIX."""
+    if os.name == "nt":
+        stamp = f"{os.getpid()}_{threading.get_ident()}_{int(time.time() * 1000) % 100000}"
+        tmp_restore = f"{target_path}.depatch_restore.{stamp}.tmp"
+        old_swap = f"{target_path}.depatch_old.{stamp}"
+        try:
+            shutil.copy2(bak_path, tmp_restore)
+            try:
+                _replace_with_retry(tmp_restore, target_path)
+            except PermissionError:
+                os.replace(target_path, old_swap)
+                try:
+                    _replace_with_retry(tmp_restore, target_path)
+                except Exception:
+                    try:
+                        os.replace(old_swap, target_path)
+                    except OSError:
+                        pass
+                    raise
+                _remove_old_swap_with_wait(old_swap, max_wait=1.0)
+        finally:
+            if os.path.isfile(tmp_restore):
+                try:
+                    os.remove(tmp_restore)
+                except OSError:
+                    pass
+    else:
+        if sys.platform == "darwin":
+            ensure_macos_writable(target_path)
+        atomic_copy_file_posix(bak_path, target_path, meta_source=bak_path)
+    fix_posix_permissions(target_path)
 
 
 def _resolve_target_paths(overrides=None):
@@ -553,11 +917,38 @@ def resolve_watch_paths(overrides=None, only_targets=None):
     paths = _resolve_target_paths(overrides=overrides)
     if only_targets is not None:
         allowed_keys = set(only_targets)
-        if "vscode" in allowed_keys:
+        if "vscode" in allowed_keys or "ide" in allowed_keys:
             allowed_keys.add("vscode_agy")
         items = [paths[k] for k in paths if k in allowed_keys]
     else:
+        allowed_keys = set(paths.keys())
         items = list(paths.values())
+
+    if "ide" in allowed_keys and paths.get("ide") and os.path.isfile(paths["ide"]):
+        comp = find_ide_companion_files(paths["ide"])
+        for cp in (
+            comp.get("builtin_agy_js"),
+            comp.get("builtin_openssh_js"),
+            comp.get("builtin_wsl_js"),
+            comp.get("staged_main_js"),
+            comp.get("staged_agy_js"),
+            comp.get("staged_openssh_js"),
+            comp.get("staged_wsl_js"),
+        ):
+            if cp:
+                items.append(cp)
+
+    if "vscode" in allowed_keys:
+        try:
+            items.extend(find_all_extension_js())
+        except Exception:
+            pass
+
+    if "ide" in allowed_keys or "vscode" in allowed_keys or "agy" in allowed_keys:
+        def_agy = default_gemini_agy_path()
+        if def_agy and os.path.isfile(def_agy):
+            items.append(def_agy)
+
     seen = set()
     result = []
     for p in items:
@@ -605,21 +996,127 @@ def discover_all(overrides=None):
         "gate": mgr_gate,
     })
 
+    def _scan_ide_js(p):
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                content = f.read()
+            return "patched" if is_ide_patched(content) else "unpatched"
+        except Exception:
+            return "unknown"
+
+    def _scan_vs_js(p):
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                c = f.read()
+            return "patched" if is_vscode_patched(c) else "unpatched"
+        except Exception:
+            return "unknown"
+
+    def _scan_remote_js(p):
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                c = f.read()
+            if is_remote_bootstrap_patched(c):
+                return "patched"
+            return "unpatched" if can_patch_remote_bootstrap_js(c) else "skipped"
+        except Exception:
+            return "unknown"
+
     # 2. Antigravity IDE
     ide_path = paths["ide"]
     ide_found = bool(ide_path and os.path.isfile(ide_path))
     ide_status = "not_found"
     ide_ver = None
     ide_size = 0
+    ide_gate = "isGoogleInternal -> true"
+    ide_extra = {}
     if ide_found:
-        def _scan_ide(p):
-            try:
-                with open(p, "r", encoding="utf-8") as f:
-                    content = f.read()
-                return "patched" if is_ide_patched(content) else "unpatched"
-            except Exception:
-                return "unknown"
-        ide_status = _cached_target_scan("ide", ide_path, _scan_ide)
+        main_status = _cached_target_scan("ide", ide_path, _scan_ide_js)
+        comp = find_ide_companion_files(ide_path)
+        builtin_agy_js = comp.get("builtin_agy_js", "")
+        builtin_openssh_js = comp.get("builtin_openssh_js", "")
+        builtin_wsl_js = comp.get("builtin_wsl_js", "")
+        staged_main_js = comp.get("staged_main_js", "")
+        staged_agy_js = comp.get("staged_agy_js", "")
+        staged_openssh_js = comp.get("staged_openssh_js", "")
+        staged_wsl_js = comp.get("staged_wsl_js", "")
+
+        staged_main_status = _cached_target_scan("ide", staged_main_js, _scan_ide_js) if staged_main_js else ""
+        staged_agy_status = _cached_target_scan("vscode", staged_agy_js, _scan_vs_js) if staged_agy_js else ""
+        openssh_status = _cached_target_scan("remote_js", builtin_openssh_js, _scan_remote_js) if builtin_openssh_js else ""
+        wsl_status = _cached_target_scan("remote_js", builtin_wsl_js, _scan_remote_js) if builtin_wsl_js else ""
+        staged_openssh_status = _cached_target_scan("remote_js", staged_openssh_js, _scan_remote_js) if staged_openssh_js else ""
+        staged_wsl_status = _cached_target_scan("remote_js", staged_wsl_js, _scan_remote_js) if staged_wsl_js else ""
+
+        if builtin_agy_js:
+            builtin_js_status = _cached_target_scan("vscode", builtin_agy_js, _scan_vs_js)
+            gemini_agy = paths["vscode_agy"]
+            gemini_agy_found = bool(gemini_agy and os.path.isfile(gemini_agy))
+            gemini_agy_status = "not_found"
+            gemini_agy_gate = ""
+            if gemini_agy_found:
+                gemini_agy_status, gemini_agy_gate = _cached_target_scan("vscode_agy", gemini_agy, _scan_agy_fast)
+
+            remote_ok = (
+                (not builtin_openssh_js or openssh_status in ("patched", "skipped"))
+                and (not builtin_wsl_js or wsl_status in ("patched", "skipped"))
+                and (not staged_openssh_js or staged_openssh_status in ("patched", "skipped"))
+                and (not staged_wsl_js or staged_wsl_status in ("patched", "skipped"))
+            )
+            js_parts_ok = (
+                main_status == "patched"
+                and builtin_js_status == "patched"
+                and remote_ok
+                and (not staged_main_js or staged_main_status == "patched")
+                and (not staged_agy_js or staged_agy_status == "patched")
+            )
+            if main_status == "unknown" or builtin_js_status == "unknown" or (gemini_agy_found and gemini_agy_status == "unknown"):
+                ide_status = "unknown"
+            elif js_parts_ok and (not gemini_agy_found or gemini_agy_status == "patched"):
+                ide_status = "patched"
+            else:
+                ide_status = "unpatched"
+
+            gate_parts = ["main.js", "extensions/agy"]
+            if builtin_openssh_js or builtin_wsl_js:
+                rem_tags = []
+                if builtin_openssh_js:
+                    rem_tags.append("SSH")
+                if builtin_wsl_js:
+                    rem_tags.append("WSL")
+                gate_parts.append("/".join(rem_tags) + " Remote")
+            if gemini_agy_found:
+                gate_parts.append(f"agy ({gemini_agy_gate or gemini_agy_status})")
+            if staged_main_js:
+                gate_parts.append("staged _/" + ("OK" if staged_main_status == "patched" else "не пропатчен"))
+            ide_gate = " + ".join(gate_parts)
+            ide_extra = {
+                "main_status": main_status,
+                "builtin_agy_js": builtin_agy_js,
+                "builtin_agy_js_status": builtin_js_status,
+                "builtin_openssh_js": builtin_openssh_js,
+                "openssh_status": openssh_status,
+                "builtin_wsl_js": builtin_wsl_js,
+                "wsl_status": wsl_status,
+                "agy_bin_path": gemini_agy,
+                "agy_bin_found": gemini_agy_found,
+                "agy_bin_status": gemini_agy_status,
+                "staged_main_js": staged_main_js,
+                "staged_main_status": staged_main_status,
+            }
+        else:
+            if main_status == "patched" and staged_main_js and staged_main_status != "patched":
+                ide_status = "unpatched"
+                ide_gate = "isGoogleInternal -> true + staged _/ (не пропатчен)"
+            else:
+                ide_status = main_status
+            if staged_main_js:
+                ide_extra = {
+                    "main_status": main_status,
+                    "staged_main_js": staged_main_js,
+                    "staged_main_status": staged_main_status,
+                }
+
         ide_ver, _ = get_ag_version(ide_path)
         ide_size = file_size(ide_path)
     items.append({
@@ -627,7 +1124,7 @@ def discover_all(overrides=None):
         "priority": 2,
         "featured": False,
         "name": "Antigravity IDE",
-        "subtitle": "Редактор кода (main.js / isGoogleInternal + кэш)",
+        "subtitle": "Редактор кода (main.js + extensions/agy + --hub кэш)",
         "path": ide_path,
         "found": ide_found,
         "status": ide_status,
@@ -635,23 +1132,27 @@ def discover_all(overrides=None):
         "size_bytes": ide_size,
         "size_human": format_bytes(ide_size) if ide_size else "—",
         "has_backup": bool(ide_found and os.path.isfile(ide_path + ".bak")),
-        "gate": "isGoogleInternal -> true",
+        "gate": ide_gate,
+        "extra": ide_extra,
     })
 
     # 3. Antigravity CLI (agy)
     agy_path = paths["agy"]
     agy_found = bool(agy_path and os.path.isfile(agy_path))
     agy_status = "not_found"
+    agy_gate = "CLI + --hub (hasValidAuth + onboardUser)"
     agy_size = 0
     if agy_found:
-        agy_status = _cached_target_scan("agy", agy_path, lambda p: get_agy_status(p)[0])
+        agy_status, detected_agy_gate = _cached_target_scan("agy", agy_path, _scan_agy_fast)
+        if detected_agy_gate:
+            agy_gate = detected_agy_gate
         agy_size = file_size(agy_path)
     items.append({
         "id": "agy",
         "priority": 3,
         "featured": False,
         "name": "Antigravity CLI (agy)",
-        "subtitle": "Консольная утилита Antigravity CLI / agy (x64 & ARM64)",
+        "subtitle": "Бинарь Antigravity CLI / --hub (x64 & ARM64)",
         "path": agy_path,
         "found": agy_found,
         "status": agy_status,
@@ -659,10 +1160,10 @@ def discover_all(overrides=None):
         "size_bytes": agy_size,
         "size_human": format_bytes(agy_size) if agy_size else "—",
         "has_backup": bool(agy_found and os.path.isfile(agy_path + AGY_BAK_EXT)),
-        "gate": "снятие экрана eligibility",
+        "gate": agy_gate,
     })
 
-    # 4. Antigravity VS Code Extension + ~/.gemini/bin binary
+    # 4. Antigravity VS Code Extension / Remote Server + ~/.gemini/bin binary
     vs_path = paths["vscode"]
     vs_agy = paths["vscode_agy"]
     vs_found = bool(vs_path and os.path.isfile(vs_path))
@@ -671,17 +1172,21 @@ def discover_all(overrides=None):
     vs_agy_status = "not_found"
     vs_size = 0
     if vs_found:
-        def _scan_vs(p):
-            try:
-                with open(p, "r", encoding="utf-8") as f:
-                    c = f.read()
-                return "patched" if is_vscode_patched(c) else "unpatched"
-            except Exception:
-                return "unknown"
-        vs_js_status = _cached_target_scan("vscode", vs_path, _scan_vs)
+        js_files_to_check = [vs_path]
+        if not (overrides or {}).get("vscode"):
+            for extra_js in find_all_extension_js():
+                if extra_js not in js_files_to_check:
+                    js_files_to_check.append(extra_js)
+        js_states = [_cached_target_scan("vscode", p, _scan_vs_js) for p in js_files_to_check]
+        if all(s == "patched" for s in js_states):
+            vs_js_status = "patched"
+        elif any(s == "unknown" for s in js_states):
+            vs_js_status = "unknown"
+        else:
+            vs_js_status = "unpatched"
         vs_size = file_size(vs_path)
     if vs_agy_found:
-        vs_agy_status = _cached_target_scan("vscode_agy", vs_agy, lambda p: get_agy_status(p)[0])
+        vs_agy_status, _vs_agy_gate = _cached_target_scan("vscode_agy", vs_agy, _scan_agy_fast)
 
     if vs_found and vs_agy_found:
         if vs_js_status == "patched" and vs_agy_status == "patched":
@@ -724,10 +1229,11 @@ def discover_all(overrides=None):
 
 def set_custom_path(target_id, raw_path):
     """Validates and saves a custom target path into ~/.depatch/config.json."""
-    cfg = load_config()
     if not raw_path or not raw_path.strip():
-        cfg.get("paths", {}).pop(target_id, None)
-        save_config(cfg)
+        with _CONFIG_LOCK:
+            cfg = load_config()
+            cfg.get("paths", {}).pop(target_id, None)
+            save_config(cfg)
         return {"ok": True, "path": "", "message": "Пользовательский путь сброшен (включён автопоиск)."}
 
     resolved = ""
@@ -749,8 +1255,10 @@ def set_custom_path(target_id, raw_path):
     if not resolved or not os.path.isfile(resolved):
         return {"ok": False, "path": "", "message": "Не удалось найти целевой файл по указанному пути."}
 
-    cfg.setdefault("paths", {})[target_id] = resolved
-    save_config(cfg)
+    with _CONFIG_LOCK:
+        cfg = load_config()
+        cfg.setdefault("paths", {})[target_id] = resolved
+        save_config(cfg)
     return {"ok": True, "path": resolved, "message": f"Путь сохранён: {resolved}"}
 
 
@@ -762,7 +1270,7 @@ def _patch_manager_core(path, force=False, auto_close=False, compute_hash=False)
     try:
         with _mgr_mapped(path) as d:
             try:
-                overall, primary_kind, matches = resolve_manager_gates(d)
+                overall, primary_kind, matches = _resolve_manager_gates_multiarch(d)
             except LookupError as e:
                 return {
                     "ok": False,
@@ -783,6 +1291,7 @@ def _patch_manager_core(path, force=False, auto_close=False, compute_hash=False)
             "details": [f"{g.desc} @ 0x{o:x}" for _k, o, g in matches],
         }
 
+    all_unpatched = all(k == "unpatched" for k, _, _ in matches)
     patches_to_write = [(o, g) for _k, o, g in matches] if force else [(o, g) for k, o, g in matches if k == "unpatched"]
     cleanup_stale_swap_files(path)
     hash_before = file_hash(path) if compute_hash else ""
@@ -793,7 +1302,7 @@ def _patch_manager_core(path, force=False, auto_close=False, compute_hash=False)
             # На Windows занятый language_server.exe можно атомарно подменить через rename + мягкий перезапуск
             # только language_server (Electron [Auto-Restart] сам поднимет его обратно без закрытия окна!).
             try:
-                if primary_kind == "unpatched" or not os.path.isfile(path + MGR_BAK_EXT):
+                if all_unpatched:
                     _backup_if_needed(path, MGR_BAK_EXT)
                 old_swap = _swap_locked_windows_binary(path, patches_to_write)
                 hot_swapped = True
@@ -828,7 +1337,7 @@ def _patch_manager_core(path, force=False, auto_close=False, compute_hash=False)
             try:
                 with _mgr_mapped(path) as d:
                     try:
-                        overall, primary_kind, matches = resolve_manager_gates(d)
+                        overall, primary_kind, matches = _resolve_manager_gates_multiarch(d)
                     except LookupError as e:
                         return {
                             "ok": False,
@@ -848,10 +1357,13 @@ def _patch_manager_core(path, force=False, auto_close=False, compute_hash=False)
                     "message": f"Antigravity 2.0 уже пропатчен ({all_desc}).",
                     "details": [f"{g.desc} @ 0x{o:x}" for _k, o, g in matches],
                 }
+            all_unpatched = all(k == "unpatched" for k, _, _ in matches)
             patches_to_write = [(o, g) for _k, o, g in matches] if force else [(o, g) for k, o, g in matches if k == "unpatched"]
 
         try:
-            if primary_kind == "unpatched" or not os.path.isfile(path + MGR_BAK_EXT):
+            # Перезаписываем/создаём .agybak ТОЛЬКО когда все найденные гейты ещё чистые (all_unpatched),
+            # чтобы никогда не затереть эталонный бэкап частично или полностью пропатченным бинарём.
+            if all_unpatched:
                 _backup_if_needed(path, MGR_BAK_EXT)
         except Exception as e:
             return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка создания бэкапа: {e}"}
@@ -883,8 +1395,28 @@ def _patch_manager_core(path, force=False, auto_close=False, compute_hash=False)
         except Exception as e:
             return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка записи: {e}"}
 
-    resign_macos_bundle(path)
-    resign_macos_binary(path)
+    # На macOS сначала переподписываем сам вложенный Mach-O бинарь, и только затем внешний .app-бандл!
+    sig_bin_ok = resign_macos_binary(path)
+    sig_app_ok = resign_macos_bundle(path)
+    if sys.platform == "darwin" and (not sig_bin_ok or not sig_app_ok):
+        bak = path + MGR_BAK_EXT
+        rolled_back = False
+        if os.path.isfile(bak):
+            try:
+                _restore_file_from_backup(bak, path)
+                resign_macos_bundle(path)
+                rolled_back = True
+            except Exception:
+                pass
+        invalidate_scan_cache(path)
+        return {
+            "ok": False,
+            "changed": False,
+            "rolled_back": rolled_back,
+            "status": "error",
+            "message": "Ошибка переподписи codesign на macOS — выполнен автоматический откат бинаря из бэкапа.",
+        }
+
     invalidate_scan_cache(path)
     hash_after = file_hash(path) if compute_hash else ""
     applied_desc = " + ".join(f"{g.desc} @ 0x{o:x}" for o, g in patches_to_write)
@@ -901,16 +1433,13 @@ def _patch_manager_core(path, force=False, auto_close=False, compute_hash=False)
     }
 
 
-def _patch_ide_core(path, force=False, auto_close=False):
-    if not path or not os.path.isfile(path):
-        return {"ok": False, "changed": False, "status": "not_found", "message": "Файл main.js (Antigravity IDE) не найден."}
-
-    hash_before = file_hash(path)
+def _patch_ide_single_main_js(path, force=False, auto_close=False):
+    """Патчит один файл out/main.js Antigravity IDE (`isGoogleInternal -> true`)."""
     try:
         with open(path, "r", encoding="utf-8") as f:
             content = f.read()
     except Exception as e:
-        return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка чтения main.js: {e}"}
+        return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка чтения {os.path.basename(path)}: {e}"}
 
     already = is_ide_patched(content)
     if already and not force:
@@ -918,7 +1447,7 @@ def _patch_ide_core(path, force=False, auto_close=False):
             "ok": True,
             "changed": False,
             "status": "patched",
-            "message": "Antigravity IDE уже пропатчен.",
+            "message": "main.js уже пропатчен.",
             "details": ["isGoogleInternal -> true (уже пропатчен)"],
         }
 
@@ -928,7 +1457,7 @@ def _patch_ide_core(path, force=False, auto_close=False):
             "ok": False,
             "changed": False,
             "status": "unknown",
-            "message": "Паттерн isGoogleInternal не найден в main.js.",
+            "message": f"Паттерн isGoogleInternal не найден в {path}.",
         }
 
     if new_content == content:
@@ -936,7 +1465,8 @@ def _patch_ide_core(path, force=False, auto_close=False):
             "ok": True,
             "changed": False,
             "status": "patched",
-            "message": "Изменений не требуется — файл уже пропатчен.",
+            "message": "main.js уже пропатчен.",
+            "details": [f"{r['Name']}: {r['Detail']}" for r in results],
         }
 
     try:
@@ -945,6 +1475,7 @@ def _patch_ide_core(path, force=False, auto_close=False):
     except Exception as e:
         return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка бэкапа: {e}"}
 
+    closed_on_retry = False
     for attempt in range(2):
         try:
             _write_text_atomic(path, new_content)
@@ -956,13 +1487,232 @@ def _patch_ide_core(path, force=False, auto_close=False):
                     time.sleep(0.5)
                     continue
                 if auto_close:
-                    terminate_processes(["Antigravity", "Antigravity IDE", "antigravity", "antigravity-ide"])
+                    terminate_processes(["Antigravity IDE", "antigravity-ide"])
+                    closed_on_retry = True
                     time.sleep(1.5)
                     continue
             return {"ok": False, "changed": False, "status": "error", "message": f"Нет доступа на запись: {e}"}
         except Exception as e:
             return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка записи: {e}"}
 
+    invalidate_scan_cache(path)
+    return {
+        "ok": True,
+        "changed": True,
+        "closed_on_retry": closed_on_retry,
+        "status": "patched",
+        "message": "main.js пропатчен.",
+        "details": [f"{r['Name']}: {r['Detail']}" for r in results],
+    }
+
+
+def _patch_extension_js_file(js_path):
+    """Патчит один файл extensions/agy/vscode/extension.js (V3: защита от SHA-512 + pre-spawn agy, или legacy).
+
+    Никогда не перезаписывает чистый `.vscodebak` файлом с устаревшими маркерами DePatch (например, V2 -> V3).
+    """
+    try:
+        with open(js_path, "r", encoding="utf-8") as f:
+            content = f.read()
+    except Exception as e:
+        return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка чтения extension.js: {e}"}
+
+    had_marker = has_vscode_depatch_marker(content)
+    bak_path = js_path + VSCODE_BAK_EXT
+    base_content = content
+    if os.path.isfile(bak_path):
+        try:
+            with open(bak_path, "r", encoding="utf-8") as f:
+                bak_txt = f.read()
+            if has_vscode_depatch_marker(bak_txt):
+                # Если устаревший фоновый --guard ранее перезаписал .vscodebak патченым файлом — очищаем бэкап
+                cleaned_bak = strip_legacy_depatch_markers(bak_txt)
+                if cleaned_bak != bak_txt and not has_vscode_depatch_marker(cleaned_bak):
+                    _write_text_atomic(bak_path, cleaned_bak)
+                    bak_txt = cleaned_bak
+            if had_marker and not is_vscode_patched(content) and not has_vscode_depatch_marker(bak_txt):
+                base_content = bak_txt
+        except Exception:
+            pass
+
+    new_content, s1 = _vs_apply_part1(base_content)
+    new_content, s2 = _vs_apply_part2(new_content)
+    if s1 == "not-found" and s2 == "not-found":
+        return {"ok": False, "changed": False, "status": "unknown", "message": "Паттерны не найдены в extension.js."}
+
+    changed = new_content != content
+    if changed:
+        try:
+            if not had_marker:
+                _backup_if_needed(js_path, VSCODE_BAK_EXT)
+            _write_text_atomic(js_path, new_content)
+            invalidate_scan_cache(js_path)
+        except Exception as e:
+            return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка записи extension.js: {e}"}
+
+    return {"ok": True, "changed": changed, "status": "patched", "s1": s1, "s2": s2}
+
+
+def _patch_remote_bootstrap_file(js_path):
+    """Патчит bootstrap-скрипт antigravity-remote-openssh / antigravity-remote-wsl для автопатча удалённых серверов."""
+    try:
+        with open(js_path, "r", encoding="utf-8") as f:
+            content = f.read()
+    except Exception as e:
+        return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка чтения {os.path.basename(js_path)}: {e}"}
+
+    had_marker = has_vscode_depatch_marker(content)
+    bak_path = js_path + VSCODE_BAK_EXT
+    base_content = content
+    if had_marker and not is_remote_bootstrap_patched(content) and os.path.isfile(bak_path):
+        try:
+            with open(bak_path, "r", encoding="utf-8") as f:
+                bak_txt = f.read()
+            if not has_vscode_depatch_marker(bak_txt):
+                base_content = bak_txt
+        except Exception:
+            pass
+
+    new_content, st = patch_remote_bootstrap_js(base_content)
+    if st == "not-found":
+        return {"ok": True, "changed": False, "status": "skipped", "message": "Якорь bootstrap-скрипта не найден (пропущено)."}
+
+    changed = new_content != content
+    if changed:
+        try:
+            if not had_marker:
+                _backup_if_needed(js_path, VSCODE_BAK_EXT)
+            _write_text_atomic(js_path, new_content)
+            invalidate_scan_cache(js_path)
+        except Exception as e:
+            return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка записи {os.path.basename(js_path)}: {e}"}
+
+    return {"ok": True, "changed": changed, "status": "patched", "detail": st}
+
+
+def _patch_ide_companions(main_js_path, force=False, auto_close=False):
+    """Обрабатывает сопутствующие компоненты Antigravity IDE v2.8+/v2.9+:
+    1) предзагруженное обновление InnoSetup (`_/resources/app/out/main.js`, `extensions/agy`, `SSH/WSL`),
+    2) встроенное расширение `resources/app/extensions/agy/vscode/extension.js` (V3 + pre-spawn agy),
+    3) встроенные расширения `antigravity-remote-openssh` и `antigravity-remote-wsl` (автопатч удалённого сервера),
+    4) бинарь `~/.gemini/bin/agy[.exe]` (ТОЛЬКО если IDE уже скачала его на диск; ничего лишнего не скачиваем).
+    """
+    comp = find_ide_companion_files(main_js_path)
+    details = []
+    any_changed = False
+    ok_all = True
+
+    staged_main = comp.get("staged_main_js", "")
+    if staged_main:
+        sm_res = _patch_ide_single_main_js(staged_main, force=force, auto_close=auto_close)
+        if sm_res.get("changed"):
+            any_changed = True
+            details.append("staged _/out/main.js: пропатчен заранее до перезапуска IDE")
+        elif sm_res.get("ok"):
+            details.append("staged _/out/main.js: уже пропатчен")
+        else:
+            details.append(f"staged _/out/main.js: {sm_res.get('message', 'ошибка')}")
+
+    builtin_agy_js = comp.get("builtin_agy_js", "")
+    staged_agy_js = comp.get("staged_agy_js", "")
+    has_remote_patched = False
+
+    if builtin_agy_js:
+        b_res = _patch_extension_js_file(builtin_agy_js)
+        if b_res.get("changed"):
+            any_changed = True
+            details.append("extensions/agy/vscode/extension.js: V3 (защита SHA-512 + pre-spawn agy) применён")
+        elif b_res.get("ok"):
+            details.append("extensions/agy/vscode/extension.js: уже защищён (V3)")
+        else:
+            ok_all = False
+            details.append(f"extensions/agy/vscode/extension.js: {b_res.get('message', 'ошибка')}")
+
+        if staged_agy_js:
+            sa_res = _patch_extension_js_file(staged_agy_js)
+            if sa_res.get("changed"):
+                any_changed = True
+                details.append("staged _/extensions/agy: защита V3 применена")
+            elif sa_res.get("ok"):
+                details.append("staged _/extensions/agy: уже защищён")
+
+        for r_key, r_label in (
+            ("builtin_openssh_js", "extensions/antigravity-remote-openssh"),
+            ("builtin_wsl_js", "extensions/antigravity-remote-wsl"),
+            ("staged_openssh_js", "staged _/antigravity-remote-openssh"),
+            ("staged_wsl_js", "staged _/antigravity-remote-wsl"),
+        ):
+            r_path = comp.get(r_key, "")
+            if not r_path:
+                continue
+            r_res = _patch_remote_bootstrap_file(r_path)
+            if r_res.get("status") == "patched":
+                has_remote_patched = True
+            if r_res.get("changed"):
+                any_changed = True
+                details.append(f"{r_label}: автопатч удалённого сервера (SSH/WSL) применён")
+            elif r_res.get("ok"):
+                if r_res.get("status") == "patched":
+                    details.append(f"{r_label}: уже защищён")
+            else:
+                ok_all = False
+                details.append(f"{r_label}: {r_res.get('message', 'ошибка')}")
+
+        agy_bin = find_gemini_antigravity_binary()
+        if agy_bin and os.path.isfile(agy_bin):
+            agy_res = _patch_agy_core(agy_bin, force=force, auto_close=auto_close, copy_user_bin=False)
+            if agy_res.get("changed"):
+                any_changed = True
+            details.append(f"~/.gemini/bin/agy (--hub): {agy_res.get('message', '')}")
+            if not agy_res.get("ok"):
+                ok_all = False
+
+    return {
+        "ok": ok_all,
+        "changed": any_changed,
+        "details": details,
+        "has_builtin_agy": bool(builtin_agy_js),
+        "has_remote_patched": has_remote_patched,
+    }
+
+
+def _restore_ide_companions(main_js_path):
+    """Откатывает встроенные расширения (agy, SSH/WSL Remote) и staged-файлы Antigravity IDE из бэкапов."""
+    msgs = []
+    comp = find_ide_companion_files(main_js_path)
+
+    def _restore_one(target_path, bak_ext):
+        if not target_path or not os.path.isfile(target_path):
+            return
+        bak = target_path + bak_ext
+        if not os.path.isfile(bak):
+            return
+        try:
+            _restore_file_from_backup(bak, target_path)
+            invalidate_scan_cache(target_path)
+            msgs.append(f"Восстановлен {os.path.basename(target_path)}")
+        except Exception as e:
+            msgs.append(f"Ошибка отката {os.path.basename(target_path)}: {e}")
+
+    _restore_one(comp.get("builtin_agy_js", ""), VSCODE_BAK_EXT)
+    _restore_one(comp.get("builtin_openssh_js", ""), VSCODE_BAK_EXT)
+    _restore_one(comp.get("builtin_wsl_js", ""), VSCODE_BAK_EXT)
+    _restore_one(comp.get("staged_main_js", ""), ".bak")
+    _restore_one(comp.get("staged_agy_js", ""), VSCODE_BAK_EXT)
+    _restore_one(comp.get("staged_openssh_js", ""), VSCODE_BAK_EXT)
+    _restore_one(comp.get("staged_wsl_js", ""), VSCODE_BAK_EXT)
+
+    # Откатываем ~/.gemini/bin/agy только если agy и vscode не стоят отдельно под защитой Update Guard
+    protected = set(get_protected_targets() or [])
+    if "agy" not in protected and "vscode" not in protected:
+        agy_bin = find_gemini_antigravity_binary()
+        if agy_bin and os.path.isfile(agy_bin + AGY_BAK_EXT):
+            _restore_one(agy_bin, AGY_BAK_EXT)
+            resign_macos_binary(agy_bin)
+    return msgs
+
+
+def _clear_ide_v8_caches():
     cleared = 0
     for c in _ide_cache_dirs():
         try:
@@ -971,17 +1721,86 @@ def _patch_ide_core(path, force=False, auto_close=False):
                 cleared += 1
         except Exception:
             pass
+    return cleared
 
-    resign_macos_bundle(path)
+
+def _patch_ide_core(path, force=False, auto_close=False):
+    if not path or not os.path.isfile(path):
+        return {"ok": False, "changed": False, "status": "not_found", "message": "Файл main.js (Antigravity IDE) не найден."}
+
+    hash_before = file_hash(path)
+    main_res = _patch_ide_single_main_js(path, force=force, auto_close=auto_close)
+    if not main_res.get("ok"):
+        return main_res
+
+    comp_res = _patch_ide_companions(path, force=force, auto_close=auto_close)
+    any_changed = bool(main_res.get("changed") or comp_res.get("changed"))
+
+    closed_for_restart = False
+    cleared = 0
+    if any_changed or force:
+        if auto_close:
+            if is_target_app_running("ide"):
+                close_res = close_target_app("ide", target_path=path)
+                closed_for_restart = bool(close_res.get("closed") if isinstance(close_res, dict) else close_res)
+            elif main_res.get("closed_on_retry"):
+                closed_for_restart = True
+        cleared = _clear_ide_v8_caches()
+        if not resign_macos_bundle(path) and sys.platform == "darwin":
+            rolled_back = False
+            bak = path + ".bak"
+            if os.path.isfile(bak):
+                try:
+                    _restore_file_from_backup(bak, path)
+                    invalidate_scan_cache(path)
+                    rolled_back = True
+                except Exception:
+                    pass
+            _restore_ide_companions(path)
+            return {
+                "ok": False,
+                "changed": False,
+                "closed_for_restart": closed_for_restart,
+                "rolled_back": rolled_back,
+                "status": "error",
+                "message": "Ошибка переподписи codesign на macOS — выполнен автоматический откат IDE из бэкапа.",
+            }
+
     hash_after = file_hash(path)
-    details = [f"{r['Name']}: {r['Detail']}" for r in results]
+    details = list(main_res.get("details") or []) + list(comp_res.get("details") or [])
+    if closed_for_restart:
+        details.append("Antigravity IDE закрыт перед очисткой V8-кэша для перезапуска")
     if cleared:
         details.append(f"Очищено папок кэша IDE: {cleared}")
+
+    if not comp_res.get("ok"):
+        return {
+            "ok": False,
+            "changed": any_changed,
+            "closed_for_restart": closed_for_restart,
+            "status": "error",
+            "message": "main.js обработан, но не удалось пропатчить встроенные компоненты Antigravity IDE v2.8+.",
+            "details": details,
+            "hash_before": hash_before,
+            "hash_after": hash_after,
+        }
+
+    if any_changed:
+        if comp_res.get("has_builtin_agy") and comp_res.get("has_remote_patched"):
+            msg = "Antigravity IDE успешно пропатчен (main.js + extensions/agy + SSH/WSL Remote), кэш очищен."
+        elif comp_res.get("has_builtin_agy"):
+            msg = "Antigravity IDE успешно пропатчен (main.js + extensions/agy), кэш очищен."
+        else:
+            msg = "Antigravity IDE успешно пропатчен, кэш очищен."
+    else:
+        msg = "Antigravity IDE уже пропатчен."
+
     return {
         "ok": True,
-        "changed": True,
+        "changed": any_changed,
+        "closed_for_restart": closed_for_restart,
         "status": "patched",
-        "message": "Antigravity IDE успешно пропатчен, кэш очищен.",
+        "message": msg,
         "details": details,
         "hash_before": hash_before,
         "hash_after": hash_after,
@@ -992,11 +1811,61 @@ def _patch_agy_core(path, force=False, auto_close=False, copy_user_bin=True):
     if not path or not os.path.isfile(path):
         return {"ok": False, "changed": False, "status": "not_found", "message": "Бинарь agy не найден."}
 
+    # Сначала сканируем в read-only режиме, чтобы не закрывать запущенный agy, если он уже пропатчен
+    try:
+        with _agy_mapped(path) as d:
+            try:
+                overall, matches = _resolve_agy_gates_multiarch(d)
+            except LookupError as e:
+                return {"ok": False, "changed": False, "status": "unknown", "message": f"agy: {e}"}
+    except OSError as e:
+        return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка чтения: {e}"}
+
+    if overall == "patched" and not force:
+        return {
+            "ok": True,
+            "changed": False,
+            "status": "patched",
+            "message": "Antigravity CLI (agy) уже пропатчен (CLI + --hub).",
+            "details": [f"{g.desc} @ 0x{off:x}" for _k, off, g in matches],
+        }
+
+    all_unpatched = all(k == "unpatched" for k, _, _ in matches)
+    patches = [(off, g) for _k, off, g in matches] if force else [(off, g) for k, off, g in matches if k == "unpatched"]
+    if not patches:
+        return {"ok": True, "changed": False, "status": "patched", "message": "Патч уже применён."}
+
+    cleanup_stale_swap_files(path)
     hash_before = file_hash(path)
+    hot_swapped = False
+    proc_name = os.path.basename(path)
+
     for attempt in range(2):
-        if is_agy_locked(path):
+        locked = is_agy_locked(path)
+        if locked and os.name == "nt":
+            # Горячая NTFS-замена запущенного agy.exe (--hub): IDE/VS Code сам перезапустит agy --hub (AUTO_RECOVER_MAX_ATTEMPTS=3)
+            try:
+                if all_unpatched:
+                    _backup_if_needed(path, AGY_BAK_EXT)
+                old_swap = _swap_locked_windows_binary(path, patches)
+                hot_swapped = True
+                terminate_processes([proc_name])
+                _remove_old_swap_with_wait(old_swap, max_wait=2.0)
+                break
+            except Exception:
+                if attempt == 0 and auto_close:
+                    terminate_processes([proc_name, "agy"])
+                    time.sleep(1.5)
+                    continue
+                return {
+                    "ok": False,
+                    "changed": False,
+                    "status": "locked",
+                    "message": "Бинарь agy занят запущенным процессом.",
+                }
+        elif locked:
             if attempt == 0 and auto_close:
-                terminate_processes(["agy"])
+                terminate_processes([proc_name, "agy"])
                 time.sleep(1.5)
                 continue
             return {
@@ -1006,40 +1875,33 @@ def _patch_agy_core(path, force=False, auto_close=False, copy_user_bin=True):
                 "message": "Бинарь agy занят запущенным процессом.",
             }
 
-        patches = []
-        try:
-            with _agy_mapped(path) as d:
-                all_patched = True
-                for gate_obj, gate_label in AGY_ALL_GATES:
+        if attempt > 0:
+            try:
+                with _agy_mapped(path) as d:
                     try:
-                        matches = gate_obj.resolve_all(d)
+                        overall, matches = _resolve_agy_gates_multiarch(d)
                     except LookupError as e:
-                        return {"ok": False, "changed": False, "status": "unknown", "message": f"{gate_label}: {e}"}
-                    for kind, offsets, g in matches:
-                        if kind == "unpatched":
-                            all_patched = False
-                            for off in offsets:
-                                patches.append((off, g))
-                if all_patched:
-                    if not force:
-                        return {
-                            "ok": True,
-                            "changed": False,
-                            "status": "patched",
-                            "message": "Antigravity CLI (agy) уже пропатчен.",
-                        }
-                    for gate_obj, _ in AGY_ALL_GATES:
-                        for _kind, offsets, g in gate_obj.resolve_all(d):
-                            for off in offsets:
-                                patches.append((off, g))
-        except OSError as e:
-            return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка чтения: {e}"}
-
-        if not patches:
-            return {"ok": True, "changed": False, "status": "patched", "message": "Патч уже применён."}
+                        return {"ok": False, "changed": False, "status": "unknown", "message": f"agy: {e}"}
+            except OSError as e:
+                return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка чтения: {e}"}
+            if overall == "patched" and not force:
+                return {
+                    "ok": True,
+                    "changed": False,
+                    "status": "patched",
+                    "message": "Antigravity CLI (agy) уже пропатчен (CLI + --hub).",
+                    "details": [f"{g.desc} @ 0x{off:x}" for _k, off, g in matches],
+                }
+            all_unpatched = all(k == "unpatched" for k, _, _ in matches)
+            patches = [(off, g) for _k, off, g in matches] if force else [(off, g) for k, off, g in matches if k == "unpatched"]
+            if not patches:
+                return {"ok": True, "changed": False, "status": "patched", "message": "Патч уже применён."}
 
         try:
-            _backup_if_needed(path, AGY_BAK_EXT)
+            # Перезаписываем .agybak только если все гейты в текущем бинаре чистые (all_unpatched),
+            # защищая чистый бэкап при до-патче частично обновлённого бинаря (например, v1.0.2 -> v1.0.3).
+            if all_unpatched:
+                _backup_if_needed(path, AGY_BAK_EXT)
         except Exception as e:
             return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка бэкапа: {e}"}
 
@@ -1052,24 +1914,55 @@ def _patch_agy_core(path, force=False, auto_close=False, copy_user_bin=True):
                     ensure_macos_writable(path)
                     time.sleep(0.5)
                     continue
+                if os.name == "nt":
+                    try:
+                        old_swap = _swap_locked_windows_binary(path, patches)
+                        hot_swapped = True
+                        terminate_processes([proc_name])
+                        _remove_old_swap_with_wait(old_swap, max_wait=2.0)
+                        break
+                    except Exception:
+                        pass
                 if auto_close:
-                    terminate_processes(["agy"])
+                    terminate_processes([proc_name, "agy"])
                     time.sleep(1.5)
                     continue
             return {"ok": False, "changed": False, "status": "error", "message": f"Нет доступа на запись: {e}"}
         except Exception as e:
             return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка записи: {e}"}
 
-    resign_macos_bundle(path)
-    resign_macos_binary(path)
+    sig_bin_ok = resign_macos_binary(path)
+    sig_app_ok = resign_macos_bundle(path)
+    if sys.platform == "darwin" and (not sig_bin_ok or not sig_app_ok):
+        bak = path + AGY_BAK_EXT
+        rolled_back = False
+        if os.path.isfile(bak):
+            try:
+                _restore_file_from_backup(bak, path)
+                resign_macos_bundle(path)
+                rolled_back = True
+            except Exception:
+                pass
+        invalidate_scan_cache(path)
+        return {
+            "ok": False,
+            "changed": False,
+            "rolled_back": rolled_back,
+            "status": "error",
+            "message": "Ошибка переподписи codesign на macOS — выполнен автоматический откат agy из бэкапа.",
+        }
+
+    invalidate_scan_cache(path)
     if copy_user_bin and os.name == "posix":
         _copy_to_user_bin(path)
     hash_after = file_hash(path)
+    swap_note = ", горячая замена + перезапуск agy" if hot_swapped else ""
     return {
         "ok": True,
         "changed": True,
+        "hot_swapped": hot_swapped,
         "status": "patched",
-        "message": f"Бинарь {os.path.basename(path)} успешно пропатчен (сигнатур: {len(patches)}).",
+        "message": f"Бинарь {os.path.basename(path)} успешно пропатчен (гейтов: {len(patches)}{swap_note}).",
         "details": [f"{g.desc} @ 0x{off:x}" for off, g in patches],
         "hash_before": hash_before,
         "hash_after": hash_after,
@@ -1082,34 +1975,36 @@ def _patch_vscode_core(js_path, agy_path, force=False, auto_close=False):
             "ok": False,
             "changed": False,
             "status": "not_found",
-            "message": "Файл extension.js расширения Google Antigravity для VS Code не найден.",
+            "message": "Файл extension.js расширения Google Antigravity для VS Code / Remote Server не найден.",
         }
 
     hash_before = file_hash(js_path)
-    try:
-        with open(js_path, "r", encoding="utf-8") as f:
-            content = f.read()
-    except Exception as e:
-        return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка чтения extension.js: {e}"}
+    primary_res = _patch_extension_js_file(js_path)
+    if not primary_res.get("ok"):
+        return primary_res
 
-    new_content, s1 = _vs_apply_part1(content)
-    new_content, s2 = _vs_apply_part2(new_content)
-    if s1 == "not-found" and s2 == "not-found":
-        return {"ok": False, "changed": False, "status": "unknown", "message": "Паттерны не найдены в extension.js."}
-
-    js_changed = new_content != content
-    if js_changed:
-        try:
-            _backup_if_needed(js_path, VSCODE_BAK_EXT)
-            _write_text_atomic(js_path, new_content)
-        except Exception as e:
-            return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка записи extension.js: {e}"}
+    js_changed = bool(primary_res.get("changed"))
+    s1 = primary_res.get("s1", "already")
+    s2 = primary_res.get("s2", "already")
 
     st_ru = {"applied": "применён", "already": "уже применён", "not-found": "не найден"}
     details = [
         f"extension.js Часть 1: {st_ru.get(s1, s1)}",
         f"extension.js Часть 2: {st_ru.get(s2, s2)}",
     ]
+
+    # Дополнительно патчим все остальные установленные коммиты ~/.antigravity-ide-server/bin/* и VS Code
+    extra_patched = 0
+    for other_js in find_all_extension_js():
+        if os.path.normcase(os.path.realpath(other_js)) == os.path.normcase(os.path.realpath(js_path)):
+            continue
+        ores = _patch_extension_js_file(other_js)
+        if ores.get("ok") and ores.get("changed"):
+            js_changed = True
+            extra_patched += 1
+    if extra_patched:
+        details.append(f"Дополнительные копии extension.js (SSH-сервер / VS Code): пропатчено {extra_patched}")
+
     agy_changed = False
     if agy_path and os.path.isfile(agy_path):
         agy_res = _patch_agy_core(agy_path, force=force, auto_close=auto_close, copy_user_bin=False)
@@ -1124,14 +2019,14 @@ def _patch_vscode_core(js_path, agy_path, force=False, auto_close=False):
                 "details": details,
             }
     else:
-        details.append(f"Бинарь {describe_gemini_binary_path()} ещё не скачан расширением (запустите расширение в VS Code один раз).")
+        details.append(f"Бинарь {describe_gemini_binary_path()} ещё не скачан расширением (запустите расширение один раз).")
 
     hash_after = file_hash(js_path)
     return {
         "ok": True,
         "changed": bool(js_changed or agy_changed),
         "status": "patched",
-        "message": "Расширение Antigravity для VS Code успешно пропатчено." if (js_changed or agy_changed) else "VS Code расширение уже пропатчено.",
+        "message": "Расширение Antigravity для VS Code / SSH Server успешно пропатчено." if (js_changed or agy_changed) else "VS Code / SSH Server расширение уже пропатчено.",
         "details": details,
         "hash_before": hash_before,
         "hash_after": hash_after,
@@ -1176,21 +2071,13 @@ def restore_target(target_id, path=None):
             return {"ok": False, "changed": False, "message": f"Бэкап {os.path.basename(bak)} не найден."}
         hash_before = file_hash(target_path)
         try:
-            if os.name == "nt":
-                shutil.copy2(bak, target_path)
-            else:
-                with open(bak, "rb") as f:
-                    raw = f.read()
-                if sys.platform == "darwin":
-                    ensure_macos_writable(target_path)
-                atomic_replace_posix(target_path, raw, meta_source=bak)
-            fix_posix_permissions(target_path)
+            _restore_file_from_backup(bak, target_path)
         except Exception as e:
             return {"ok": False, "changed": False, "message": f"Ошибка восстановления: {e}"}
-        if resign_app:
-            resign_macos_bundle(target_path)
         if resign_bin:
             resign_macos_binary(target_path)
+        if resign_app:
+            resign_macos_bundle(target_path)
         invalidate_scan_cache(target_path)
         hash_after = file_hash(target_path)
         return {
@@ -1204,7 +2091,16 @@ def restore_target(target_id, path=None):
     if target_id == "manager":
         return _restore_file(paths["manager"], MGR_BAK_EXT, resign_bin=True, resign_app=True)
     if target_id == "ide":
-        return _restore_file(paths["ide"], ".bak", resign_app=True)
+        # Сначала откатываем main.js и вложенные расширения без промежуточной подписи, затем чистим V8-кэш и переподписываем .app один раз
+        res = _restore_file(paths["ide"], ".bak", resign_app=False)
+        comp_msgs = _restore_ide_companions(paths["ide"])
+        if res.get("ok") or comp_msgs:
+            _clear_ide_v8_caches()
+            if paths["ide"]:
+                resign_macos_bundle(paths["ide"])
+        if comp_msgs:
+            res["details"] = [res["message"]] + comp_msgs
+        return res
     if target_id == "agy":
         res = _restore_file(paths["agy"], AGY_BAK_EXT, resign_bin=True, resign_app=True)
         if res.get("ok") and os.name == "posix" and paths["agy"]:
@@ -1212,9 +2108,27 @@ def restore_target(target_id, path=None):
         return res
     if target_id == "vscode":
         res_js = _restore_file(paths["vscode"], VSCODE_BAK_EXT)
-        if paths["vscode_agy"] and os.path.isfile(paths["vscode_agy"] + AGY_BAK_EXT):
+        extra_msgs = []
+        if not path and paths["vscode"]:
+            primary_norm = os.path.normcase(os.path.realpath(paths["vscode"]))
+            for other_js in find_all_extension_js():
+                if os.path.normcase(os.path.realpath(other_js)) == primary_norm:
+                    continue
+                if os.path.isfile(other_js + VSCODE_BAK_EXT):
+                    ores = _restore_file(other_js, VSCODE_BAK_EXT)
+                    if ores.get("ok"):
+                        extra_msgs.append(ores["message"])
+        protected = set(get_protected_targets() or [])
+        if (
+            "ide" not in protected
+            and "agy" not in protected
+            and paths["vscode_agy"]
+            and os.path.isfile(paths["vscode_agy"] + AGY_BAK_EXT)
+        ):
             res_bin = _restore_file(paths["vscode_agy"], AGY_BAK_EXT, resign_bin=True, resign_app=True)
-            res_js["details"] = [res_js["message"], res_bin["message"]]
+            extra_msgs.append(res_bin["message"])
+        if extra_msgs:
+            res_js["details"] = [res_js["message"]] + extra_msgs
         return res_js
     return {"ok": False, "changed": False, "message": f"Неизвестная цель: {target_id}"}
 
@@ -1246,6 +2160,7 @@ def patch_all(auto_close=False):
                 "ok": True,
                 "changed": False,
                 "hot_swapped": False,
+                "closed_for_restart": False,
                 "message": "Уже пропатчен",
             })
             continue
@@ -1259,6 +2174,7 @@ def patch_all(auto_close=False):
             "ok": r.get("ok", False),
             "changed": r.get("changed", False),
             "hot_swapped": bool(r.get("hot_swapped", False)),
+            "closed_for_restart": bool(r.get("closed_for_restart", False)),
             "message": r.get("message", ""),
         })
     return {
@@ -1320,7 +2236,7 @@ def find_target_app_executable(target_id, target_path=""):
     if os.name == "nt":
         names_map = {
             "manager": ("Antigravity.exe", "antigravity.exe"),
-            "ide": ("Antigravity IDE.exe", "Antigravity.exe"),
+            "ide": ("Antigravity IDE.exe",),
             "vscode": ("Code.exe",),
         }
         names = names_map.get(target_id, ())
@@ -1415,6 +2331,203 @@ def is_target_app_running(target_id):
     return False
 
 
+def close_target_app(target_id, target_path="", timeout=4.0):
+    """Корректно закрывает целевое приложение Antigravity IDE без затрагивания Antigravity 2.0 (Antigravity.exe)."""
+    if target_id != "ide":
+        return {
+            "ok": False,
+            "closed": False,
+            "was_running": False,
+            "message": f"Авто-закрытие не поддерживается для цели '{target_id}'.",
+        }
+
+    total_timeout = max(0.5, float(timeout))
+    if not is_target_app_running("ide"):
+        return {
+            "ok": True,
+            "closed": False,
+            "was_running": False,
+            "message": "Antigravity IDE не запущен.",
+        }
+
+    t0 = time.monotonic()
+    grace_sec = min(1.8, total_timeout)
+    grace_steps = max(1, int(round(grace_sec / 0.15)))
+    grace_deadline = t0 + grace_sec
+
+    if os.name == "nt":
+        image_names = ["Antigravity IDE.exe"]
+        if target_path:
+            exe_cand = find_target_app_executable("ide", target_path=target_path)
+            if exe_cand:
+                base_exe = os.path.basename(exe_cand)
+                low_base = base_exe.lower()
+                # СТРОГАЯ ИЗОЛЯЦИЯ: НИКОГДА не закрываем Antigravity.exe (принадлежит Antigravity 2.0 / manager)!
+                forbidden = {
+                    "antigravity.exe",
+                    "antigravity ide.exe",
+                    "code.exe",
+                    "explorer.exe",
+                    "python.exe",
+                    "pythonw.exe",
+                }
+                if (
+                    low_base.endswith(".exe")
+                    and low_base not in forbidden
+                    and not low_base.startswith("depatch")
+                ):
+                    image_names.append(base_exe)
+
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+        # 1. Мягкое закрытие без /F, чтобы Electron штатно сбросил состояние воркспейса на диск
+        for img in image_names:
+            try:
+                subprocess.run(
+                    ["taskkill", "/IM", img],
+                    capture_output=True,
+                    timeout=5,
+                    creationflags=no_win,
+                )
+            except Exception:
+                pass
+
+        for _ in range(grace_steps):
+            time.sleep(0.15)
+            if not is_target_app_running("ide"):
+                time.sleep(0.25)
+                return {
+                    "ok": True,
+                    "closed": True,
+                    "was_running": True,
+                    "forced": False,
+                    "message": "Antigravity IDE корректно закрыт.",
+                }
+            if time.monotonic() >= grace_deadline:
+                break
+
+        # 2. Принудительное завершение всего дерева Electron (/F /T),
+        # чтобы дочерние процессы не удерживали SingletonLock и файлы V8 CachedData
+        for img in image_names:
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/IM", img],
+                    capture_output=True,
+                    timeout=6,
+                    creationflags=no_win,
+                )
+            except Exception:
+                pass
+
+        rem_sec = max(0.45, total_timeout - min(grace_sec, time.monotonic() - t0))
+        force_steps = max(1, int(round(rem_sec / 0.15)))
+        force_deadline = t0 + total_timeout
+        exited = False
+        for _ in range(force_steps):
+            time.sleep(0.15)
+            if not is_target_app_running("ide"):
+                exited = True
+                break
+            if time.monotonic() >= force_deadline:
+                break
+        if not exited:
+            exited = not is_target_app_running("ide")
+        time.sleep(0.25)
+        return {
+            "ok": exited,
+            "closed": exited,
+            "was_running": True,
+            "forced": True,
+            "message": (
+                "Antigravity IDE принудительно закрыт."
+                if exited
+                else "Не удалось дождаться завершения Antigravity IDE."
+            ),
+        }
+
+    if sys.platform == "darwin":
+        try:
+            subprocess.run(
+                ["osascript", "-e", 'tell application "Antigravity IDE" to quit'],
+                capture_output=True,
+                timeout=4,
+            )
+        except Exception:
+            pass
+
+        for _ in range(grace_steps):
+            time.sleep(0.15)
+            if not is_target_app_running("ide"):
+                time.sleep(0.2)
+                return {
+                    "ok": True,
+                    "closed": True,
+                    "was_running": True,
+                    "forced": False,
+                    "message": "Antigravity IDE корректно закрыт.",
+                }
+            if time.monotonic() >= grace_deadline:
+                break
+
+        for exact_nm in ("Antigravity IDE", "antigravity-ide"):
+            try:
+                subprocess.run(["pkill", "-x", exact_nm], capture_output=True, timeout=4)
+            except Exception:
+                pass
+    else:
+        for exact_nm in ("antigravity-ide", "Antigravity IDE"):
+            try:
+                subprocess.run(["pkill", "-x", exact_nm], capture_output=True, timeout=4)
+            except Exception:
+                pass
+
+        for _ in range(grace_steps):
+            time.sleep(0.15)
+            if not is_target_app_running("ide"):
+                time.sleep(0.2)
+                return {
+                    "ok": True,
+                    "closed": True,
+                    "was_running": True,
+                    "forced": False,
+                    "message": "Antigravity IDE корректно закрыт.",
+                }
+            if time.monotonic() >= grace_deadline:
+                break
+
+        for exact_nm in ("antigravity-ide", "Antigravity IDE"):
+            try:
+                subprocess.run(["pkill", "-9", "-x", exact_nm], capture_output=True, timeout=4)
+            except Exception:
+                pass
+
+    rem_sec = max(0.45, total_timeout - min(grace_sec, time.monotonic() - t0))
+    force_steps = max(1, int(round(rem_sec / 0.15)))
+    force_deadline = t0 + total_timeout
+    exited = False
+    for _ in range(force_steps):
+        time.sleep(0.15)
+        if not is_target_app_running("ide"):
+            exited = True
+            break
+        if time.monotonic() >= force_deadline:
+            break
+    if not exited:
+        exited = not is_target_app_running("ide")
+    time.sleep(0.2)
+    return {
+        "ok": exited,
+        "closed": exited,
+        "was_running": True,
+        "forced": True,
+        "message": (
+            "Antigravity IDE закрыт."
+            if exited
+            else "Не удалось дождаться завершения Antigravity IDE."
+        ),
+    }
+
+
 def launch_target_app(target_id, target_path="", skip_if_running=True):
     """Запускает целевое приложение Antigravity после обработки (без прав root/admin, где это возможно)."""
     if target_id == "agy":
@@ -1430,19 +2543,30 @@ def launch_target_app(target_id, target_path="", skip_if_running=True):
     try:
         if os.name == "nt":
             if is_admin() and app_path.lower().endswith(".exe") and os.path.isfile(app_path):
-                # explorer.exe запускает приложение с обычным Medium IL токеном пользователя, а не от имени админа
+                # explorer.exe запускает приложение с обычным Medium IL токеном пользователя, а не от имени админа.
+                # На части конфигураций Windows 11 / UAC explorer.exe может молча проигнорировать запуск — проверяем старт процесса.
                 try:
                     subprocess.Popen(
                         ["explorer.exe", app_path],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                     )
-                    return {
-                        "ok": True,
-                        "launched": True,
-                        "path": app_path,
-                        "message": f"Запущен {os.path.basename(app_path)}.",
-                    }
+                    spawned = False
+                    deadline = time.monotonic() + 2.0
+                    for _ in range(10):
+                        time.sleep(0.2)
+                        if is_target_app_running(target_id):
+                            spawned = True
+                            break
+                        if time.monotonic() >= deadline:
+                            break
+                    if spawned:
+                        return {
+                            "ok": True,
+                            "launched": True,
+                            "path": app_path,
+                            "message": f"Запущен {os.path.basename(app_path)}.",
+                        }
                 except Exception:
                     pass
             flags = (
@@ -1488,8 +2612,9 @@ def launch_target_app(target_id, target_path="", skip_if_running=True):
 
 _GOOGLE_IP_PREFIXES = (
     "142.250.", "142.251.", "172.217.", "172.253.",
-    "216.58.", "74.125.", "64.233.", "209.85.", "108.177.",
-    "2607:f8b0:", "2a00:1450:", "2800:3f0:",
+    "173.194.", "192.178.", "216.58.", "74.125.",
+    "64.233.", "209.85.", "108.177.", "108.170.",
+    "2607:f8b0:", "2a00:1450:", "2800:3f0:", "2404:6800:",
 )
 
 
@@ -1504,7 +2629,11 @@ def _is_loopback_or_bogon_ip(ip):
     s = (ip or "").strip().lower()
     if not s:
         return False
-    return s.startswith("127.") or s in ("0.0.0.0", "::1", "::")
+    return (
+        s.startswith("127.")
+        or s.startswith("::ffff:127.")
+        or s in ("0.0.0.0", "::1", "::", "::ffff:0.0.0.0")
+    )
 
 
 def _inspect_hosts_file_overrides(hosts_path=None):
@@ -1630,6 +2759,56 @@ def _probe_single_host(host, timeout=3.5):
         }
 
 
+def _probe_google_api_geo(timeout=2.5):
+    """Быстрая (<=2.5с) проверка региональной блокировки Google AI по текущему исходящему IP.
+
+    Проверяет 301/302-редирект `https://notebooklm.google.com/` без следования за редиректами:
+    - заблокированный регион (РФ/РБ и др.): `302 -> https://notebooklm.google/?location=unsupported` -> 'blocked';
+    - поддерживаемый регион (VPN активен): `301 -> https://notebook.google.com/` или `accounts.google.com` -> 'ok';
+    - любая неоднозначность/таймаут -> 'unknown' (без ложного 'ok').
+    """
+    import urllib.error
+    import urllib.request
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    url = "https://notebooklm.google.com/"
+    opener = urllib.request.build_opener(_NoRedirect)
+    req = urllib.request.Request(url, headers={"User-Agent": f"DePatch/{VERSION}"})
+    loc = ""
+    body = ""
+    try:
+        with opener.open(req, timeout=max(0.8, min(float(timeout), 2.5))) as resp:
+            loc = resp.headers.get("Location", "") if getattr(resp, "headers", None) else ""
+            body = resp.read(1024).decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        try:
+            loc = e.headers.get("Location", "") if getattr(e, "headers", None) else ""
+            try:
+                body = e.read(1024).decode("utf-8", errors="replace")
+            except Exception:
+                body = ""
+        finally:
+            try:
+                e.close()
+            except Exception:
+                pass
+    except Exception:
+        return "unknown"
+
+    low_loc = (loc or "").lower()
+    low_body = (body or "").lower()
+    if any(k in low_loc for k in ("location=unsupported", "available-regions", "available_regions", "region_not_supported", "unsupported")):
+        return "blocked"
+    if "user location is not supported" in low_body or "location=unsupported" in low_body:
+        return "blocked"
+    if any(k in low_loc for k in ("notebook.google.com", "accounts.google.com", "aistudio.google.com/welcome")):
+        return "ok"
+    return "unknown"
+
+
 def check_network_diagnostics(timeout=3.5):
     """Быстрая параллельная диагностика DNS, файла hosts и TCP:443 для хостов Google Antigravity."""
     hosts = [
@@ -1731,6 +2910,28 @@ def check_network_diagnostics(timeout=3.5):
                 "Проверьте VPN / прокси или перезапустите Antigravity."
             ),
         }
+    geo_state = _probe_google_api_geo(timeout=min(timeout, 2.5))
+    if geo_state == "blocked":
+        details.append("Регион IP для Google AI API: ЗАБЛОКИРОВАН (User location is not supported — включите VPN или маршрутизацию *.googleapis.com)")
+        return {
+            "ok": False,
+            "details": details,
+            "resolved": resolved,
+            "dns_failed": [],
+            "tcp_failed": [],
+            "loopback_hijack": [],
+            "dns_servers": dns_servers,
+            "hosts_overrides": hosts_overrides,
+            "suspected_proxy_dns": False,
+            "geo_blocked": True,
+            "message": (
+                "Google AI API блокирует текущий IP по региону (User location is not supported). "
+                "TCP:443 доступен, но VPN выключен или не маршрутизирует домены *.googleapis.com."
+            ),
+        }
+    if geo_state == "ok":
+        details.append("Регион IP для Google AI API: OK (поддерживаемый регион / VPN активен)")
+
     return {
         "ok": True,
         "details": details,
@@ -1741,6 +2942,7 @@ def check_network_diagnostics(timeout=3.5):
         "dns_servers": dns_servers,
         "hosts_overrides": hosts_overrides,
         "suspected_proxy_dns": False,
+        "geo_blocked": False,
         "message": "Сеть и DNS в порядке: все серверы Google Antigravity доступны.",
     }
 
@@ -2125,7 +3327,17 @@ def restore_network_dns():
 
     if os.path.isfile(hp_bak):
         try:
-            shutil.copy2(hp_bak, _default_hosts_path())
+            hosts_dst = _default_hosts_path()
+            if os.name == "nt":
+                shutil.copy2(hp_bak, hosts_dst)
+            else:
+                with open(hp_bak, "rb") as f:
+                    raw_hosts = f.read()
+                atomic_replace_posix(hosts_dst, raw_hosts, meta_source=hosts_dst if os.path.isfile(hosts_dst) else hp_bak)
+                try:
+                    os.chmod(hosts_dst, 0o644)
+                except OSError:
+                    pass
             os.remove(hp_bak)
             restored.append("файл hosts")
         except Exception as e:

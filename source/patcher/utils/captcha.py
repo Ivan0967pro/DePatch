@@ -1,6 +1,7 @@
 import random
+import sys
 
-from patcher.utils.console import warn, hint, color, COLOR_CYAN
+from patcher.utils.console import warn, hint, color, safe_print, COLOR_CYAN
 
 
 def generate_math_captcha():
@@ -25,8 +26,11 @@ def confirm_with_captcha(message):
 
     Returns:
         bool: True if the user solved the CAPTCHA, False if they cancelled
-        (empty input or KeyboardInterrupt).
+        (empty input, EOF, missing stdin, or KeyboardInterrupt).
     """
+    if sys.stdin is None or getattr(sys.stdin, "_is_depatch_null", False):
+        return False
+
     # Local import avoids a circular dependency: captcha.py is used by
     # patcher modules, while cli.py imports those same modules.
     from patcher.cli import _read_console_line
@@ -38,12 +42,12 @@ def confirm_with_captcha(message):
 
     while True:
         question, expected = generate_math_captcha()
-        print(f"  [?] {message}")
+        safe_print(f"  [?] {message}")
         prompt = f"        {question} ({color('ответ', COLOR_CYAN)}): "
 
         try:
             raw = _read_console_line(prompt).strip()
-        except (EOFError, KeyboardInterrupt):
+        except (EOFError, KeyboardInterrupt, OSError, RuntimeError):
             return False
 
         if not raw:

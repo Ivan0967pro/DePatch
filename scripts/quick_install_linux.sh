@@ -16,20 +16,27 @@ case "$MACHINE" in
 esac
 
 ASSET="DePatch_Linux_${ARCH}"
-URL="https://github.com/${REPO}/releases/latest/download/${ASSET}"
 API_URL="https://api.github.com/repos/${REPO}/releases/latest"
 
-DOWNLOADS_DIR=""
-if command -v xdg-user-dir >/dev/null 2>&1; then
-    DOWNLOADS_DIR="$(xdg-user-dir DOWNLOAD 2>/dev/null || true)"
-fi
-if [ -z "$DOWNLOADS_DIR" ]; then
-    DOWNLOADS_DIR="${HOME}/Downloads"
+TARGET_HOME="$HOME"
+if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ]; then
+    RESOLVED_HOME="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
+    if [ -n "$RESOLVED_HOME" ] && [ -d "$RESOLVED_HOME" ]; then
+        TARGET_HOME="$RESOLVED_HOME"
+    fi
 fi
 
-BIN_DIR="${HOME}/.local/bin"
-APP_DIR="${HOME}/.local/share/applications"
-STATE_DIR="${HOME}/.depatch"
+DOWNLOADS_DIR=""
+if [ "$TARGET_HOME" = "$HOME" ] && command -v xdg-user-dir >/dev/null 2>&1; then
+    DOWNLOADS_DIR="$(xdg-user-dir DOWNLOAD 2>/dev/null || true)"
+fi
+if [ -z "$DOWNLOADS_DIR" ] || [ "$DOWNLOADS_DIR" = "$TARGET_HOME" ]; then
+    DOWNLOADS_DIR="${TARGET_HOME}/Downloads"
+fi
+
+BIN_DIR="${TARGET_HOME}/.local/bin"
+APP_DIR="${TARGET_HOME}/.local/share/applications"
+STATE_DIR="${TARGET_HOME}/.depatch"
 TAG_FILE="${STATE_DIR}/installed_release.txt"
 TARGET="${DOWNLOADS_DIR}/${ASSET}"
 TMP_TARGET="${TARGET}.tmp.$$"
@@ -39,6 +46,39 @@ cleanup() {
 }
 trap cleanup EXIT
 
+compute_sha256() {
+    local file="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$file" | awk '{print tolower($1)}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$file" | awk '{print tolower($1)}'
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "$file" | awk '{print tolower($NF)}'
+    else
+        echo ""
+    fi
+}
+
+fetch_text_url() {
+    local url="$1"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --tlsv1.2 --connect-timeout 8 --max-time 15 -H "User-Agent: DePatch-Installer" "$url" 2>/dev/null || true
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO- --https-only --timeout=10 --header="User-Agent: DePatch-Installer" "$url" 2>/dev/null || true
+    else
+        echo ""
+    fi
+}
+
+escape_desktop_arg() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//\$/\\\$}"
+    s="${s//\`/\\\`}"
+    printf '"%s"' "$s"
+}
+
 launch_depatch() {
     echo "[*] Открываю меню DePatch..."
     if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
@@ -47,7 +87,7 @@ launch_depatch() {
     elif [ -r /dev/tty ]; then
         "$TARGET" --cli "$@" </dev/tty
     else
-        echo "[i] Графическая сессия не обнаружена. Запустите в терминале: ${TARGET} --cli"
+        echo "[i] Графическая сессия не обнаружена. Запустите в терминале: \"${TARGET}\" --cli"
     fi
 }
 
@@ -64,9 +104,18 @@ if [ -f "$TAG_FILE" ]; then
     LOCAL_TAG="$(tr -d '[:space:]' < "$TAG_FILE" 2>/dev/null || true)"
 fi
 
+API_JSON="$(fetch_text_url "$API_URL")"
 LATEST_TAG=""
-if command -v curl >/dev/null 2>&1; then
-    LATEST_TAG="$(curl -fsSL --max-time 4 -H "User-Agent: DePatch-Installer" "$API_URL" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+if [ -n "$API_JSON" ]; then
+    LATEST_TAG="$(printf '%s\n' "$API_JSON" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+fi
+
+if [ -n "$LATEST_TAG" ]; then
+    URL="https://github.com/${REPO}/releases/download/${LATEST_TAG}/${ASSET}"
+    SUMS_URL="https://github.com/${REPO}/releases/download/${LATEST_TAG}/SHA256SUMS.txt"
+else
+    URL="https://github.com/${REPO}/releases/latest/download/${ASSET}"
+    SUMS_URL="https://github.com/${REPO}/releases/latest/download/SHA256SUMS.txt"
 fi
 
 HAS_LOCAL=0
@@ -83,9 +132,9 @@ fi
 
 echo "[*] Скачивание ${ASSET} в папку Загрузки..."
 if command -v curl >/dev/null 2>&1; then
-    curl -fL --progress-bar "$URL" -o "$TMP_TARGET"
+    curl -fL --tlsv1.2 --connect-timeout 15 --retry 2 --progress-bar -H "User-Agent: DePatch-Installer" "$URL" -o "$TMP_TARGET"
 elif command -v wget >/dev/null 2>&1; then
-    wget -q --show-progress "$URL" -O "$TMP_TARGET"
+    wget --https-only --timeout=20 --tries=3 -q --show-progress --header="User-Agent: DePatch-Installer" "$URL" -O "$TMP_TARGET"
 else
     echo "[!] Требуется curl или wget." >&2
     exit 1
@@ -94,6 +143,30 @@ fi
 if [ ! -s "$TMP_TARGET" ] || [ "$(wc -c < "$TMP_TARGET")" -lt 1048576 ]; then
     echo "[!] Скачанный файл повреждён или неполный. Проверьте сеть/VPN." >&2
     exit 1
+fi
+
+SUMS_TEXT="$(fetch_text_url "$SUMS_URL")"
+if [ -n "$SUMS_TEXT" ]; then
+    EXPECTED_SHA="$(printf '%s\n' "$SUMS_TEXT" | awk -v want="$ASSET" '
+        NF >= 2 {
+            fname = $NF
+            sub(/^\*/, "", fname)
+            if (tolower(fname) == tolower(want) && length($1) == 64) {
+                print tolower($1)
+                exit
+            }
+        }
+    ')"
+    if [ -n "$EXPECTED_SHA" ]; then
+        ACTUAL_SHA="$(compute_sha256 "$TMP_TARGET")"
+        if [ -n "$ACTUAL_SHA" ]; then
+            if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+                echo "[!] Ошибка проверки SHA-256 (ожидалось ${EXPECTED_SHA}, получено ${ACTUAL_SHA})." >&2
+                exit 1
+            fi
+            echo "[+] Контрольная сумма SHA-256 проверена."
+        fi
+    fi
 fi
 
 chmod +x "$TMP_TARGET"
@@ -105,29 +178,35 @@ if [ -n "$LATEST_TAG" ]; then
     printf '%s' "$LATEST_TAG" > "$TAG_FILE"
 fi
 
+EXEC_QUOTED="$(escape_desktop_arg "$TARGET")"
 cat > "${APP_DIR}/depatch.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=DePatch
 Comment=DePatch — снятие региональных ограничений Google Antigravity
-Exec=${TARGET}
+Exec=${EXEC_QUOTED}
 Terminal=false
 Categories=Development;Utility;
 EOF
 
 DESKTOP_DIR=""
-if command -v xdg-user-dir >/dev/null 2>&1; then
+if [ "$TARGET_HOME" = "$HOME" ] && command -v xdg-user-dir >/dev/null 2>&1; then
     DESKTOP_DIR="$(xdg-user-dir DESKTOP 2>/dev/null || true)"
 fi
 if [ -z "$DESKTOP_DIR" ]; then
-    DESKTOP_DIR="${HOME}/Desktop"
+    DESKTOP_DIR="${TARGET_HOME}/Desktop"
 fi
-if [ -d "$DESKTOP_DIR" ] && [ "$DESKTOP_DIR" != "$HOME" ]; then
+if [ -d "$DESKTOP_DIR" ] && [ "$DESKTOP_DIR" != "$TARGET_HOME" ]; then
     cp -f "${APP_DIR}/depatch.desktop" "${DESKTOP_DIR}/DePatch.desktop" 2>/dev/null || true
     chmod +x "${DESKTOP_DIR}/DePatch.desktop" 2>/dev/null || true
-    if command -v gio >/dev/null 2>&1; then
+    if [ "$TARGET_HOME" = "$HOME" ] && command -v gio >/dev/null 2>&1; then
         gio set "${DESKTOP_DIR}/DePatch.desktop" metadata::trusted true 2>/dev/null || true
     fi
+fi
+
+if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_UID:-}" ] && [ -n "${SUDO_GID:-}" ]; then
+    chown "$SUDO_UID:$SUDO_GID" "$TARGET" "$TAG_FILE" "${APP_DIR}/depatch.desktop" "${DESKTOP_DIR}/DePatch.desktop" 2>/dev/null || true
+    chown -h "$SUDO_UID:$SUDO_GID" "${BIN_DIR}/depatch" 2>/dev/null || true
 fi
 
 echo "[+] Сохранено в Загрузки: ${TARGET}"

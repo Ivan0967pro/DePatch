@@ -42,24 +42,70 @@ def _extension_roots():
     return out
 
 
+def _find_js_in_ext_dir(ext_dir):
+    """Ищет основной JS-файл расширения google.google-antigravity (v1.12+ vscode/extension.js и старый extension.js)."""
+    for rel in (
+        os.path.join("vscode", "extension.js"),
+        "extension.js",
+        os.path.join("out", "extension.js"),
+    ):
+        cand = os.path.join(ext_dir, rel)
+        if os.path.isfile(cand):
+            return cand
+    return ""
+
+
+def _remote_server_extension_dirs():
+    """Возвращает каталоги встроенного расширения agy в удалённых SSH-серверах Antigravity IDE (Linux/POSIX)."""
+    home = _user_home()
+    candidates = []
+    for base_name in (".antigravity-ide-server", ".antigravity-server"):
+        base_dir = os.path.join(home, base_name, "bin")
+        if os.path.isdir(base_dir):
+            candidates += glob.glob(os.path.join(base_dir, "*", "extensions", "agy"))
+    return [d for d in candidates if os.path.isdir(d)]
+
+
 def find_extension_dir():
     candidates = []
     for root in _extension_roots():
         candidates += glob.glob(os.path.join(root, "google.google-antigravity-*"))
+    candidates += _remote_server_extension_dirs()
 
-    dirs = [d for d in candidates if os.path.isdir(d)]
+    dirs = [d for d in candidates if os.path.isdir(d) and _find_js_in_ext_dir(d)]
     if not dirs:
         return ""
     dirs.sort(key=lambda d: os.path.getmtime(d), reverse=True)
     return dirs[0]
 
 
+def find_all_extension_js():
+    """Возвращает все найденные файлы extension.js (VS Code + удалённые ~/.antigravity-ide-server), новейший первым."""
+    candidates = []
+    for root in _extension_roots():
+        candidates += glob.glob(os.path.join(root, "google.google-antigravity-*"))
+    candidates += _remote_server_extension_dirs()
+
+    files = []
+    seen = set()
+    for d in candidates:
+        if not os.path.isdir(d):
+            continue
+        js = _find_js_in_ext_dir(d)
+        if not js:
+            continue
+        key = os.path.normcase(os.path.realpath(js))
+        if key not in seen:
+            seen.add(key)
+            files.append(js)
+
+    files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    return files
+
+
 def find_extension_js():
-    ext_dir = find_extension_dir()
-    if not ext_dir:
-        return ""
-    js = os.path.join(ext_dir, "extension.js")
-    return js if os.path.isfile(js) else ""
+    all_js = find_all_extension_js()
+    return all_js[0] if all_js else ""
 
 
 def resolve_extension_path(raw_path):
@@ -74,12 +120,21 @@ def resolve_extension_path(raw_path):
         return resolved
 
     if os.path.isdir(resolved):
-        direct = os.path.join(resolved, "extension.js")
-        if os.path.isfile(direct):
+        direct = _find_js_in_ext_dir(resolved)
+        if direct:
             return direct
 
-        hits = glob.glob(os.path.join(resolved, "google.google-antigravity-*", "extension.js"))
-        hits = [h for h in hits if os.path.isfile(h)]
+        hits = []
+        for pattern in (
+            os.path.join(resolved, "google.google-antigravity-*"),
+            os.path.join(resolved, "bin", "*", "extensions", "agy"),
+            os.path.join(resolved, "extensions", "agy"),
+        ):
+            for d in glob.glob(pattern):
+                if os.path.isdir(d):
+                    js = _find_js_in_ext_dir(d)
+                    if js:
+                        hits.append(js)
         if hits:
             hits.sort(key=lambda p: os.path.getmtime(p), reverse=True)
             return hits[0]
@@ -90,7 +145,7 @@ def resolve_extension_path(raw_path):
 def find_gemini_antigravity_binary():
     home = _user_home()
     ext = ".exe" if os.name == "nt" else ""
-    for name in ("antigravity", "agy"):
+    for name in ("agy", "antigravity"):
         p = os.path.join(home, ".gemini", "bin", name + ext)
         if os.path.isfile(p):
             return p
@@ -98,5 +153,5 @@ def find_gemini_antigravity_binary():
 
 
 def describe_gemini_binary_path():
-    name = "antigravity.exe" if os.name == "nt" else "antigravity"
+    name = "agy.exe" if os.name == "nt" else "agy"
     return os.path.join("~", ".gemini", "bin", name)

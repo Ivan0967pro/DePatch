@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import json
 import time
@@ -14,7 +15,11 @@ import urllib.error
 import webbrowser
 
 from patcher.constants import VERSION, COLOR_CYAN, COLOR_GREEN, COLOR_YELLOW, COLOR_RED, COLOR_BOLD, COLOR_UNDERLINE
-from patcher.utils.console import color, link, info, ok, warn, err, hint, _frame_border, _frame_row
+from patcher.utils.admin import get_real_user_home
+from patcher.utils.console import color, link, safe_print, info, ok, warn, err, hint, _frame_border, _frame_row
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})(?:\s+\*?(.+))?$")
 
 
 GITHUB_REPO = os.environ.get("DEPATCH_REPO") or os.environ.get("OPEN_AG_PATCHER_REPO") or "Ivan0967pro/DePatch"
@@ -58,12 +63,12 @@ def print_network_error_warning():
 def print_network_error_banner():
     """Печатает заметную рамку в главном меню при сетевой ошибке проверки обновлений."""
     vpn_link = link(GOIDA_VPN_URL, "goida-vpn-configs", COLOR_CYAN, COLOR_UNDERLINE)
-    print(f"  {_frame_border('╔', '═', '╗', COLOR_YELLOW)}")
-    print(f"  {_frame_row(color('ВНИМАНИЕ: ошибка проверки обновлений', COLOR_YELLOW, COLOR_BOLD), accent=COLOR_YELLOW)}")
-    print(f"  {_frame_row(color('Включите VPN для доступа к GitHub', COLOR_CYAN, COLOR_BOLD), accent=COLOR_YELLOW)}")
-    print(f"  {_frame_row(color(f'Бесплатный VPN: {vpn_link}', COLOR_CYAN), accent=COLOR_YELLOW)}")
-    print(f"  {_frame_border('╚', '═', '╝', COLOR_YELLOW)}")
-    print()
+    safe_print(f"  {_frame_border('╔', '═', '╗', COLOR_YELLOW)}")
+    safe_print(f"  {_frame_row(color('ВНИМАНИЕ: ошибка проверки обновлений', COLOR_YELLOW, COLOR_BOLD), accent=COLOR_YELLOW)}")
+    safe_print(f"  {_frame_row(color('Включите VPN для доступа к GitHub', COLOR_CYAN, COLOR_BOLD), accent=COLOR_YELLOW)}")
+    safe_print(f"  {_frame_row(color(f'Бесплатный VPN: {vpn_link}', COLOR_CYAN), accent=COLOR_YELLOW)}")
+    safe_print(f"  {_frame_border('╚', '═', '╝', COLOR_YELLOW)}")
+    safe_print()
 
 
 def print_update_status_notice():
@@ -74,10 +79,23 @@ def print_update_status_notice():
         _, tag, url = LAST_UPDATE_RESULT
         info(f"Доступна новая версия: {color(tag, COLOR_GREEN, COLOR_BOLD)} (текущая: {color(VERSION, COLOR_YELLOW)})")
         hint(f"Скачать: {color(url, COLOR_CYAN)}")
-        print()
+        safe_print()
     elif LAST_UPDATE_RESULT == "up_to_date":
         ok(f"Установлена актуальная версия DePatch (v{VERSION})")
-        print()
+        safe_print()
+
+
+def _is_safe_https_url(url):
+    return isinstance(url, str) and url.strip().lower().startswith("https://")
+
+
+def _extract_api_sha256(asset_dict):
+    raw_digest = str((asset_dict or {}).get("digest") or "").strip().lower()
+    if raw_digest.startswith("sha256:"):
+        cand = raw_digest.split(":", 1)[1].strip()
+        if _SHA256_HEX_RE.match(cand):
+            return cand
+    return ""
 
 
 def _parse_version(v):
@@ -110,6 +128,7 @@ def _fetch_latest_release_via_redirect(timeout=5):
         return {
             "tag": tag,
             "html_url": f"{RELEASES_URL}/tag/{tag}",
+            "from_redirect": True,
             "assets": [
                 {"name": expected, "url": f"{dl_base}/{expected}", "size": 0},
                 {"name": "SHA256SUMS.txt", "url": f"{dl_base}/SHA256SUMS.txt", "size": 0},
@@ -136,14 +155,19 @@ def _fetch_latest_release_info(timeout=5):
             assets = []
             for a in data.get("assets") or []:
                 if isinstance(a, dict) and a.get("name") and a.get("browser_download_url"):
-                    assets.append({
+                    entry = {
                         "name": a["name"],
                         "url": a["browser_download_url"],
                         "size": int(a.get("size") or 0),
-                    })
+                    }
+                    api_sha = _extract_api_sha256(a)
+                    if api_sha:
+                        entry["sha256"] = api_sha
+                    assets.append(entry)
             return {
                 "tag": tag,
                 "html_url": html_url,
+                "from_redirect": False,
                 "assets": assets,
                 "zipball_url": f"https://github.com/{GITHUB_REPO}/archive/refs/tags/{tag}.zip",
             }
@@ -190,14 +214,22 @@ def check_for_updates(silent=True, timeout=5):
     return False
 
 
+def _normalize_platform_arch(sys_platform=None, machine=None):
+    plat = (sys_platform or sys.platform).lower()
+    arch_raw = (machine or platform.machine() or "").strip().lower()
+    if plat.startswith("win") and not machine:
+        arch_raw = (
+            os.environ.get("PROCESSOR_ARCHITEW6432")
+            or os.environ.get("PROCESSOR_ARCHITECTURE")
+            or arch_raw
+        ).strip().lower()
+    arch = "arm64" if arch_raw in ("arm64", "aarch64", "armv8l", "armv8b") else "x64"
+    return plat, arch
+
+
 def get_expected_asset_name(sys_platform=None, machine=None):
     """Возвращает имя бинарного ассета GitHub Release для текущей ОС и архитектуры."""
-    plat = (sys_platform or sys.platform).lower()
-    arch_raw = (machine or platform.machine() or "").lower()
-    if plat.startswith("win") and not machine:
-        arch_raw = (os.environ.get("PROCESSOR_ARCHITECTURE") or arch_raw).lower()
-    arch = "arm64" if arch_raw in ("arm64", "aarch64") else "x64"
-
+    plat, arch = _normalize_platform_arch(sys_platform=sys_platform, machine=machine)
     if plat.startswith("win"):
         return f"DePatch_Windows_{arch}.exe"
     if plat == "darwin":
@@ -205,24 +237,61 @@ def get_expected_asset_name(sys_platform=None, machine=None):
     return f"DePatch_Linux_{arch}"
 
 
-def select_release_asset(release_info, expected_name=None):
+def _candidate_asset_names(sys_platform=None, machine=None):
+    plat, arch = _normalize_platform_arch(sys_platform=sys_platform, machine=machine)
+    if plat.startswith("win"):
+        return [f"DePatch_Windows_{arch}.exe"]
+    if plat == "darwin":
+        alt_arch = "arm64" if arch == "arm64" else "x64"
+        cands = [
+            "DePatch_macOS",
+            "DePatch_macOS_universal2",
+            f"DePatch_macOS_{alt_arch}",
+        ]
+        if alt_arch == "x64":
+            cands.append("DePatch_macOS_amd64")
+        return cands
+    alt = "aarch64" if arch == "arm64" else "amd64"
+    return [f"DePatch_Linux_{arch}", f"DePatch_Linux_{alt}"]
+
+
+def select_release_asset(release_info, expected_name=None, sys_platform=None, machine=None):
     """Подбирает URL бинарника для текущей платформы и URL SHA256SUMS.txt из метаданных релиза."""
     if not isinstance(release_info, dict):
         return None, None
     tag = (release_info.get("tag") or "").strip()
-    target_name = expected_name or get_expected_asset_name()
+    candidates = [expected_name] if expected_name else _candidate_asset_names(sys_platform=sys_platform, machine=machine)
+    target_name = candidates[0]
     assets = release_info.get("assets") or []
 
-    matched = None
+    by_lower = {}
     sums_url = None
     for a in assets:
+        if not isinstance(a, dict):
+            continue
         name = a.get("name", "")
-        if name == "SHA256SUMS.txt" or name.lower() == "sha256sums.txt":
+        if not name:
+            continue
+        low = name.lower()
+        if low == "sha256sums.txt":
             sums_url = a.get("url")
-        if name == target_name or name.lower() == target_name.lower():
-            matched = a
+        by_lower[low] = a
 
-    if matched is None and tag:
+    matched = None
+    for cand in candidates:
+        if not cand:
+            continue
+        found = by_lower.get(cand.lower())
+        if found is not None:
+            matched = found
+            break
+
+    if matched is not None and not sums_url:
+        per_asset_sha = by_lower.get(f"{matched.get('name', '').lower()}.sha256")
+        if per_asset_sha is not None:
+            sums_url = per_asset_sha.get("url")
+
+    if matched is None and tag and (not assets or release_info.get("from_redirect")):
         matched = {
             "name": target_name,
             "url": f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/{target_name}",
@@ -232,35 +301,50 @@ def select_release_asset(release_info, expected_name=None):
 
 
 def _parse_sha256sums(text, asset_name):
-    """Ищет контрольную сумму SHA-256 для конкретного файла в SHA256SUMS.txt."""
-    want = asset_name.lower()
-    for raw in (text or "").splitlines():
-        line = raw.strip()
-        if not line:
+    """Ищет контрольную сумму SHA-256 для конкретного файла в SHA256SUMS.txt или <asset>.sha256."""
+    want = (asset_name or "").strip().lower()
+    if not want:
+        return None
+    non_empty = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    for line in non_empty:
+        m = _SHA256_LINE_RE.match(line)
+        if not m:
             continue
-        parts = line.split()
-        if len(parts) >= 2:
-            digest = parts[0].strip().lower()
-            fname = parts[-1].lstrip("*").strip().lower()
-            if fname == want and len(digest) == 64:
+        digest = m.group(1).lower()
+        raw_fname = (m.group(2) or "").strip()
+        if not raw_fname:
+            if len(non_empty) == 1:
                 return digest
+            continue
+        norm_fname = raw_fname.lstrip("*").strip().replace("\\", "/")
+        base_fname = os.path.basename(norm_fname).lower()
+        if norm_fname.lower() == want or base_fname == want:
+            return digest
     return None
 
 
 def _fetch_expected_sha256(sums_url, asset_name, timeout=10):
-    if not sums_url:
+    if not sums_url or not _is_safe_https_url(sums_url):
         return None
     req = urllib.request.Request(sums_url, headers={"User-Agent": f"DePatch/{VERSION}"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            txt = resp.read().decode("utf-8", errors="replace")
-        return _parse_sha256sums(txt, asset_name)
-    except Exception:
-        return None
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                final_url = resp.geturl()
+                if isinstance(final_url, str) and final_url and not _is_safe_https_url(final_url):
+                    return None
+                txt = resp.read().decode("utf-8", errors="replace")
+            return _parse_sha256sums(txt, asset_name)
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.4)
+    return None
 
 
 def _download_file(url, dest_path, on_progress=None, timeout=60, retries=2):
     """Скачивает файл по HTTPS (с ретраями и буфером 256 КБ), вычисляет SHA-256 и отдаёт прогресс."""
+    if not _is_safe_https_url(url):
+        raise ValueError(f"Небезопасный URL обновления (требуется HTTPS): {url}")
     req = urllib.request.Request(url, headers={
         "User-Agent": f"DePatch/{VERSION}",
         "Accept": "application/octet-stream",
@@ -272,6 +356,9 @@ def _download_file(url, dest_path, on_progress=None, timeout=60, retries=2):
         last_cb = 0.0
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
+                final_url = getattr(resp, "geturl", lambda: "")()
+                if isinstance(final_url, str) and final_url and not _is_safe_https_url(final_url):
+                    raise ValueError(f"Небезопасный редирект при скачивании: {final_url}")
                 total_hdr = resp.headers.get("Content-Length")
                 total = int(total_hdr) if (total_hdr and total_hdr.isdigit()) else 0
                 with open(dest_path, "wb") as f:
@@ -322,66 +409,185 @@ def _write_installed_release_tag(tag):
         pass
 
 
+def read_windows_exe_version(path):
+    """Читает FileVersion (major, minor, patch, build) из PE-ресурса .exe через Win32 version.dll (<0.1 мс)."""
+    if os.name != "nt" or not path or not os.path.isfile(path):
+        return (0, 0, 0, 0)
+    try:
+        import ctypes
+
+        class _VS_FIXEDFILEINFO(ctypes.Structure):
+            _fields_ = [
+                ("dwSignature", ctypes.c_uint32),
+                ("dwStrucVersion", ctypes.c_uint32),
+                ("dwFileVersionMS", ctypes.c_uint32),
+                ("dwFileVersionLS", ctypes.c_uint32),
+            ]
+
+        ver = ctypes.windll.version
+        ver.GetFileVersionInfoSizeW.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_uint32)]
+        ver.GetFileVersionInfoSizeW.restype = ctypes.c_uint32
+        ver.GetFileVersionInfoW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+        ver.GetFileVersionInfoW.restype = ctypes.c_int
+        ver.VerQueryValueW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_wchar_p,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        ver.VerQueryValueW.restype = ctypes.c_int
+
+        dummy = ctypes.c_uint32(0)
+        size = ver.GetFileVersionInfoSizeW(path, ctypes.byref(dummy))
+        if not size:
+            return (0, 0, 0, 0)
+        buf = ctypes.create_string_buffer(size)
+        if not ver.GetFileVersionInfoW(path, 0, size, buf):
+            return (0, 0, 0, 0)
+        ptr = ctypes.c_void_p()
+        length = ctypes.c_uint32(0)
+        if not ver.VerQueryValueW(buf, "\\", ctypes.byref(ptr), ctypes.byref(length)):
+            return (0, 0, 0, 0)
+        if not ptr.value or length.value < ctypes.sizeof(_VS_FIXEDFILEINFO):
+            return (0, 0, 0, 0)
+        ffi = _VS_FIXEDFILEINFO.from_address(ptr.value)
+        if ffi.dwSignature != 0xFEEF04BD:
+            return (0, 0, 0, 0)
+        return (
+            (ffi.dwFileVersionMS >> 16) & 0xFFFF,
+            ffi.dwFileVersionMS & 0xFFFF,
+            (ffi.dwFileVersionLS >> 16) & 0xFFFF,
+            ffi.dwFileVersionLS & 0xFFFF,
+        )
+    except Exception:
+        return (0, 0, 0, 0)
+
+
+def _replace_windows_file_locksafe(src_path, dst_path):
+    """Атомарно заменяет .exe на Windows даже если dst_path сейчас запущен в фоне (--guard).
+
+    Использует NTFS FILE_SHARE_DELETE: переименовывает занятый файл в `.sync_old.*`,
+    ставит на его место новый бинарник и пытается сразу удалить старый хвост.
+    """
+    dst_abs = os.path.abspath(dst_path)
+    src_abs = os.path.abspath(src_path)
+    if os.path.normcase(src_abs) == os.path.normcase(dst_abs):
+        return False
+
+    stamp = f"{os.getpid()}_{int(time.time() * 1000) % 100000}"
+    tmp_new = f"{dst_abs}.sync_new.{stamp}"
+    temp_old = os.path.join(tempfile.gettempdir(), f"DePatch_sync_old_{stamp}.exe")
+    same_dir_old = f"{dst_abs}.sync_old.{stamp}"
+
+    try:
+        shutil.copy2(src_abs, tmp_new)
+        try:
+            os.replace(tmp_new, dst_abs)
+            return True
+        except OSError:
+            if not os.path.exists(dst_abs):
+                raise
+            # Переносим занятый .exe в %TEMP% (на том же NTFS-томе), чтобы не оставлять мусор на Рабочем столе
+            used_old = temp_old
+            try:
+                os.rename(dst_abs, temp_old)
+            except OSError:
+                used_old = same_dir_old
+                os.rename(dst_abs, same_dir_old)
+            try:
+                os.replace(tmp_new, dst_abs)
+            except Exception:
+                try:
+                    os.rename(used_old, dst_abs)
+                except OSError:
+                    pass
+                raise
+            try:
+                os.remove(used_old)
+            except OSError:
+                pass
+            return True
+    finally:
+        if os.path.isfile(tmp_new):
+            try:
+                os.remove(tmp_new)
+            except OSError:
+                pass
+
+
 def cleanup_stale_update_files(exe_path=None):
-    """Удаляет оставшиеся временные файлы самообновления рядом с бинарником."""
+    """Удаляет оставшиеся временные файлы самообновления и lock-safe синхронизации рядом с бинарниками."""
     if exe_path is None:
         if not getattr(sys, "frozen", False):
             return 0
         exe_path = os.path.abspath(sys.executable)
     if not exe_path:
         return 0
+
+    scan_dirs = []
     parent = os.path.dirname(exe_path)
-    base = os.path.basename(exe_path)
-    if not parent or not os.path.isdir(parent):
-        return 0
+    if parent and os.path.isdir(parent):
+        scan_dirs.append(parent)
+
+    if os.name == "nt":
+        for extra_dir in _known_windows_install_dirs():
+            if extra_dir and os.path.isdir(extra_dir):
+                scan_dirs.append(extra_dir)
+
+    seen_dirs = set()
     removed = 0
-    prefixes = (base + ".update_new", base + ".update_old", base + ".update_tmp")
-    try:
-        for name in os.listdir(parent):
-            if any(name.startswith(p) for p in prefixes):
-                try:
-                    os.remove(os.path.join(parent, name))
-                    removed += 1
-                except OSError:
-                    pass
-    except OSError:
-        pass
+    for d in scan_dirs:
+        key = os.path.normcase(os.path.abspath(d))
+        if key in seen_dirs:
+            continue
+        seen_dirs.add(key)
+        try:
+            for name in os.listdir(d):
+                low = name.lower()
+                if not low.startswith("depatch"):
+                    continue
+                if any(
+                    marker in low
+                    for marker in (".update_new", ".update_old", ".update_tmp", ".sync_new.", ".sync_old.")
+                ):
+                    try:
+                        os.remove(os.path.join(d, name))
+                        removed += 1
+                    except OSError:
+                        pass
+        except OSError:
+            pass
     return removed
 
 
-def _known_windows_install_copies(asset_name, exclude_path=""):
-    """Возвращает существующие копии бинарника DePatch в стандартных папках Windows (Загрузки, LocalAppData)."""
-    if os.name != "nt" or not asset_name:
+def _known_windows_install_dirs():
+    """Возвращает стандартный каталог установки DePatch на Windows (%LOCALAPPDATA%\\DePatch).
+
+    Не дублирует бинарник на Рабочий стол или в Загрузки — там используются стандартные ярлыки .lnk.
+    """
+    if os.name != "nt":
         return []
-    candidates = []
-    # Реальная папка "Загрузки" (учитывает перенос пользователем)
-    dl_dir = ""
-    try:
-        import winreg
-        with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER,
-            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
-        ) as k:
-            val, _ = winreg.QueryValueEx(k, "{374DE290-123F-4565-9164-39C4925E467B}")
-            if val:
-                dl_dir = os.path.expandvars(str(val))
-    except Exception:
-        pass
-    if not dl_dir:
-        dl_dir = os.path.join(os.path.expanduser("~"), "Downloads")
-    candidates.append(os.path.join(dl_dir, asset_name))
-
     local_app = os.environ.get("LOCALAPPDATA", "")
-    if local_app:
-        candidates.append(os.path.join(local_app, "DePatch", asset_name))
+    if not local_app:
+        return []
+    install_dir = os.path.abspath(os.path.join(local_app, "DePatch"))
+    return [install_dir] if os.path.isdir(install_dir) else []
 
-    for desk_dir in (
-        os.path.join(os.path.expanduser("~"), "Desktop"),
-        os.path.join(os.path.expanduser("~"), "OneDrive", "Desktop"),
-    ):
-        if os.path.isdir(desk_dir):
-            candidates.append(os.path.join(desk_dir, asset_name))
-            candidates.append(os.path.join(desk_dir, "DePatch.exe"))
+
+def _known_windows_install_copies(asset_name, exclude_path=""):
+    """Возвращает существующие копии бинарника DePatch в стандартном каталоге установки Windows."""
+    if os.name != "nt":
+        return []
+    expected_asset = get_expected_asset_name()
+    names = []
+    for nm in (expected_asset, asset_name, "DePatch.exe"):
+        if nm and nm.lower().endswith(".exe") and nm not in names:
+            names.append(nm)
+
+    candidates = []
+    for d in _known_windows_install_dirs():
+        for nm in names:
+            candidates.append(os.path.join(d, nm))
 
     excl_norm = os.path.normcase(os.path.abspath(exclude_path)) if exclude_path else ""
     out = []
@@ -412,7 +618,38 @@ def notify_windows_shell_icon_refresh():
         return False
 
 
-def sync_desktop_shortcuts(exe_path=None, create_if_missing=False, sync_copies=True):
+def _windows_existing_shortcut_paths(home):
+    """Быстро проверяет возможные пути ярлыка DePatch.lnk на Windows (включая OneDrive и локализованный Рабочий стол)."""
+    cands = [
+        os.path.join(home, "Desktop", "DePatch.lnk"),
+        os.path.join(home, "Рабочий стол", "DePatch.lnk"),
+        os.path.join(home, "OneDrive", "Desktop", "DePatch.lnk"),
+        os.path.join(home, "OneDrive", "Рабочий стол", "DePatch.lnk"),
+    ]
+    appdata = os.environ.get("APPDATA", "")
+    if appdata:
+        cands.append(os.path.join(appdata, "Microsoft", "Windows", "Start Menu", "Programs", "DePatch.lnk"))
+    if os.name == "nt":
+        try:
+            import winreg
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+            ) as k:
+                for val_name in ("Desktop", "Programs"):
+                    try:
+                        raw, _ = winreg.QueryValueEx(k, val_name)
+                        if raw:
+                            folder = os.path.expandvars(str(raw))
+                            cands.append(os.path.join(folder, "DePatch.lnk"))
+                    except OSError:
+                        pass
+        except Exception:
+            pass
+    return [p for p in cands if p and os.path.isfile(p)]
+
+
+def sync_desktop_shortcuts(exe_path=None, create_if_missing=False, sync_copies=False):
     """Обновляет ярлыки (Рабочий стол / меню Пуск / .desktop) и синхронизирует старые копии DePatch."""
     if exe_path is None:
         if not getattr(sys, "frozen", False):
@@ -429,29 +666,35 @@ def sync_desktop_shortcuts(exe_path=None, create_if_missing=False, sync_copies=T
         if sync_copies:
             cur_mtime = os.path.getmtime(exe_path)
             cur_size = os.path.getsize(exe_path)
+            cur_ver = read_windows_exe_version(exe_path)[:3]
+            if cur_ver == (0, 0, 0):
+                cur_ver = _parse_version(VERSION)[:3]
             for copy_path in _known_windows_install_copies(asset_name, exclude_path=exe_path):
                 try:
-                    # Синхронизируем только более старые или отличающиеся копии
-                    if os.path.getsize(copy_path) != cur_size or os.path.getmtime(copy_path) < cur_mtime:
-                        shutil.copy2(exe_path, copy_path)
+                    copy_ver = read_windows_exe_version(copy_path)[:3]
+                    # Никогда не затираем более новую версию старым бинарником
+                    if copy_ver > cur_ver and cur_ver != (0, 0, 0):
+                        continue
+                    need_sync = (
+                        (cur_ver > copy_ver and cur_ver != (0, 0, 0))
+                        or os.path.getsize(copy_path) != cur_size
+                        or os.path.getmtime(copy_path) < cur_mtime
+                    )
+                    if need_sync and _replace_windows_file_locksafe(exe_path, copy_path):
                         synced_copies += 1
                 except OSError:
                     pass
 
         # Проверяем, нужно ли вообще дёргать PowerShell для ярлыков (быстрая проверка наличия .lnk)
-        home = os.path.expanduser("~")
-        desktop_lnk = os.path.join(home, "Desktop", "DePatch.lnk")
-        onedrive_lnk = os.path.join(home, "OneDrive", "Desktop", "DePatch.lnk")
-        appdata = os.environ.get("APPDATA", "")
-        start_lnk = os.path.join(appdata, "Microsoft", "Windows", "Start Menu", "Programs", "DePatch.lnk") if appdata else ""
-        has_any_lnk = any(p and os.path.isfile(p) for p in (desktop_lnk, onedrive_lnk, start_lnk))
+        home = get_real_user_home()
+        has_any_lnk = bool(_windows_existing_shortcut_paths(home))
 
         if create_if_missing or has_any_lnk or synced_copies > 0:
             ps = (
                 "$ErrorActionPreference = 'SilentlyContinue'\n"
                 "$exe = $env:DEPATCH_LNK_EXE\n"
                 "$createMissing = ($env:DEPATCH_LNK_CREATE -eq '1')\n"
-                "$wd = Split-Path -Parent $exe\n"
+                "$wd = [System.IO.Path]::GetDirectoryName($exe)\n"
                 "$wsh = New-Object -ComObject WScript.Shell\n"
                 "$desktop = [Environment]::GetFolderPath('Desktop')\n"
                 "$startMenu = Join-Path ([Environment]::GetFolderPath('Programs')) 'DePatch.lnk'\n"
@@ -497,14 +740,17 @@ def sync_desktop_shortcuts(exe_path=None, create_if_missing=False, sync_copies=T
                 notify_windows_shell_icon_refresh()
         return {"ok": True, "updated_shortcuts": updated_shortcuts, "synced_copies": synced_copies}
 
-    # macOS: обновляем ярлыки-лаунчеры DePatch.command, если пользователь ставил через быстрый установщик
+    from patcher.utils.file import fix_posix_permissions
+
+    # macOS: обновляем ярлыки-лаунчеры DePatch.command у реального пользователя (без подмены на /var/root под sudo)
     if sys.platform == "darwin":
-        home = os.path.expanduser("~")
+        home = get_real_user_home()
         cmd_files = [
             os.path.join(home, "Applications", "DePatch.command"),
             os.path.join(home, "Desktop", "DePatch.command"),
         ]
-        launcher_body = f'#!/bin/bash\nexec "{exe_path}" --gui\n'
+        quoted_exe = exe_path.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+        launcher_body = f'#!/usr/bin/env bash\nexec "{quoted_exe}" --gui\n'
         for cf in cmd_files:
             if not os.path.isfile(cf):
                 continue
@@ -512,27 +758,30 @@ def sync_desktop_shortcuts(exe_path=None, create_if_missing=False, sync_copies=T
                 with open(cf, "w", encoding="utf-8", newline="\n") as f:
                     f.write(launcher_body)
                 os.chmod(cf, 0o755)
+                fix_posix_permissions(cf)
                 updated_shortcuts += 1
             except OSError:
                 pass
         return {"ok": True, "updated_shortcuts": updated_shortcuts, "synced_copies": synced_copies}
 
-    # Linux: обновляем существующие .desktop ярлыки, если они есть
+    # Linux: обновляем существующие .desktop ярлыки реального пользователя, если они есть
     if os.name == "posix":
-        home = os.path.expanduser("~")
+        home = get_real_user_home()
         desktop_files = [
             os.path.join(home, ".local", "share", "applications", "depatch.desktop"),
             os.path.join(home, "Desktop", "DePatch.desktop"),
         ]
+        escaped_exe = exe_path.replace("\\", "\\\\").replace('"', '\\"')
         for df in desktop_files:
             if not os.path.isfile(df):
                 continue
             try:
                 with open(df, "r", encoding="utf-8", errors="replace") as f:
                     lines = f.readlines()
-                out_lines = [f'Exec="{exe_path}"\n' if ln.startswith("Exec=") else ln for ln in lines]
+                out_lines = [f'Exec="{escaped_exe}"\n' if ln.startswith("Exec=") else ln for ln in lines]
                 with open(df, "w", encoding="utf-8", newline="\n") as f:
                     f.writelines(out_lines)
+                fix_posix_permissions(df)
                 updated_shortcuts += 1
             except OSError:
                 pass
@@ -541,9 +790,10 @@ def sync_desktop_shortcuts(exe_path=None, create_if_missing=False, sync_copies=T
 
 def _spawn_windows_self_replace(src_path, dst_path):
     """Запускает скрытый PowerShell-процесс для замены .exe, синхронизации копий/ярлыков и гарантированного перезапуска."""
-    pids = [str(os.getpid())]
+    main_pid = os.getpid()
+    pids = [str(main_pid)]
     ppid = os.getppid()
-    if ppid and ppid > 4 and ppid != os.getpid():
+    if ppid and ppid > 4 and ppid != main_pid:
         pids.append(str(ppid))
 
     asset_name = os.path.basename(dst_path)
@@ -561,6 +811,7 @@ def _spawn_windows_self_replace(src_path, dst_path):
         "$src = $env:DEPATCH_UPD_SRC\n"
         "$dst = $env:DEPATCH_UPD_DST\n"
         "$log = $env:DEPATCH_UPD_LOG\n"
+        "$mainPid = [int]$env:DEPATCH_UPD_MAIN_PID\n"
         "$syncList = @($env:DEPATCH_UPD_SYNC -split '\\|' | Where-Object { $_.Trim() })\n"
         "$pids = @($env:DEPATCH_UPD_PIDS -split ',' | Where-Object { $_ -match '^\\d+$' } | ForEach-Object { [int]$_ })\n"
         "function Write-UpdLog($m) { if ($log) { try { Add-Content -LiteralPath $log -Value \"[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $m\" -Encoding UTF8 } catch {} } }\n"
@@ -569,7 +820,12 @@ def _spawn_windows_self_replace(src_path, dst_path):
         "while ((Get-Date) -lt $deadline) {\n"
         "  $alive = $false\n"
         "  foreach ($p in $pids) {\n"
-        "    if (Get-Process -Id $p -ErrorAction SilentlyContinue) { $alive = $true }\n"
+        "    $proc = Get-Process -Id $p -ErrorAction SilentlyContinue\n"
+        "    if ($proc) {\n"
+        "      if ($p -eq $mainPid -or $proc.ProcessName -like 'DePatch*' -or $proc.Path -eq $dst) {\n"
+        "        $alive = $true\n"
+        "      }\n"
+        "    }\n"
         "  }\n"
         "  if (-not $alive) { break }\n"
         "  Start-Sleep -Milliseconds 200\n"
@@ -605,14 +861,24 @@ def _spawn_windows_self_replace(src_path, dst_path):
         "      Copy-Item -LiteralPath $dst -Destination $cp -Force -ErrorAction Stop\n"
         "      Unblock-File -LiteralPath $cp -ErrorAction SilentlyContinue\n"
         "      Write-UpdLog \"Synced copy: $cp\"\n"
-        "    } catch { Write-UpdLog \"Skip sync $cp : $_\" }\n"
+        "    } catch {\n"
+        "      try {\n"
+        "        $cpOld = \"$cp.sync_old.$PID\"\n"
+        "        Move-Item -LiteralPath $cp -Destination $cpOld -Force -ErrorAction Stop\n"
+        "        Copy-Item -LiteralPath $dst -Destination $cp -Force -ErrorAction Stop\n"
+        "        Unblock-File -LiteralPath $cp -ErrorAction SilentlyContinue\n"
+        "        Remove-Item -LiteralPath $cpOld -Force -ErrorAction SilentlyContinue\n"
+        "        Write-UpdLog \"Synced locked copy via rename-aside: $cp\"\n"
+        "      } catch { Write-UpdLog \"Skip sync $cp : $_\" }\n"
+        "    }\n"
         "  }\n"
-        "  $wd = Split-Path -Parent $dst\n"
+        "  $wd = [System.IO.Path]::GetDirectoryName($dst)\n"
         "  try {\n"
         "    $wsh = New-Object -ComObject WScript.Shell\n"
         "    $deskLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'DePatch.lnk'\n"
         "    $startLnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'DePatch.lnk'\n"
-        "    $lnks = @($deskLnk)\n"
+        "    $lnks = @()\n"
+        "    if (Test-Path -LiteralPath $deskLnk) { $lnks += $deskLnk }\n"
         "    if (Test-Path -LiteralPath $startLnk) { $lnks += $startLnk }\n"
         "    foreach ($lnk in $lnks) {\n"
         "      $sc = $wsh.CreateShortcut($lnk)\n"
@@ -630,7 +896,12 @@ def _spawn_windows_self_replace(src_path, dst_path):
         "    Write-UpdLog \"Relaunched: $dst\"\n"
         "  } catch {\n"
         "    Write-UpdLog \"Start-Process failed: $_\"\n"
-        "    try { Start-Process -FilePath 'explorer.exe' -ArgumentList \"`\"$dst`\"\" } catch {}\n"
+        "    try {\n"
+        "      Start-Process -FilePath $dst -WorkingDirectory $wd -Verb RunAs -ErrorAction Stop\n"
+        "      Write-UpdLog \"Relaunched via RunAs: $dst\"\n"
+        "    } catch {\n"
+        "      try { Start-Process -FilePath 'explorer.exe' -ArgumentList @(\"`\"$dst`\"\") } catch {}\n"
+        "    }\n"
         "  }\n"
         "} else {\n"
         "  Write-UpdLog 'ERROR: failed to replace binary after retries.'\n"
@@ -640,6 +911,7 @@ def _spawn_windows_self_replace(src_path, dst_path):
     env = os.environ.copy()
     env["DEPATCH_UPD_SRC"] = src_path
     env["DEPATCH_UPD_DST"] = dst_path
+    env["DEPATCH_UPD_MAIN_PID"] = str(main_pid)
     env["DEPATCH_UPD_PIDS"] = ",".join(pids)
     env["DEPATCH_UPD_SYNC"] = "|".join(sync_copies)
     env["DEPATCH_UPD_LOG"] = log_path
@@ -670,19 +942,34 @@ def _find_source_project_root():
 
 
 def _apply_source_zip_update(zip_path, project_root):
-    """Безопасно распаковывает архив релиза GitHub поверх каталога исходников (с защитой от zip-slip)."""
+    """Безопасно распаковывает архив релиза GitHub поверх каталога исходников (с защитой от zip-slip и симлинков)."""
+    from patcher.utils.file import fix_posix_permissions
+
     skip_top = {".git", ".venv", ".venv-build", "__pycache__", ".idea", ".vscode"}
     with tempfile.TemporaryDirectory(prefix="depatch_src_upd_") as tmp_dir:
+        tmp_abs = os.path.abspath(tmp_dir)
         with zipfile.ZipFile(zip_path, "r") as zf:
             for member in zf.infolist():
-                norm = os.path.normpath(member.filename).replace("\\", "/")
-                if norm.startswith("..") or os.path.isabs(norm) or "/../" in f"/{norm}/":
+                raw_name = member.filename or ""
+                norm = os.path.normpath(raw_name).replace("\\", "/")
+                is_symlink = ((member.external_attr >> 16) & 0o170000) == 0o120000
+                if (
+                    is_symlink
+                    or ":" in raw_name
+                    or norm.startswith("..")
+                    or norm.startswith("/")
+                    or os.path.isabs(norm)
+                    or "/../" in f"/{norm}/"
+                ):
                     raise ValueError(f"Небезопасный путь в архиве обновления: {member.filename}")
-            zf.extractall(tmp_dir)
+                target_extract = os.path.abspath(os.path.join(tmp_abs, member.filename))
+                if os.path.commonpath([tmp_abs, target_extract]) != tmp_abs:
+                    raise ValueError(f"Выход за пределы временного каталога архива: {member.filename}")
+            zf.extractall(tmp_abs)
 
-        entries = [os.path.join(tmp_dir, e) for e in os.listdir(tmp_dir)]
+        entries = [os.path.join(tmp_abs, e) for e in os.listdir(tmp_abs)]
         dirs = [e for e in entries if os.path.isdir(e)]
-        src_root = dirs[0] if len(dirs) == 1 else tmp_dir
+        src_root = dirs[0] if len(dirs) == 1 else tmp_abs
 
         if not os.path.isfile(os.path.join(src_root, "source", "patcher", "constants.py")):
             raise ValueError("Архив релиза не содержит структуру source/patcher/.")
@@ -698,6 +985,7 @@ def _apply_source_zip_update(zip_path, project_root):
 
             dst_dir = project_root if rel_dir == "." else os.path.join(project_root, rel_dir)
             os.makedirs(dst_dir, exist_ok=True)
+            fix_posix_permissions(dst_dir)
             for fname in filenames:
                 src_f = os.path.join(root, fname)
                 dst_f = os.path.join(dst_dir, fname)
@@ -707,6 +995,7 @@ def _apply_source_zip_update(zip_path, project_root):
                         os.chmod(dst_f, 0o755)
                     except OSError:
                         pass
+                fix_posix_permissions(dst_f)
                 updated_files += 1
         return updated_files
 
@@ -813,20 +1102,37 @@ def perform_self_update(release_info=None, on_progress=None, on_status=None):
                 "message": "Скачанный файл обновления повреждён или неполный.",
             }
 
+        expected_sha = None
         if sums_url:
             _notify("Проверка контрольной суммы SHA-256...")
             expected_sha = _fetch_expected_sha256(sums_url, asset_name, timeout=10)
-            if expected_sha and actual_sha != expected_sha:
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
-                return {
-                    "ok": False,
-                    "updated": False,
-                    "restart_required": False,
-                    "message": "Контрольная сумма SHA-256 не совпала — обновление отменено.",
-                }
+        if not expected_sha and asset.get("sha256") and _SHA256_HEX_RE.match(str(asset["sha256"]).lower()):
+            expected_sha = str(asset["sha256"]).lower()
+
+        sums_explicit_in_release = bool(sums_url and not rel.get("from_redirect"))
+        if sums_explicit_in_release and not expected_sha:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            return {
+                "ok": False,
+                "updated": False,
+                "restart_required": False,
+                "message": "Не удалось проверить контрольную сумму SHA-256 релиза — обновление отменено.",
+            }
+
+        if expected_sha and actual_sha != expected_sha:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            return {
+                "ok": False,
+                "updated": False,
+                "restart_required": False,
+                "message": "Контрольная сумма SHA-256 не совпала — обновление отменено.",
+            }
 
         _notify("Установка обновления и перезапуск...")
         try:
@@ -840,16 +1146,22 @@ def perform_self_update(release_info=None, on_progress=None, on_status=None):
             if os.name == "nt":
                 _spawn_windows_self_replace(tmp_path, target_exe)
             else:
+                from patcher.utils.file import fix_posix_permissions
+
                 os.chmod(tmp_path, 0o755)
+                fix_posix_permissions(tmp_path)
                 os.replace(tmp_path, target_exe)
+                fix_posix_permissions(target_exe)
                 if sys.platform == "darwin":
-                    subprocess.run(["xattr", "-d", "com.apple.quarantine", target_exe], capture_output=True, timeout=5)
+                    xattr_bin = shutil.which("xattr") or "/usr/bin/xattr"
+                    subprocess.run([xattr_bin, "-d", "com.apple.quarantine", target_exe], capture_output=True, timeout=5)
                 sync_desktop_shortcuts(target_exe, create_if_missing=False, sync_copies=False)
                 env = os.environ.copy()
                 env["DEPATCH_RELAUNCH"] = "1"
+                relaunch_cwd = os.path.dirname(target_exe) or None
                 subprocess.Popen(
                     [target_exe],
-                    cwd=os.path.dirname(target_exe),
+                    cwd=relaunch_cwd if (relaunch_cwd and os.path.isdir(relaunch_cwd)) else None,
                     env=env,
                     start_new_session=True,
                     stdout=subprocess.DEVNULL,
@@ -966,7 +1278,7 @@ def handle_patch_failure():
     """Обработка ошибки патчинга или отсутствия сигнатуры."""
     from patcher.cli import confirmed
 
-    print()
+    safe_print()
     info("Проверяем наличие обновлений DePatch...")
     has_update = check_for_updates(silent=True)
 

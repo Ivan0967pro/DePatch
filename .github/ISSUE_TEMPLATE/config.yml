@@ -4,7 +4,7 @@ contact_links:
     url: https://github.com/Ivan0967pro/DePatch/releases/latest
     about: Проверьте, не исправлена ли ваша проблема в свежей версии DePatch.
   - name: Частые вопросы (FAQ)
-    url: https://github.com/Ivan0967pro/DePatch#частые-вопросы-faq
+    url: https://github.com/Ivan0967pro/DePatch#частые-вопросы
     about: Решения частых проблем (DNS, HTTP 400/500, macOS права доступа).
   - name: Сообщить об уязвимости безопасности (приватно)
     url: https://github.com/Ivan0967pro/DePatch/security/advisories/new

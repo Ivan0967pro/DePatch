@@ -5,6 +5,40 @@
 
 ## [Unreleased]
 
+## [1.0.3] - 2026-12-05
+
+### Added
+- **Полная поддержка Antigravity IDE v2.8+/v2.9+, SSH/WSL Remote и изолированный авто-перезапуск IDE:**
+  - Комплексная обработка `out/main.js`, встроенного расширения `extensions/agy/vscode/extension.js`, предзагруженных обновлений Windows InnoSetup (`_/resources/app/...`), `~/.gemini/bin/agy[.exe]` (`--hub`) и очистка `CachedProfilesData` / `CachedData`.
+  - Автоматический патч удалённых **SSH/WSL Remote** серверов (`~/.antigravity-ide-server`) при подключении IDE и встроенный **SSH VPN relay-туннель** для проброса API-запросов через локальный VPN/сеть.
+  - Изолированный корректный **авто-перезапуск Antigravity IDE**: закрывает только `Antigravity IDE.exe` перед очисткой V8 `CachedData` (нулевое влияние на Antigravity 2.0 `Antigravity.exe`) и перезапускает клиент с цепочкой `explorer.exe` → прямой `Popen` при работе с правами администратора.
+- **Все три гейта в объединённом бинаре `agy` и поддержка `extension.js` v1.12+:**
+  - `agy/patcher.py` теперь снимает полный набор гейтов (`CLI_GATE` + `--hub` `hasValidAuth=true` + `onboardUser bypass`) с дисковым кэшем смещений (`scan_cache.json`) и горячей NTFS-заменой занятого `agy.exe`; отдельная карточка `Antigravity CLI (agy)` показывает только реально установленный CLI.
+  - Поддержка Closure-минифицированного `extension.js` v1.12+ (`vscode/extension.js`) и удалённых серверов `~/.antigravity-ide-server` с защитой пропатченного `agy` от перезаписи при проверке SHA-512 и фоновом обновлении.
+- **116 герметичных кроссплатформенных юнит- и бенчмарк-тестов**, матрица тестов macOS в CI и исправленные smoke-проверки Windows `--windowed`.
+
+### Changed / Performance
+- **Ускорение и усиление бинарного движка (`binary.py`, `atomic.py`, `file.py`):**
+  - **15.4×** ускорение сканирования ARM64 wildcard-префиксов за счёт `_get_fixed_offset_anchor` и SIMD-поиска `_sre`.
+  - Мультислайсовый патчинг 32/64-битных Mach-O `universal2`, фоллбэк `PT_LOAD` для stripped ELF64, исправления Go `1.16–1.24+` `pclntab` и `cgo`.
+  - Потоковая запись и откат на POSIX буфером 4 МБ, корректный порядок `codesign` на macOS с автооткатом при ошибке и ограничения размера заголовков ASAR.
+
+### Fixed
+- **Укреплённые `Update Guard`, очистка и деинсталлятор:**
+  - Защита от переиспользованных PID на Windows (`QueryFullProcessImageNameW` + `GetProcessTimes`), атомарный `config.json` с восстановлением из `.bak` и экспоненциальный backoff при повторных ошибках.
+  - Безопасная генерация `plistlib` для macOS LaunchAgent и корректное экранирование `systemd`-юнитов на Linux.
+  - В деинсталляторе остановка Update Guard гарантированно выполняется до отката файлов; исправлено декодирование вывода русских локалей Windows (`cp866`/`cp1251`).
+- **Стабильность GUI, CLI, прав администратора и самообновления:**
+  - Защита жизненного цикла Tkinter от `TclError` и повторного входа в модальные диалоги; безопасная работа с `None`-потоками в режиме `--noconsole`.
+  - Исправления 64-битных Win32 `ctypes` (`ShellExecuteW` `HINSTANCE`, буфер обмена `CF_UNICODETEXT` с адресами `>4 ГБ`, `DwmSetWindowAttribute`) и сохранение домашнего каталога через `SUDO_USER`/`PKEXEC_UID`.
+  - Самообновление строго по HTTPS с обязательной проверкой `SHA256SUMS.txt` и синхронизацией занятых копий `.exe` на Рабочем столе через NTFS rename-aside (`FILE_SHARE_DELETE`) и сравнение PE `FileVersion` (без даунгрейда Update Guard).
+- **Умная диагностика и приватность отчётов (`diagnostics.py`):**
+  - Устранена утечка IP/хостов в `ssh-remote+<hex>` и `wsl+<hex>`; приватные/LAN/VPS IP маскируются, при этом публичные IP Google API и DNS сохраняются для диагностики.
+  - Строгий regex HTTP-статусов (устранены ложные ошибки из-за миллисекунд `.400`/`.500`), пропуск пустых каталогов свежих сессий IDE, штатный выход `exited with code: 0` больше не помечается как сбой, добавлено распознавание SSH Remote и фоновых обновлений IDE.
+- **Кроссплатформенные скрипты и 1-click установщики:**
+  - `quick_install_windows.ps1` переведён на чистый 7-битный ASCII с двойной совместимостью в Windows PowerShell 5.1 (`irm | iex` и локальный `Parser::ParseFile`), проверкой `SHA256SUMS.txt` и определением `ARM64` в WoW64.
+  - В `quick_install_linux.sh` и `quick_install_macos.sh` добавлены проверка `SHA256SUMS.txt`, определение Apple Silicon под Rosetta 2 (`sysctl.proc_translated`), корректная обработка `SUDO_USER` и экранирование путей с пробелами; флаги PyInstaller синхронизированы с `DePatch_Windows_x64.spec` и CI.
+
 ## [1.0.2] - 2026-12-04
 
 ### Added
@@ -182,7 +216,9 @@
 ### Added
 - Кроссплатформенные лаунчеры (`run_windows.bat`, `run_ubuntu.sh`, `run_linux.sh`, `run_macos.command`), набор юнит-тестов и GitHub Actions CI/CD для Windows, Linux и macOS.
 
-[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.3...HEAD
+[1.0.3]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.2...v1.0.3
+[1.0.2]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/Ivan0967pro/DePatch/releases/tag/v1.0.0
 [2.6.1]: https://github.com/Ivan0967pro/DePatch/compare/v2.6.0...v2.6.1

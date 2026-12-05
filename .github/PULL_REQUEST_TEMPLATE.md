@@ -17,6 +17,6 @@
 - [ ] Выполнена проверка компиляции: `python3 -m compileall -q source`
 - [ ] Все юнит-тесты проходят: `python3 -m unittest discover -s tests -v`
 - [ ] POSIX-скрипты (`.sh`, `.command`) сохранены с переводами строк `LF`
-- [ ] PowerShell-скрипты (`.ps1`) сохранены в `UTF-8` без BOM
+- [ ] PowerShell-скрипты (`.ps1`) проходят `Parser::ParseFile` в PS 5.1 и сохранены без UTF-8 BOM (7-bit ASCII + `\uXXXX` для совместимости с `irm | iex`)
 - [ ] В коде и тестах нет личных путей, секретов и лишних бинарников
 - [ ] При изменении функциональности обновлены `README.md` / `README.en.md` / `CHANGELOG.md`

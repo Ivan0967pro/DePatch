@@ -1,5 +1,6 @@
 import os
 import sys
+import errno
 import ctypes
 import re
 from patcher.constants import (
@@ -11,18 +12,126 @@ USE_COLOR = False
 _ANSI_OSC8_RE = re.compile(r"\x1b\]8;;.*?(?:\x1b\\|\x07)")
 _ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 
+_UNICODE_FALLBACK_MAP = str.maketrans({
+    "╔": "+",
+    "╗": "+",
+    "╚": "+",
+    "╝": "+",
+    "╟": "+",
+    "╢": "+",
+    "═": "=",
+    "─": "-",
+    "║": "|",
+    "•": "*",
+    "·": ".",
+    "✓": "+",
+    "✗": "x",
+    "★": "*",
+    "⚡": "*",
+    "→": "->",
+    "—": "-",
+    "«": '"',
+    "»": '"',
+})
 
-def enable_ansi():
-    if os.environ.get("NO_COLOR") is not None or "--no-color" in sys.argv:
+
+class _NullStream:
+    """Безопасная заглушка для PyInstaller --noconsole (--windowed), когда sys.stdout/stderr равны None."""
+
+    encoding = "utf-8"
+    errors = "replace"
+    _is_depatch_null = True
+
+    def write(self, data):
+        return len(data) if data else 0
+
+    def writelines(self, lines):
+        return None
+
+    def flush(self):
+        return None
+
+    def isatty(self):
+        return False
+
+
+def ensure_std_streams():
+    """Гарантирует, что sys.stdout и sys.stderr никогда не равны None (защита --noconsole сборок)."""
+    if sys.stdout is None:
+        sys.stdout = _NullStream()
+    if sys.stderr is None:
+        sys.stderr = _NullStream()
+
+
+def _fallback_ascii_text(text, encoding):
+    mapped = str(text).translate(_UNICODE_FALLBACK_MAP)
+    enc = encoding or "ascii"
+    try:
+        return mapped.encode(enc, errors="replace").decode(enc, errors="replace")
+    except Exception:
+        return mapped.encode("ascii", errors="replace").decode("ascii", errors="replace")
+
+
+def safe_print(*args, **kwargs):
+    """Безопасный вывод в консоль: устойчив к sys.stdout=None, cp866/cp1251/ascii и обрыву пайпа."""
+    has_explicit_file = "file" in kwargs
+    stream = kwargs.get("file", sys.stdout)
+    if stream is None or getattr(stream, "_is_depatch_null", False) or not hasattr(stream, "write"):
+        return
+    try:
+        print(*args, **kwargs)
+    except UnicodeEncodeError:
+        enc = getattr(stream, "encoding", None) or "ascii"
+        sep = kwargs.get("sep", " ")
+        if sep is None:
+            sep = " "
+        end = kwargs.get("end", "\n")
+        if end is None:
+            end = "\n"
+        joined = _fallback_ascii_text(sep.join(str(a) for a in args), enc)
+        end_safe = _fallback_ascii_text(end, enc)
+        try:
+            stream.write(joined + end_safe)
+            if kwargs.get("flush") and hasattr(stream, "flush"):
+                stream.flush()
+        except BrokenPipeError:
+            raise
+        except OSError:
+            pass
+    except BrokenPipeError:
+        if not has_explicit_file:
+            sys.stdout = _NullStream()
+        raise
+    except OSError as e:
+        # В фоновых/windowed процессах Windows невалидный дескриптор stdout (EBADF/EINVAL/WinError 6) не должен ронять код
+        if getattr(e, "errno", None) in (errno.EBADF, errno.EINVAL, errno.EIO) or getattr(e, "winerror", None) in (1, 6):
+            return
+        raise
+
+
+def enable_ansi(no_color=False):
+    if no_color or os.environ.get("NO_COLOR") is not None or "--no-color" in sys.argv:
+        return False
+    stream = sys.stdout
+    if stream is None or getattr(stream, "_is_depatch_null", False) or not hasattr(stream, "write"):
+        return False
+    if not hasattr(stream, "isatty") or not stream.isatty():
         return False
     if os.name != "nt":
-        if not hasattr(sys.stdout, "isatty") or not sys.stdout.isatty():
-            return False
         term = os.environ.get("TERM", "")
         return term.lower() != "dumb"
     try:
         kernel32 = ctypes.windll.kernel32
+        kernel32.GetStdHandle.argtypes = [ctypes.c_int]
+        kernel32.GetStdHandle.restype = ctypes.c_void_p
+        kernel32.GetConsoleMode.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        kernel32.GetConsoleMode.restype = ctypes.c_int
+        kernel32.SetConsoleMode.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.SetConsoleMode.restype = ctypes.c_int
+
         handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        if not handle or handle == ctypes.c_void_p(-1).value:
+            return False
         mode = ctypes.c_uint32()
         if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
             return False
@@ -34,17 +143,27 @@ def enable_ansi():
         return False
 
 
-def setup_console():
+def setup_console(no_color=False):
     global USE_COLOR
-    if os.name == "nt":
-        os.system("chcp 65001 >nul")
+    ensure_std_streams()
+    if os.name == "nt" and not getattr(sys.stdout, "_is_depatch_null", False):
+        try:
+            k32 = ctypes.windll.kernel32
+            k32.SetConsoleOutputCP.argtypes = [ctypes.c_uint]
+            k32.SetConsoleOutputCP.restype = ctypes.c_int
+            k32.SetConsoleCP.argtypes = [ctypes.c_uint]
+            k32.SetConsoleCP.restype = ctypes.c_int
+            k32.SetConsoleOutputCP(65001)
+            k32.SetConsoleCP(65001)
+        except Exception:
+            pass
     for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
+        if stream is not None and not getattr(stream, "_is_depatch_null", False) and hasattr(stream, "reconfigure"):
             try:
                 stream.reconfigure(encoding="utf-8", errors="replace")
             except Exception:
                 pass
-    USE_COLOR = enable_ansi()
+    USE_COLOR = enable_ansi(no_color=no_color)
 
 
 def color(text, *styles):
@@ -64,12 +183,21 @@ def link(url, text=None, *styles):
 
 
 def clear_screen():
+    stream = sys.stdout
+    if stream is None or getattr(stream, "_is_depatch_null", False) or not hasattr(stream, "write"):
+        return
+    if not hasattr(stream, "isatty") or not stream.isatty():
+        return
+    if USE_COLOR:
+        try:
+            stream.write("\x1b[2J\x1b[H")
+            stream.flush()
+            return
+        except Exception:
+            pass
     if os.name == "nt":
         os.system("cls")
-    elif USE_COLOR:
-        sys.stdout.write("\x1b[2J\x1b[H")
-        sys.stdout.flush()
-    elif os.environ.get("TERM"):
+    elif os.environ.get("TERM") and os.environ.get("TERM", "").lower() != "dumb":
         os.system("clear")
 
 
@@ -145,68 +273,62 @@ def print_banner():
     repo_short = REPO_URL.replace("https://", "")
     repo_line = color("GitHub".ljust(10), COLOR_YELLOW) + link(REPO_URL, repo_short, COLOR_DIM, COLOR_UNDERLINE)
 
-    print()
-    print(f"  {_frame_border('╔', '═', '╗')}")
-    print(f"  {_frame_row(title_left, title_right)}")
-    print(f"  {_frame_row(color('Снятие региональных ограничений Google', COLOR_CYAN))}")
-    print(f"  {_frame_row(color('GUI • Update Guard • Win / Linux / macOS', COLOR_GREEN))}")
-    print(f"  {_frame_border('╟', '─', '╢')}")
-    print(f"  {_frame_row(repo_line)}")
-    print(f"  {_frame_border('╚', '═', '╝')}")
-    print()
+    safe_print()
+    safe_print(f"  {_frame_border('╔', '═', '╗')}")
+    safe_print(f"  {_frame_row(title_left, title_right)}")
+    safe_print(f"  {_frame_row(color('Снятие региональных ограничений Google', COLOR_CYAN))}")
+    safe_print(f"  {_frame_row(color('GUI • Update Guard • Win / Linux / macOS', COLOR_GREEN))}")
+    safe_print(f"  {_frame_border('╟', '─', '╢')}")
+    safe_print(f"  {_frame_row(repo_line)}")
+    safe_print(f"  {_frame_border('╚', '═', '╝')}")
+    safe_print()
 
 
 def print_panel(title, rows, accent=COLOR_GREEN):
     """Render a compact framed summary panel for operation results."""
-    print()
-    try:
-        print(f"  {_frame_border('╔', '═', '╗', accent)}")
-        print(f"  {_frame_row(color(title, COLOR_BOLD), accent=accent)}")
-        print(f"  {_frame_border('╟', '─', '╢', accent)}")
-        for label, value in rows:
-            val_str = str(value)
-            if "\x1b[" not in val_str:
-                val_str = color(val_str, COLOR_CYAN)
-            label_text = color(f"{label}:", COLOR_WHITE)
-            print(f"  {_frame_row(label_text, val_str, accent=accent)}")
-        print(f"  {_frame_border('╚', '═', '╝', accent)}")
-    except UnicodeEncodeError:
-        print(f"--- {title} ---")
-        for label, value in rows:
-            print(f"  {label}: {value}")
-        print("-" * (len(title) + 8))
-    print()
+    safe_print()
+    safe_print(f"  {_frame_border('╔', '═', '╗', accent)}")
+    safe_print(f"  {_frame_row(color(title, COLOR_BOLD), accent=accent)}")
+    safe_print(f"  {_frame_border('╟', '─', '╢', accent)}")
+    for label, value in rows:
+        val_str = str(value)
+        if "\x1b[" not in val_str:
+            val_str = color(val_str, COLOR_CYAN)
+        label_text = color(f"{label}:", COLOR_WHITE)
+        safe_print(f"  {_frame_row(label_text, val_str, accent=accent)}")
+    safe_print(f"  {_frame_border('╚', '═', '╝', accent)}")
+    safe_print()
 
 
 # Shared marker helpers for all operation output.
 def info(msg):
     """Neutral progress/status line."""
-    print(f"  [*] {msg}")
+    safe_print(f"  [*] {msg}")
 
 
 def hint(msg):
     """Dim hint line."""
-    print(color(f"  [i] {msg}", COLOR_DIM))
+    safe_print(color(f"  [i] {msg}", COLOR_DIM))
 
 
 def ok(msg):
     """Green success line."""
-    print(color(f"  [+] {msg}", COLOR_GREEN, COLOR_BOLD))
+    safe_print(color(f"  [+] {msg}", COLOR_GREEN, COLOR_BOLD))
 
 
 def warn(msg):
     """Yellow warning line."""
-    print(color(f"  [!] {msg}", COLOR_YELLOW))
+    safe_print(color(f"  [!] {msg}", COLOR_YELLOW))
 
 
 def err(msg):
     """Red error line."""
-    print(color(f"  [!] {msg}", COLOR_RED))
+    safe_print(color(f"  [!] {msg}", COLOR_RED))
 
 
 def cancel(msg):
     """Dim cancellation line."""
-    print(color(f"  [x] {msg}", COLOR_DIM))
+    safe_print(color(f"  [x] {msg}", COLOR_DIM))
 
 
 def step(name, applied, detail=""):
@@ -218,14 +340,7 @@ def step(name, applied, detail=""):
     line = f"  {marker} {name}"
     if detail:
         line += color(f" — {detail}", COLOR_DIM)
-    try:
-        print(line)
-    except UnicodeEncodeError:
-        safe_marker = "[*]" if applied is None else ("[+]" if applied else "[x]")
-        safe_line = f"  {safe_marker} {name}"
-        if detail:
-            safe_line += f" - {detail}"
-        print(safe_line)
+    safe_print(line)
 
 
 def _center_line(text, width=MENU_WIDTH):
@@ -243,7 +358,7 @@ def print_menu_section(title):
     visible = len(label)
     dashes = "─" * max(1, MENU_WIDTH - visible - 1)  # -1 под ведущий «─»
     line = color("─", COLOR_GRAY) + color(label, COLOR_CYAN, COLOR_BOLD) + color(dashes, COLOR_GRAY)
-    print(f"  {line}")
+    safe_print(f"  {line}")
 
 
 def print_menu_row(number, label, hint="", accent=COLOR_GREEN):
@@ -252,21 +367,21 @@ def print_menu_row(number, label, hint="", accent=COLOR_GREEN):
     label_part = color(label, COLOR_WHITE)
     left = f"  {num_part}  {label_part}"
     if not hint:
-        print(left)
+        safe_print(left)
         return
 
     left_visible = _visible_len(left)
     gap = max(2, MENU_WIDTH + 2 - left_visible - _visible_len(hint))
-    print(f"{left}{' ' * gap}{color(hint, COLOR_DIM)}")
+    safe_print(f"{left}{' ' * gap}{color(hint, COLOR_DIM)}")
 
 
 def print_menu_divider():
     """Тонкий горизонтальный разделитель."""
-    print(f"  {color('─' * MENU_WIDTH, COLOR_GRAY)}")
+    safe_print(f"  {color('─' * MENU_WIDTH, COLOR_GRAY)}")
 
 
 def print_menu_footer(note=""):
     """Подвал под списком пунктов: тёмная линия и заметка."""
-    print(f"  {color('─' * MENU_WIDTH, COLOR_GRAY)}")
+    safe_print(f"  {color('─' * MENU_WIDTH, COLOR_GRAY)}")
     if note:
-        print(f"  {color(note, COLOR_DIM)}")
+        safe_print(f"  {color(note, COLOR_DIM)}")

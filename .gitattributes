@@ -6,6 +6,7 @@
 
 # Python, YAML, TOML, JSON, Markdown, Config
 *.py text eol=lf
+*.spec text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
 *.toml text eol=lf

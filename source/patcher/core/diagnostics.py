@@ -1,16 +1,20 @@
 """Умная диагностика, анонимный профиль устройства, отслеживание этапов входа Antigravity и экспорт отчётов."""
 
+import csv
 import ctypes
 import glob
+import io
 import locale
 import os
 import platform
 import re
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import patcher.core.engine as _engine_mod
 from patcher.constants import VERSION
 from patcher.core.engine import (
     check_network_diagnostics,
@@ -18,36 +22,124 @@ from patcher.core.engine import (
     get_protected_targets,
     get_state_dir,
     is_hotswap_window,
-    load_config,
-    save_config,
 )
 from patcher.core.guard import (
+    _atomic_write_small_text,
+    _decode_subprocess_out,
     append_guard_log,
     get_autostart_status,
+    load_config as _guard_load_config,
     read_guard_logs,
+    save_config as _guard_save_config,
 )
 from patcher.utils.admin import is_admin
 from patcher.utils.file import fix_posix_permissions, get_posix_invoking_user_home
 
 
+def load_config():
+    return _guard_load_config()
+
+
+def save_config(cfg):
+    return _guard_save_config(cfg)
+
+
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
+_SSH_USER_HOST_RE = re.compile(r"(?i)\b((?:ssh|sftp|scp)://)([^/@\s\"']+)@")
+_REMOTE_AUTHORITY_HEX_RE = re.compile(
+    r"(?i)\b(ssh-remote|wsl|dev-container|attached-container|tunnel)(\+|%2b)[0-9a-fA-F]{8,}"
+)
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\b")
+_STANDALONE_TOKEN_RE = re.compile(
+    r"\b(?:"
+    r"1//[0-9A-Za-z_-]{16,}|"
+    r"GOCSPX-[0-9A-Za-z_-]{16,}|"
+    r"(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{20,}|"
+    r"github_pat_[0-9A-Za-z_]{20,}|"
+    r"sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}"
+    r")\b"
+)
 _SECRET_KV_RE = re.compile(
     r"(?i)((?:bearer\s+|ya29\.|AIza|#t=|"
-    r"[?&](?:token|access_token|refresh_token|id_token|code|key|auth)=|"
-    r"(?<![a-z0-9_])(?:access_token|refresh_token|id_token|authorization|cookie|x-goog-api-key|api_key)\s*[:=]\s*[\"']?))"
-    r"[A-Za-z0-9._\-/+=]{6,}"
+    r"[?&](?:token|access_token|accessToken|refresh_token|refreshToken|id_token|idToken|code|key|api_key|apiKey|auth|auth_token|authToken|client_secret|clientSecret|session_token|sessionToken|csrf_token|csrfToken)=|"
+    r"(?<![a-z0-9_])(?:access_token|accessToken|refresh_token|refreshToken|id_token|idToken|authorization|cookie|set-cookie|x-goog-api-key|api_key|apiKey|client_secret|clientSecret|auth_token|authToken|session_token|sessionToken|csrf_token|csrfToken|bearer_token|bearerToken)(?:\\\"|[\"'])?\s*[:=]\s*(?:\\\"|[\"'])?))"
+    r"(?!true\b|false\b|null\b|none\b|<REDACTED>|<JWT_REDACTED>)"
+    r"[A-Za-z0-9._\-/+%=]{6,}"
 )
-_CONV_ID_RE = re.compile(r"(?i)((?:conversationId|cascade_id)[=:])[0-9a-f-]{8,}")
-_WIN_USER_RE = re.compile(r"(?i)([A-Z]:\\Users\\)([^\\/\s\"']+)")
+_CONV_ID_RE = re.compile(
+    r"(?i)((?:conversationId|conversation_id|cascadeId|cascade_id|sessionId|session_id|deviceId|device_id|machineId|machine_id|clientId|client_id|userId|user_id)(?:\\\"|[\"'])?\s*[:=]\s*(?:\\\"|[\"'])?)[0-9a-f-]{8,}"
+)
+_UUID_RE = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
+_WIN_USER_SPACED_RE = re.compile(
+    r"(?i)((?:\\\\\?\\)?[A-Z]:(?:\\\\|\\|/)+Users(?:\\\\|\\|/)+)"
+    r"([^\\/\r\n\"'<>|*?:]+?)"
+    r"((?:\\\\|\\|/)+(?:AppData|Desktop|Downloads|Documents|OneDrive|Music|Pictures|Videos|Saved Games|Contacts|Favorites|Links|Searches|\.gemini|\.depatch|\.vscode|\.cursor|\.windsurf|\.antigravity|\.ssh|\.config|\.local)\b)"
+)
+_POSIX_USER_SPACED_RE = re.compile(
+    r"((?:/Users/|/var/home/|/home/|/mnt/[a-zA-Z]/Users/))"
+    r"([^/\r\n\"']+?)"
+    r"(/(?:Library|Desktop|Downloads|Documents|Applications|AppData|\.gemini|\.depatch|\.vscode|\.cursor|\.windsurf|\.antigravity|\.ssh|\.config|\.local|\.cache)\b)"
+)
+_FILE_URI_USER_RE = re.compile(r"(?i)(file:///[A-Z](?:%3A|:)/Users/)([^/\s\"'&?#]+)")
+_UNC_USER_RE = re.compile(r"(?i)(\\\\[^\\/\s\"']+\\Users\\)([^\\/\s\"']+)")
+_WIN_USER_RE = re.compile(r"(?i)((?:\\\\\?\\)?[A-Z]:(?:\\\\|\\|/)+Users(?:\\\\|\\|/)+)([^\\/\s\"'<>|*?]+)")
+_WSL_WIN_USER_RE = re.compile(r"(?i)(/mnt/[a-z]/Users/)([^/\s\"']+)")
 _MAC_USER_RE = re.compile(r"(/Users/)([^/\s\"']+)")
-_LINUX_USER_RE = re.compile(r"(/home/)([^/\s\"']+)")
+_LINUX_USER_RE = re.compile(r"((?:/var)?/home/)([^/\s\"']+)")
 
-_ALLOWED_PATH_PLACEHOLDERS = {"user", "name", "username", "example", "public", "default", "<user>"}
+_IPV4_CAND_RE = re.compile(r"(?<![0-9A-Za-z._/-])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![0-9.])")
+_IPV4_VERSION_CTX_RE = re.compile(
+    r"(?i)(?:v|ver|version|build|release|electron|chrome|chromium|node|python|sdk|api|kernel|os)[\s:=v/-]*$"
+)
+_PUBLIC_DNS_IPS = {
+    "0.0.0.0",
+    "1.1.1.1",
+    "1.0.0.1",
+    "8.8.8.8",
+    "8.8.4.4",
+    "9.9.9.9",
+    "149.112.112.112",
+    "77.88.8.8",
+    "77.88.8.1",
+    "208.67.222.222",
+    "208.67.220.220",
+}
+_GOOGLE_IPV4_PREFIXES = tuple(p for p in _engine_mod._GOOGLE_IP_PREFIXES if "." in p)
+_GOOGLE_IPV6_PREFIXES = tuple(p.lower() for p in _engine_mod._GOOGLE_IP_PREFIXES if ":" in p)
+_IPV6_RE = re.compile(
+    r"(?<![0-9A-Za-z:])(?:"
+    r"(?:[0-9a-fA-F]{1,4}:){5,7}[0-9a-fA-F]{1,4}|"
+    r"[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){0,5}::(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){0,5})?"
+    r")(?![0-9A-Za-z:])"
+)
+
+_ALLOWED_PATH_PLACEHOLDERS = {
+    "user",
+    "name",
+    "username",
+    "example",
+    "public",
+    "default",
+    "default user",
+    "all users",
+    "<user>",
+}
 
 _GLOG_LINE_RE = re.compile(
     r"^(?:ERROR:\s*logging before (?:google|flag)\.Init:\s*)?"
     r"([IWEF])(\d{4})\s+(\d{2}:\d{2}:\d{2})(?:\.\d+)?\s+\d+\s+([^\]]+)\]\s*(.*)$"
+)
+_HTTP_ERROR_STATUS_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:http(?:/\d+(?:\.\d+)?)?|http_status|status(?:_?code)?|code|err(?:or)?)(?:[\"']?\s*[:=(]\s*[\"']?|\s+)(?:400|401|403|429|451|500|502|503)\b"
+    r"|\b(?:400\s+bad\s+request|401\s+unauthorized|403\s+forbidden|429\s+too\s+many\s+requests|451\s+unavailable|500\s+internal\s+server|502\s+bad\s+gateway|503\s+service\s+unavailable)\b"
+    r")"
+)
+_HTTP_GEO_STATUS_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:http(?:/\d+(?:\.\d+)?)?|http_status|status(?:_?code)?|code|err(?:or)?)(?:[\"']?\s*[:=(]\s*[\"']?|\s+)(?:403|451)\b"
+    r"|\b(?:403\s+forbidden|451\s+unavailable)\b"
+    r")"
 )
 
 _OEM_PLACEHOLDERS = {
@@ -66,24 +158,68 @@ _OEM_PLACEHOLDERS = {
 
 
 def sanitize_text(text):
-    """Удаляет из текста и логов токены, e-mail, ID переписок и имя пользователя ОС."""
+    """Удаляет из текста и логов токены, e-mail, UUID/ID переписок, внешние/локальные IP и имя пользователя ОС."""
     if not text:
         return ""
     out = str(text)
     out = _JWT_RE.sub("<JWT_REDACTED>", out)
+    out = _STANDALONE_TOKEN_RE.sub("<REDACTED>", out)
     out = _SECRET_KV_RE.sub(r"\1<REDACTED>", out)
     out = _EMAIL_RE.sub("<EMAIL>", out)
+    out = _SSH_USER_HOST_RE.sub(r"\1<USER>@", out)
+    out = _REMOTE_AUTHORITY_HEX_RE.sub(r"\1\2<REDACTED>", out)
     out = _CONV_ID_RE.sub(r"\1<ID>", out)
+    out = _UUID_RE.sub("<UUID>", out)
+
+    def _mask_user_spaced(match):
+        prefix, uname, suffix = match.group(1), match.group(2), match.group(3)
+        if uname.strip().lower() in _ALLOWED_PATH_PLACEHOLDERS:
+            return match.group(0)
+        return f"{prefix}<USER>{suffix}"
 
     def _mask_user(match):
         prefix, uname = match.group(1), match.group(2)
-        if uname.lower() in _ALLOWED_PATH_PLACEHOLDERS:
+        if uname.strip().lower() in _ALLOWED_PATH_PLACEHOLDERS:
             return match.group(0)
         return f"{prefix}<USER>"
 
+    out = _WIN_USER_SPACED_RE.sub(_mask_user_spaced, out)
+    out = _POSIX_USER_SPACED_RE.sub(_mask_user_spaced, out)
+    out = _FILE_URI_USER_RE.sub(_mask_user, out)
+    out = _UNC_USER_RE.sub(_mask_user, out)
     out = _WIN_USER_RE.sub(_mask_user, out)
+    out = _WSL_WIN_USER_RE.sub(_mask_user, out)
     out = _MAC_USER_RE.sub(_mask_user, out)
     out = _LINUX_USER_RE.sub(_mask_user, out)
+
+    def _mask_ipv4(match):
+        octets = match.groups()
+        nums = []
+        for part in octets:
+            if len(part) > 1 and part.startswith("0"):
+                return match.group(0)
+            val = int(part)
+            if val > 255:
+                return match.group(0)
+            nums.append(val)
+        full_ip = match.group(0)
+        if nums[0] == 127 or full_ip in _PUBLIC_DNS_IPS or full_ip.startswith(_GOOGLE_IPV4_PREFIXES):
+            return full_ip
+        ctx_before = out[max(0, match.start() - 24):match.start()]
+        if _IPV4_VERSION_CTX_RE.search(ctx_before):
+            return full_ip
+        return "<IP>"
+
+    out = _IPV4_CAND_RE.sub(_mask_ipv4, out)
+
+    def _mask_ipv6(match):
+        val = match.group(0)
+        low_val = val.lower()
+        if low_val in ("::1", "::") or low_val.startswith(_GOOGLE_IPV6_PREFIXES):
+            return val
+        return "<IPv6>"
+
+    out = _IPV6_RE.sub(_mask_ipv6, out)
     return out
 
 
@@ -122,8 +258,10 @@ def set_monitor_enabled(enabled):
 def _acquire_monitor_lock():
     """Межпроцессная неблокирующая блокировка, чтобы два окна DePatch не дублировали строки логов."""
     lock_path = os.path.join(get_state_dir(), "monitor.lock")
+    f = None
     try:
         f = open(lock_path, "a+b")
+        fix_posix_permissions(lock_path)
         if os.name == "nt":
             import msvcrt
             f.seek(0)
@@ -137,10 +275,11 @@ def _acquire_monitor_lock():
             fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         return f
     except OSError:
-        try:
-            f.close()
-        except Exception:
-            pass
+        if f is not None:
+            try:
+                f.close()
+            except Exception:
+                pass
         return None
 
 
@@ -170,10 +309,20 @@ def append_session_trace(message):
     p = _session_trace_path()
     try:
         if os.path.isfile(p) and os.path.getsize(p) > 256 * 1024:
-            with open(p, "r", encoding="utf-8", errors="replace") as f:
-                tail = f.readlines()[-200:]
-            with open(p, "w", encoding="utf-8", newline="\n") as f:
-                f.writelines(tail)
+            size = os.path.getsize(p)
+            with open(p, "rb") as f:
+                if size > 65536:
+                    f.seek(size - 65536)
+                    raw = f.read()
+                    nl = raw.find(b"\n")
+                    if nl != -1:
+                        raw = raw[nl + 1:]
+                else:
+                    raw = f.read()
+            tail = raw.decode("utf-8", errors="replace").splitlines()[-200:]
+            rotated = "".join(f"{ln}\n" for ln in tail) + line
+            if _atomic_write_small_text(p, rotated):
+                return line.strip()
         with open(p, "a", encoding="utf-8", newline="\n") as f:
             f.write(line)
         fix_posix_permissions(p)
@@ -214,7 +363,7 @@ def clear_diagnostic_logs(remove_reports=False):
     removed_reports = 0
     if remove_reports:
         rdir = get_reports_dir()
-        for fpath in glob.glob(os.path.join(rdir, "depatch_report_*.txt")):
+        for fpath in glob.glob(os.path.join(glob.escape(rdir), "depatch_report_*.txt")):
             try:
                 os.remove(fpath)
                 removed_reports += 1
@@ -271,8 +420,14 @@ def _collect_static_hw_profile():
     if os.name == "nt":
         try:
             ver = sys.getwindowsversion()
-            win_gen = "11" if ver.build >= 22000 else platform.release()
-            os_label = f"Windows {win_gen} (Build {ver.build}, {arch})"
+            is_workstation = getattr(ver, "product_type", 1) == 1
+            if is_workstation and ver.build >= 22000:
+                win_gen = "11"
+            else:
+                win_gen = platform.release()
+            wow_arch = (os.environ.get("PROCESSOR_ARCHITEW6432") or "").strip()
+            arch_disp = f"{arch}, host {wow_arch}" if (wow_arch and wow_arch.lower() != arch.lower()) else arch
+            os_label = f"Windows {win_gen} (Build {ver.build}, {arch_disp})"
         except Exception:
             pass
 
@@ -317,9 +472,12 @@ def _collect_static_hw_profile():
                     ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
                 ]
 
+            k32 = ctypes.windll.kernel32
+            k32.GlobalMemoryStatusEx.argtypes = [ctypes.c_void_p]
+            k32.GlobalMemoryStatusEx.restype = ctypes.c_int
             ms = _MEMSTAT()
             ms.dwLength = ctypes.sizeof(_MEMSTAT)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+            if k32.GlobalMemoryStatusEx(ctypes.byref(ms)):
                 ram_gb = round(ms.ullTotalPhys / (1024 ** 3), 1)
         except Exception:
             pass
@@ -327,17 +485,25 @@ def _collect_static_hw_profile():
         try:
             class _PWRSTAT(ctypes.Structure):
                 _fields_ = [
-                    ("ACLineStatus", ctypes.c_byte),
-                    ("BatteryFlag", ctypes.c_byte),
-                    ("BatteryLifePercent", ctypes.c_byte),
-                    ("SystemStatusFlag", ctypes.c_byte),
+                    ("ACLineStatus", ctypes.c_ubyte),
+                    ("BatteryFlag", ctypes.c_ubyte),
+                    ("BatteryLifePercent", ctypes.c_ubyte),
+                    ("SystemStatusFlag", ctypes.c_ubyte),
                     ("BatteryLifeTime", ctypes.c_ulong),
                     ("BatteryFullLifeTime", ctypes.c_ulong),
                 ]
 
+            k32 = ctypes.windll.kernel32
+            k32.GetSystemPowerStatus.argtypes = [ctypes.c_void_p]
+            k32.GetSystemPowerStatus.restype = ctypes.c_int
             ps = _PWRSTAT()
-            if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(ps)):
-                form_factor = "ПК (стационарный)" if (ps.BatteryFlag & 128) else "Ноутбук / устройство с батареей"
+            if k32.GetSystemPowerStatus(ctypes.byref(ps)):
+                if ps.BatteryFlag == 255:
+                    form_factor = "не определено"
+                elif ps.BatteryFlag & 128:
+                    form_factor = "ПК (стационарный)"
+                else:
+                    form_factor = "Ноутбук / устройство с батареей"
         except Exception:
             pass
 
@@ -348,11 +514,12 @@ def _collect_static_hw_profile():
             (["sysctl", "-n", "hw.model"], "model"),
             (["sysctl", "-n", "machdep.cpu.brand_string"], "cpu"),
             (["sysctl", "-n", "hw.memsize"], "ram"),
+            (["sysctl", "-n", "sysctl.proc_translated"], "rosetta"),
         ):
             try:
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+                r = subprocess.run(cmd, capture_output=True, timeout=3)
                 if r.returncode == 0:
-                    val = r.stdout.strip()
+                    val = _decode_subprocess_out(r.stdout).strip()
                     if key == "model":
                         device_model = _clean_hw_str(val)
                         form_factor = "Ноутбук (MacBook)" if "macbook" in device_model.lower() else "Настольный Mac"
@@ -360,13 +527,17 @@ def _collect_static_hw_profile():
                         cpu_model = _clean_hw_str(val)
                     elif key == "ram" and val.isdigit():
                         ram_gb = round(int(val) / (1024 ** 3), 1)
+                    elif key == "rosetta" and val == "1":
+                        session_env = "Rosetta 2 (x86_64 на Apple Silicon)"
             except Exception:
                 pass
+        if (not cpu_model or cpu_model.lower() == "arm") and ("arm" in arch.lower() or session_env):
+            cpu_model = "Apple Silicon"
 
     else:
         distro = ""
         try:
-            with open("/etc/os-release", "r", encoding="utf-8") as f:
+            with open("/etc/os-release", "r", encoding="utf-8", errors="replace") as f:
                 for ln in f:
                     if ln.startswith("PRETTY_NAME="):
                         distro = ln.split("=", 1)[1].strip().strip('"')
@@ -400,6 +571,10 @@ def _collect_static_hw_profile():
                 device_model = f"{vendor} {prod}"
             else:
                 device_model = prod or vendor
+            if not device_model and os.path.isfile("/sys/firmware/devicetree/base/model"):
+                with open("/sys/firmware/devicetree/base/model", "rb") as f:
+                    dt_model = f.read(256).replace(b"\x00", b"").decode("utf-8", errors="replace")
+                device_model = _clean_hw_str(dt_model)
         except OSError:
             pass
 
@@ -412,11 +587,21 @@ def _collect_static_hw_profile():
             pass
 
         try:
+            hw_fallback = ""
             with open("/proc/cpuinfo", "r", encoding="utf-8", errors="replace") as f:
                 for ln in f:
-                    if ln.lower().startswith("model name") and ":" in ln:
-                        cpu_model = _clean_hw_str(ln.split(":", 1)[1])
-                        break
+                    low_ln = ln.lower()
+                    if low_ln.startswith("model name") and ":" in ln:
+                        cand_cpu = _clean_hw_str(ln.split(":", 1)[1])
+                        if cand_cpu:
+                            cpu_model = cand_cpu
+                            break
+                    elif not hw_fallback and (low_ln.startswith("hardware") or low_ln.startswith("processor")) and ":" in ln:
+                        cand_hw = _clean_hw_str(ln.split(":", 1)[1])
+                        if cand_hw and not cand_hw.isdigit():
+                            hw_fallback = cand_hw
+            if not cpu_model and hw_fallback:
+                cpu_model = hw_fallback
         except OSError:
             pass
 
@@ -431,9 +616,18 @@ def _collect_static_hw_profile():
             pass
 
     try:
-        os_locale = locale.getlocale()[0] or locale.getpreferredencoding(False) or "unknown"
+        os_locale = (
+            locale.getlocale()[0]
+            or os.environ.get("LC_ALL")
+            or os.environ.get("LANG")
+            or locale.getpreferredencoding(False)
+            or "unknown"
+        )
     except Exception:
-        os_locale = "unknown"
+        os_locale = os.environ.get("LANG") or "unknown"
+
+    device_model = sanitize_text(device_model)
+    cpu_model = sanitize_text(cpu_model)
 
     run_mode = "автономный бинарник (PyInstaller)" if getattr(sys, "frozen", False) else f"из исходников (Python {platform.python_version()})"
     threads = os.cpu_count() or 0
@@ -512,9 +706,43 @@ def discover_antigravity_log_sources(roots=None):
         "ide_cloudcode": "",
         "ide_main": "",
         "ide_network": "",
+        "ide_renderer": "",
+        "ide_exthost": "",
+        "ide_ssh": "",
+        "ide_install": "",
+        "ide_cli": "",
         "crashes_dir": crashes_dir if os.path.isdir(crashes_dir) else "",
         "guard_log": os.path.join(get_state_dir(), "guard.log"),
     }
+
+    gemini_root = os.path.dirname(r["gemini"]) if r.get("gemini") else os.path.join(_real_home(), ".gemini")
+    ide_install_cand = os.path.join(gemini_root, "logs", "install.log")
+    if os.path.isfile(ide_install_cand):
+        sources["ide_install"] = ide_install_cand
+
+    if r.get("gemini"):
+        cli_cands = []
+        for base_dir in (r["gemini"], os.path.join(r["gemini"], "cli")):
+            direct_cli = os.path.join(base_dir, "cli.log")
+            if os.path.isfile(direct_cli):
+                cli_cands.append(direct_cli)
+            for rot_cli in glob.glob(os.path.join(glob.escape(base_dir), "log", "cli-*.log")):
+                if os.path.isfile(rot_cli):
+                    cli_cands.append(rot_cli)
+        non_empty_cli = []
+        for p in cli_cands:
+            try:
+                if os.path.getsize(p) > 0:
+                    non_empty_cli.append(p)
+            except OSError:
+                pass
+        pool_cli = non_empty_cli or cli_cands
+        if pool_cli:
+            try:
+                pool_cli.sort(key=lambda p: (os.path.getmtime(p), p))
+                sources["ide_cli"] = pool_cli[-1]
+            except OSError:
+                pass
 
     ag2_main = os.path.join(ag2_logs, "main.log")
     if os.path.isfile(ag2_main):
@@ -533,17 +761,67 @@ def discover_antigravity_log_sources(roots=None):
             ]
             subdirs.sort(key=lambda p: (os.path.basename(p), os.path.getmtime(p)))
             if subdirs:
+                probe_rels = (
+                    "auth.log",
+                    "cloudcode.log",
+                    "main.log",
+                    os.path.join("window1", "renderer.log"),
+                )
                 latest = subdirs[-1]
+                for cand in reversed(subdirs):
+                    has_content = False
+                    for rel in probe_rels:
+                        fp = os.path.join(cand, rel)
+                        try:
+                            if os.path.isfile(fp) and os.path.getsize(fp) > 0:
+                                has_content = True
+                                break
+                        except OSError:
+                            pass
+                    if not has_content:
+                        for w_ren in glob.glob(os.path.join(glob.escape(cand), "window*", "renderer.log")):
+                            try:
+                                if os.path.isfile(w_ren) and os.path.getsize(w_ren) > 0:
+                                    has_content = True
+                                    break
+                            except OSError:
+                                pass
+                    if has_content:
+                        latest = cand
+                        break
+
                 sources["ide_session_dir"] = latest
-                for key, fname in (
+                for key, rel in (
                     ("ide_auth", "auth.log"),
                     ("ide_cloudcode", "cloudcode.log"),
                     ("ide_main", "main.log"),
                     ("ide_network", "network-shared.log"),
                 ):
-                    fpath = os.path.join(latest, fname)
+                    fpath = os.path.join(latest, rel)
                     if os.path.isfile(fpath):
                         sources[key] = fpath
+
+                def _pick_newest_file(pattern):
+                    cands = [p for p in glob.glob(pattern) if os.path.isfile(p)]
+                    if not cands:
+                        return ""
+                    non_empty = []
+                    for p in cands:
+                        try:
+                            if os.path.getsize(p) > 0:
+                                non_empty.append(p)
+                        except OSError:
+                            pass
+                    pool = non_empty or cands
+                    pool.sort(key=lambda p: (os.path.getmtime(p), p))
+                    return pool[-1]
+
+                esc_latest = glob.escape(latest)
+                sources["ide_renderer"] = _pick_newest_file(os.path.join(esc_latest, "window*", "renderer.log"))
+                sources["ide_exthost"] = _pick_newest_file(os.path.join(esc_latest, "window*", "exthost", "exthost.log"))
+                sources["ide_ssh"] = _pick_newest_file(
+                    os.path.join(esc_latest, "window*", "exthost", "google.antigravity-remote-openssh", "Remote - SSH*.log")
+                )
         except OSError:
             pass
 
@@ -585,9 +863,12 @@ def parse_glog_line(raw_line):
     """Разбирает строку Go/glog формата `language_server.log` на (severity, time, src, body)."""
     s = raw_line.strip()
     m = _GLOG_LINE_RE.match(s)
-    if not m:
-        return "", "", "", s
-    return m.group(1), m.group(3), m.group(4).strip(), m.group(5).strip()
+    if m:
+        return m.group(1), m.group(3), m.group(4).strip(), m.group(5).strip()
+    m_br = re.match(r"^(?:\d{4}[-/]\d{2}[-/]\d{2}\s+(\d{2}:\d{2}:\d{2})(?:\.\d+)?\s+)?\[([IWEF])\]\s*(.*)$", s)
+    if m_br:
+        return m_br.group(2), m_br.group(1) or "", "", m_br.group(3).strip()
+    return "", "", "", s
 
 
 def _is_benign_ls_noise(src_file, body):
@@ -600,9 +881,68 @@ def _is_benign_ls_noise(src_file, body):
         return True
     if "you are not logged into antigravity" in low_body:
         return True
+    if "play.googleapis.com/log" in low_body:
+        return True
+    if "falling back to ccpa" in low_body:
+        return True
+    if "failed to refresh marketplace" in low_body or "serving the cached copy" in low_body:
+        return True
+    if "linpluginmigration" in low_body or "skipping empty or temp file" in low_body:
+        return True
+    if "websocket: close 1005" in low_body:
+        return True
+    if any(
+        k in low_body
+        for k in (
+            "v1internal:listexperiments",
+            "cascadenuxes",
+            "getcascadenuxes",
+            "remote:listtriggers",
+            "remote:listtriggeroptions",
+            "remote:listcustomizations",
+            "remote:listconversations",
+            "cache(peopleinfo)",
+            "oauth2/v2/userinfo",
+        )
+    ) and any(
+        t in low_body for t in ("eof", "context deadline exceeded", "context canceled", "tls handshake timeout", "no such host")
+    ):
+        return True
     if any(n in low_src for n in ("llm_monitor.go", "monitor_config_manager", "monitoring.go", "runner.go")):
         return True
     return False
+
+
+def _is_benign_ide_noise(line):
+    """Отсекает безвредный системный шум VS Code / Electron / сторонних расширений в логах IDE."""
+    low = (line or "").lower()
+    return any(
+        k in low
+        for k in (
+            "onecollector",
+            "[vscode.git]:",
+            "is already registered",
+            "already registered",
+            "navigator is now a global",
+            "metadata not appended as it was not recognized",
+            "openssh_for_windows_",
+            "missing 'tunnelapplicationconfig'",
+            "channel has been closed",
+            "antigravity.renderers",
+            "antigravity.rendererstartupperf",
+        )
+    )
+
+
+def _slice_last_ls_session(lines):
+    """Выделяет строки последнего запуска language_server (от последнего `Starting language server process`)."""
+    last_idx = -1
+    for i, ln in enumerate(lines):
+        if "starting language server process" in ln.lower():
+            last_idx = i
+    if last_idx >= 0:
+        return lines[last_idx:]
+    return lines[-400:]
 
 
 def _is_benign_main_noise(line):
@@ -611,6 +951,15 @@ def _is_benign_main_noise(line):
     if any(k in low for k in ("failed to list wsl distros", "wsl:get-state failed", "wsl.exe --list --verbose")):
         return True
     return False
+
+
+def _has_nonzero_exit_code(low_line):
+    """True только для аварийного завершения процесса (исключает штатный `exited with code: 0`)."""
+    if not re.search(r"exit(?:ed|ing)\s+with\s+code", low_line):
+        return False
+    if re.search(r"exit(?:ed|ing)\s+with\s+code:?\s*0\b", low_line):
+        return False
+    return True
 
 
 def _classify_auth_status_line(low_line):
@@ -654,24 +1003,23 @@ def _list_running_antigravity_processes():
             r = subprocess.run(
                 ["tasklist", "/FO", "CSV", "/NH"],
                 capture_output=True,
-                text=True,
-                errors="replace",
                 timeout=6,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
             )
-            if r.returncode == 0:
-                for line in (r.stdout or "").splitlines():
-                    parts = [p.strip().strip('"') for p in line.split(",")]
-                    if parts and parts[0]:
-                        name = parts[0]
+            out = _decode_subprocess_out(r.stdout)
+            if r.returncode == 0 and out:
+                for row in csv.reader(io.StringIO(out)):
+                    if len(row) >= 2 and row[1].strip().isdigit() and row[0].strip():
+                        name = row[0].strip()
                         low = name.lower()
                         if any(k in low for k in keywords):
                             counts[name] = counts.get(name, 0) + 1
         else:
-            r = subprocess.run(["ps", "-eo", "comm="], capture_output=True, text=True, errors="replace", timeout=5)
-            if r.returncode == 0:
-                for line in (r.stdout or "").splitlines():
-                    name = line.strip()
+            r = subprocess.run(["ps", "-eo", "comm="], capture_output=True, timeout=5)
+            out = _decode_subprocess_out(r.stdout)
+            if r.returncode == 0 and out:
+                for line in out.splitlines():
+                    name = os.path.basename(line.strip())
                     low = name.lower()
                     if name and any(k in low for k in keywords):
                         counts[name] = counts.get(name, 0) + 1
@@ -797,7 +1145,7 @@ def _parse_ag2_stages(session_lines, ls_lines):
             elif by_id["ag2_updater"]["status"] == "pending":
                 by_id["ag2_updater"].update(status="ok", time=ts, detail="активен")
 
-        if "[error]" in low or "fatal" in low or "panic:" in low or "exited with code" in low:
+        if "[error]" in low or "fatal" in low or "panic:" in low or _has_nonzero_exit_code(low):
             cleaned = ln.strip()
             if cleaned and not cleaned.endswith("[error]") and not _is_benign_main_noise(cleaned):
                 errors.append(f"[AG2 main.log] {cleaned[:260]}")
@@ -859,7 +1207,7 @@ def _parse_ag2_stages(session_lines, ls_lines):
             if f"v1internal:{ep.lower()}" in low:
                 if ep not in cc_endpoints:
                     cc_endpoints.append(ep)
-                if by_id["ag2_cloudcode"]["status"] != "error":
+                if sev not in ("E", "F") and "failed" not in low and "error" not in low:
                     by_id["ag2_cloudcode"].update(status="ok", time=ts, detail=", ".join(cc_endpoints))
                 ls_key_lines.append(f"[{ts or '--'}] CloudCode {ep}")
         if "state refresh took" in low:
@@ -876,18 +1224,23 @@ def _parse_ag2_stages(session_lines, ls_lines):
             ls_key_lines.append(f"[{ts or '--'}] {body[:200]}")
         elif "v1internal:streamgeneratecontent" in low or "send_user_cascade_message" in low:
             by_id["ag2_chat_ready"].update(status="ok", time=ts, detail="чат активен (стрим ответов модели работает)")
+            if by_id["ag2_cloudcode"]["status"] != "ok":
+                by_id["ag2_cloudcode"].update(status="ok", time=ts, detail=", ".join(cc_endpoints) or "streamGenerateContent")
             if not ls_key_lines or "streamGenerateContent" not in ls_key_lines[-1]:
                 ls_key_lines.append(f"[{ts or '--'}] Чат активен: streamGenerateContent")
 
         # Общие ошибки уровня E / F или HTTP 4xx/5xx/сетевые ошибки
         is_glog_err = sev in ("E", "F")
-        is_http_err = bool(re.search(r"\b(?:http|status|code)\s*[:=]?\s*(?:400|401|403|429|500|502|503)\b", low))
+        is_http_err = bool(_HTTP_ERROR_STATUS_RE.search(low))
         is_warn_err = sev == "W" and any(k in low for k in ("fail", "error", "denied", "ineligible", "unauth", "timeout", "refused", "invalid"))
         if is_glog_err or is_http_err or is_warn_err:
             tag = f"[AG2 language_server.log] [{sev or 'ERR'}] {body[:260]}"
             if tag not in errors:
                 errors.append(tag)
-            if any(k in low for k in ("cloudcode", "loadcodeassist", "onboarduser", "fetchavailablemodels", "streamgeneratecontent")):
+            is_core_cc = any(k in low for k in ("loadcodeassist", "onboarduser", "fetchavailablemodels", "streamgeneratecontent")) or (
+                "cloudcode-pa.googleapis.com" in low and bool(re.search(r"\b(?:401|403|429)\b", low))
+            )
+            if is_core_cc:
                 by_id["ag2_cloudcode"].update(status="error", time=ts, detail=body[:140])
 
     if by_id["ag2_auth_result"]["status"] == "ok":
@@ -902,16 +1255,28 @@ def _parse_ag2_stages(session_lines, ls_lines):
     return stages, errors, ls_key_lines[-25:]
 
 
-def _parse_ide_stages(auth_lines, cloudcode_lines, main_lines, net_lines):
-    """Разбирает этапы входа и CloudCode API в Antigravity IDE."""
+def _parse_ide_stages(
+    auth_lines,
+    cloudcode_lines,
+    main_lines,
+    net_lines,
+    renderer_lines=None,
+    exthost_lines=None,
+    ssh_lines=None,
+    install_lines=None,
+    cli_lines=None,
+):
+    """Разбирает этапы входа, CloudCode API, фоновых обновлений и SSH Remote в Antigravity IDE."""
     stages = [
         {"id": "ide_onboarding", "label": "Сервер входа (BrowserOnboarding)", "status": "pending", "time": "", "detail": ""},
-        {"id": "ide_auth_validate", "label": "Проверка OAuth / валидация входа", "status": "pending", "time": "", "detail": ""},
-        {"id": "ide_auth_signed_in", "label": "Успешная авторизация (signedIn)", "status": "pending", "time": "", "detail": ""},
-        {"id": "ide_cloudcode", "label": "Запросы CloudCode API (модели / онбординг)", "status": "pending", "time": "", "detail": ""},
+        {"id": "ide_auth_validate", "label": "Проверка OAuth-токена оболочки IDE", "status": "pending", "time": "", "detail": ""},
+        {"id": "ide_auth_signed_in", "label": "OAuth-токен оболочки IDE (хост)", "status": "pending", "time": "", "detail": ""},
+        {"id": "ide_cloudcode", "label": "Запросы CloudCode API оболочки IDE", "status": "pending", "time": "", "detail": ""},
     ]
     by_id = {s["id"]: s for s in stages}
     errors = []
+    staged_update_ts = ""
+    staged_update_state = ""
 
     for raw in main_lines[-120:]:
         ln = sanitize_text(raw).strip()
@@ -919,8 +1284,23 @@ def _parse_ide_stages(auth_lines, cloudcode_lines, main_lines, net_lines):
         ts = _extract_timestamp(ln)
         if "browser onboarding server started" in low:
             by_id["ide_onboarding"].update(status="ok", time=ts, detail="локальный сервер входа запущен")
+        elif "update#setstate ready" in low:
+            staged_update_ts = ts
+            staged_update_state = "обновление скачано в _/ и применится при перезапуске IDE"
+        elif "update#setstate updating" in low and not staged_update_state:
+            staged_update_ts = ts
+            staged_update_state = "идёт фоновая установка обновления IDE"
         if "[error]" in low:
             errors.append(f"[IDE main.log] {ln[:260]}")
+
+    if staged_update_state:
+        stages.append({
+            "id": "ide_updater",
+            "label": "Фоновое обновление Antigravity IDE",
+            "status": "warn",
+            "time": staged_update_ts,
+            "detail": staged_update_state,
+        })
 
     for raw in auth_lines[-150:]:
         ln = sanitize_text(raw).strip()
@@ -948,20 +1328,206 @@ def _parse_ide_stages(auth_lines, cloudcode_lines, main_lines, net_lines):
         ln = sanitize_text(raw).strip()
         low = ln.lower()
         ts = _extract_timestamp(ln)
-        for ep in ("loadCodeAssist", "onboardUser", "fetchAvailableModels"):
-            if ep.lower() in low and ep not in cc_ok_calls:
-                cc_ok_calls.append(ep)
-        if any(k in low for k in ("[error]", "400", "401", "403", "500", "failed", "user location", "not supported", "not eligible", "ineligible", "3501", "valid license", "no such host")):
+        is_cc_err = bool(_HTTP_ERROR_STATUS_RE.search(low)) or any(
+            k in low
+            for k in ("[error]", "failed", "user location", "not supported", "not eligible", "ineligible", "3501", "valid license", "no such host")
+        )
+        if is_cc_err:
+            if "cascadenuxes" in low and any(t in low for t in ("eof", "disconnected", "timeout", "deadline")):
+                continue
             errors.append(f"[IDE cloudcode.log] {ln[:260]}")
-            by_id["ide_cloudcode"].update(status="error", time=ts, detail=ln[-120:])
-        elif cc_ok_calls and by_id["ide_cloudcode"]["status"] != "error":
-            by_id["ide_cloudcode"].update(status="ok", time=ts, detail=", ".join(cc_ok_calls))
+            if "cascadenuxes" not in low:
+                by_id["ide_cloudcode"].update(status="error", time=ts, detail=ln[-120:])
+        else:
+            for ep in ("loadCodeAssist", "onboardUser", "fetchAvailableModels"):
+                if ep.lower() in low and ep not in cc_ok_calls:
+                    cc_ok_calls.append(ep)
+            if cc_ok_calls:
+                by_id["ide_cloudcode"].update(status="ok", time=ts, detail=", ".join(cc_ok_calls))
 
     for raw in net_lines[-80:]:
         ln = sanitize_text(raw).strip()
         low = ln.lower()
         if "[error]" in low and "googleapis.com" in low:
             errors.append(f"[IDE network.log] {ln[:260]}")
+
+    ssh_remote_ts = ""
+    ssh_remote_detected = False
+    ssh_remote_patched = False
+    ssh_relay_ready = False
+    ssh_relay_ts = ""
+    ssh_disconnected_ts = ""
+    hub_ok_ts = ""
+    hub_ok_detail = ""
+    hub_err_ts = ""
+    hub_err_detail = ""
+    stream_lines = (
+        list(exthost_lines or [])[-150:]
+        + list(ssh_lines or [])[-300:]
+        + list(install_lines or [])[-150:]
+        + list(cli_lines or [])[-200:]
+        + list(renderer_lines or [])[-400:]
+    )
+    for raw in stream_lines:
+        ln = sanitize_text(raw).strip()
+        if not ln:
+            continue
+        low = ln.lower()
+        if (
+            "resolveauthority(ssh-remote" in low
+            or ".antigravity-ide-server/" in low
+            or ".antigravity-server/" in low
+            or "launching ssh server with command:" in low
+        ):
+            ssh_remote_detected = True
+            ts = _extract_timestamp(ln)
+            if ts:
+                ssh_remote_ts = ts
+        if "ssh server closed unexpectedly" in low or "resolveauthority(ssh-remote) returned an error" in low:
+            ssh_remote_detected = True
+            ssh_disconnected_ts = _extract_timestamp(ln) or ssh_disconnected_ts or "--"
+        elif "returned 'websocket(" in low or "returned websocket(" in low or "[depatch] ssh api tunnel active" in low or "[depatch] remote server" in low:
+            ssh_disconnected_ts = ""
+        if "[depatch] remote server patched" in low or "[depatch] remote server already patched" in low:
+            ssh_remote_detected = True
+            ssh_remote_patched = True
+            ts = _extract_timestamp(ln)
+            if ts:
+                ssh_remote_ts = ts
+        if "[depatch] ssh api relay ready" in low or "[depatch] ssh api tunnel active" in low:
+            ssh_remote_detected = True
+            ssh_relay_ready = True
+            ts = _extract_timestamp(ln)
+            if ts:
+                ssh_relay_ts = ts
+        if "[depatch_hub_stage]" in low:
+            idx_st = low.find("[depatch_hub_stage]")
+            st_body = ln[idx_st + len("[depatch_hub_stage]"):].strip()
+            low_st = st_body.lower()
+            ts_st = _extract_timestamp(ln)
+            if "ssh api tunnel active" in low_st:
+                ssh_remote_detected = True
+                ssh_relay_ready = True
+                ssh_disconnected_ts = ""
+                ssh_relay_ts = ts_st or ssh_relay_ts
+            elif "v1internal:streamgeneratecontent" in low_st:
+                hub_ok_ts = ts_st or hub_ok_ts
+                hub_ok_detail = "чат агента IDE активен (ответ модели работает)"
+                hub_err_detail = ""
+            elif "send_user_cascade_message" in low_st:
+                hub_ok_ts = ts_st or hub_ok_ts
+                if not hub_ok_detail:
+                    hub_ok_detail = "чат агента IDE запущен"
+            elif "v1internal:fetchavailablemodels" in low_st or "get_auth_status valid=true" in low_st:
+                hub_ok_ts = ts_st or hub_ok_ts
+                if "ответ модели" not in hub_ok_detail:
+                    hub_ok_detail = "сервер агента agy --hub авторизован (модели получены)"
+            elif ("initialized server successfully" in low_st or "auth succeeded" in low_st or "v1internal:loadcodeassist" in low_st) and not hub_ok_detail:
+                hub_ok_ts = ts_st or hub_ok_ts
+                hub_ok_detail = "сервер агента agy --hub готов"
+            continue
+        if "[hub stderr]" in low:
+            idx_hub = low.find("[hub stderr]")
+            hub_body = ln[idx_hub + len("[hub stderr]"):].strip()
+            sev_h, _ts_h, src_h, body_h = parse_glog_line(hub_body)
+            if _is_benign_ls_noise(src_h, body_h):
+                continue
+            low_h = body_h.lower()
+            if sev_h in ("E", "F") or bool(_HTTP_ERROR_STATUS_RE.search(low_h)) or any(
+                k in low_h
+                for k in (
+                    "failed to generate content",
+                    "agent execution terminated",
+                    "permission_denied",
+                    "failed_precondition",
+                    "unauthenticated",
+                    "user location",
+                    "unsupported_location",
+                    "not_eligible",
+                    "ineligible",
+                    "rpc error:",
+                    "failed",
+                )
+            ):
+                tag = f"[IDE agy --hub] {body_h[:260]}"
+                if tag not in errors:
+                    errors.append(tag)
+                hub_err_ts = _extract_timestamp(ln)
+                hub_err_detail = body_h[:140]
+        elif (
+            "[error]" in low
+            and not _is_benign_ide_noise(ln)
+            and "not implemented" not in low
+            and any(
+                k in low
+                for k in (
+                    "agent execution terminated",
+                    "failed to generate content",
+                    "permission_denied",
+                    "user location is not supported",
+                    "not_eligible",
+                    "ineligible",
+                )
+            )
+        ):
+            tag = f"[IDE renderer.log] {ln[:260]}"
+            if tag not in errors:
+                errors.append(tag)
+            hub_err_ts = _extract_timestamp(ln)
+            hub_err_detail = ln[-140:]
+        else:
+            sev_c, ts_c, src_c, body_c = parse_glog_line(ln)
+            if sev_c and not _is_benign_ls_noise(src_c, body_c):
+                low_c = body_c.lower()
+                if "v1internal:streamgeneratecontent" in low_c:
+                    hub_ok_ts = ts_c or hub_ok_ts
+                    hub_ok_detail = "чат агента IDE активен (ответ модели работает)"
+                    hub_err_detail = ""
+                elif sev_c in ("E", "F") or bool(_HTTP_GEO_STATUS_RE.search(low_c)) or any(
+                    k in low_c
+                    for k in ("failed to generate content", "agent execution terminated", "user location", "permission_denied")
+                ):
+                    tag = f"[IDE cli.log] {body_c[:260]}"
+                    if tag not in errors:
+                        errors.append(tag)
+                    hub_err_ts = ts_c or hub_err_ts
+                    hub_err_detail = body_c[:140]
+    if ssh_remote_detected:
+        if ssh_disconnected_ts:
+            ssh_status = "warn"
+            ssh_detail = "соединение с SSH-сервером прервано (переподключите окно IDE)"
+        elif ssh_relay_ready:
+            ssh_status = "ok"
+            ssh_detail = "автоматический патч и SSH VPN-туннель DePatch активны (запросы моделей идут через VPN вашего ПК)"
+        elif ssh_remote_patched:
+            ssh_status = "ok"
+            ssh_detail = "автоматический патч DePatch на удалённом SSH-сервере активен (перезапустите IDE для активации SSH VPN-туннеля)"
+        else:
+            ssh_status = "warn"
+            ssh_detail = "панель агента работает через серверный бинарь ~/.gemini/bin/agy на удалённом хосте (переподключите IDE после патча DePatch)"
+        stages.append({
+            "id": "ide_ssh_remote",
+            "label": "Удалённая сессия SSH Remote (~/.antigravity-ide-server)",
+            "status": ssh_status,
+            "time": ssh_disconnected_ts if ssh_disconnected_ts else (ssh_relay_ts or ssh_remote_ts),
+            "detail": ssh_detail,
+        })
+    if hub_err_detail:
+        stages.append({
+            "id": "ide_agent_hub",
+            "label": "Панель агента IDE (agy --hub)",
+            "status": "error",
+            "time": hub_err_ts,
+            "detail": hub_err_detail,
+        })
+    elif hub_ok_detail:
+        stages.append({
+            "id": "ide_agent_hub",
+            "label": "Панель агента IDE (agy --hub)",
+            "status": "ok",
+            "time": hub_ok_ts,
+            "detail": hub_ok_detail,
+        })
 
     return stages, errors
 
@@ -1022,7 +1588,14 @@ def classify_problems(targets, network_res, ag2_stages, ide_stages, recent_error
             })
 
     if network_res and not network_res.get("ok"):
-        if network_res.get("loopback_hijack"):
+        if network_res.get("geo_blocked"):
+            problems.append({
+                "code": "LOCAL_IP_GEO_BLOCKED",
+                "severity": "error",
+                "title": "Google AI API блокирует текущий IP по региону (User location is not supported)",
+                "hint": "TCP:443 доступен, но исходящий IP находится в неподдерживаемом регионе. Включите VPN или добавьте *.googleapis.com в маршрутизацию VPN.",
+            })
+        elif network_res.get("loopback_hijack"):
             problems.append({
                 "code": "LOOPBACK_PROXY_CONFLICT",
                 "severity": "error",
@@ -1078,6 +1651,31 @@ def classify_problems(targets, network_res, ag2_stages, ide_stages, recent_error
                 "hint": st.get("detail") or "Проверьте фрагмент логов в отчёте.",
             })
 
+    if any(st.get("id") == "ide_ssh_remote" and st.get("status") == "warn" for st in (ide_stages or [])):
+        problems.append({
+            "code": "IDE_SSH_REMOTE_SESSION",
+            "severity": "warn",
+            "title": "В Antigravity IDE открыта непатченная удалённая сессия SSH Remote",
+            "hint": "Примените патч Antigravity IDE в DePatch и переподключите SSH-окно (или перезапустите IDE) — DePatch автоматически пропатчит удалённый сервер при следующем SSH-подключении.",
+        })
+
+    ssh_stage_obj = next((st for st in (ide_stages or []) if st.get("id") == "ide_ssh_remote"), None)
+    if ssh_stage_obj and any(
+        st.get("id") == "ide_agent_hub" and st.get("status") == "error" for st in (ide_stages or [])
+    ):
+        tunnel_on = "vpn-туннель" in (ssh_stage_obj.get("detail") or "").lower()
+        ssh_api_hint = (
+            "Запросы агента маршрутизируются через SSH VPN-туннель вашего ПК, но сервер вернул ошибку. Проверьте, что VPN на вашем ПК включён и маршрутизирует *.googleapis.com, либо нажмите Retry в чате."
+            if tunnel_on
+            else "Перезапустите Antigravity IDE (или переподключите SSH-окно) после патча DePatch, чтобы активировать встроенный SSH VPN-туннель через ваш ПК."
+        )
+        problems.append({
+            "code": "SSH_REMOTE_AGENT_API_ERROR",
+            "severity": "error",
+            "title": "Сбой выполнения агента на удалённом SSH-сервере (agy --hub)",
+            "hint": ssh_api_hint,
+        })
+
     if recent_crashes > 0:
         problems.append({
             "code": "RECENT_CRASHES",
@@ -1113,9 +1711,10 @@ def analyze_antigravity_launch(roots=None, targets=None, check_network=True):
         ag2_raw = _read_tail_lines(sources["ag2_main"], max_lines=500) if sources["ag2_main"] else []
         ag2_update_history = _extract_ag2_update_history(ag2_raw) if ag2_raw else []
         ag2_session = _slice_last_ag2_session(ag2_raw) if ag2_raw else []
-        ag2_ls_raw = _read_tail_lines(sources["ag2_ls"], max_lines=400) if sources["ag2_ls"] else []
+        ag2_ls_raw = _read_tail_lines(sources["ag2_ls"], max_lines=600) if sources["ag2_ls"] else []
+        ag2_ls_session = _slice_last_ls_session(ag2_ls_raw) if ag2_ls_raw else []
         ag2_stages, ag2_errors, ag2_ls_events = (
-            _parse_ag2_stages(ag2_session, ag2_ls_raw) if (ag2_session or ag2_ls_raw) else ([], [], [])
+            _parse_ag2_stages(ag2_session, ag2_ls_session) if (ag2_session or ag2_ls_session) else ([], [], [])
         )
 
         ide_target = next((t for t in targets if t.get("id") == "ide"), None)
@@ -1124,8 +1723,75 @@ def analyze_antigravity_launch(roots=None, targets=None, check_network=True):
         ide_cc = _read_tail_lines(sources["ide_cloudcode"], max_lines=150) if (ide_installed and sources["ide_cloudcode"]) else []
         ide_main = _read_tail_lines(sources["ide_main"], max_lines=120) if (ide_installed and sources["ide_main"]) else []
         ide_net = _read_tail_lines(sources["ide_network"], max_lines=80) if (ide_installed and sources["ide_network"]) else []
-        has_ide_logs = bool(ide_auth or ide_cc or ide_main)
-        ide_stages, ide_errors = _parse_ide_stages(ide_auth, ide_cc, ide_main, ide_net) if has_ide_logs else ([], [])
+        ide_renderer = _read_tail_lines(sources["ide_renderer"], max_lines=400) if (ide_installed and sources.get("ide_renderer")) else []
+        ide_exthost = _read_tail_lines(sources["ide_exthost"], max_lines=150) if (ide_installed and sources.get("ide_exthost")) else []
+        ide_ssh = _read_tail_lines(sources["ide_ssh"], max_lines=300) if (ide_installed and sources.get("ide_ssh")) else []
+        ide_install = []
+        if ide_installed and sources.get("ide_install"):
+            try:
+                if (time.time() - os.path.getmtime(sources["ide_install"])) <= 86400:
+                    ide_install = _read_tail_lines(sources["ide_install"], max_lines=150)
+            except OSError:
+                pass
+        ide_cli = []
+        if ide_installed and sources.get("ide_cli"):
+            try:
+                if (time.time() - os.path.getmtime(sources["ide_cli"])) <= 86400:
+                    ide_cli = _read_tail_lines(sources["ide_cli"], max_lines=200)
+            except OSError:
+                pass
+        has_ide_logs = bool(ide_auth or ide_cc or ide_main or ide_renderer or ide_exthost or ide_ssh or ide_install or ide_cli)
+        ide_stages, ide_errors = (
+            _parse_ide_stages(
+                ide_auth,
+                ide_cc,
+                ide_main,
+                ide_net,
+                renderer_lines=ide_renderer,
+                exthost_lines=ide_exthost,
+                ssh_lines=ide_ssh,
+                install_lines=ide_install,
+                cli_lines=ide_cli,
+            )
+            if has_ide_logs
+            else ([], [])
+        )
+        ide_agent_tail = []
+        for raw_ln in (ide_renderer[-200:] + ide_ssh[-120:] + ide_install[-80:]):
+            s_ln = sanitize_text(raw_ln).strip()
+            low_ln = s_ln.lower()
+            if not s_ln or _is_benign_ide_noise(s_ln) or "debug1:" in low_ln or "extensionenabledapiproposals" in low_ln:
+                continue
+            if any(
+                k in low_ln
+                for k in (
+                    "[depatch]",
+                    "[depatch_hub_stage]",
+                    "[hub stderr]",
+                    "[launch]",
+                    "[launch error]",
+                    "[jetski]",
+                    "connecterror",
+                    "failed to fetch",
+                    "failed to generate content",
+                    "agent execution terminated",
+                    "permission_denied",
+                    "user location",
+                    "remote port:",
+                )
+            ):
+                ide_agent_tail.append(s_ln[:240])
+        ide_agent_tail = ide_agent_tail[-14:]
+        # Если на Windows старый лог закрытой сессии содержал `update#setState ready`,
+        # но каталог `_/` уже применён и удалён — не показываем устаревший WARN.
+        if (
+            os.name == "nt"
+            and ide_target is not None
+            and isinstance(ide_target.get("extra"), dict)
+            and "staged_main_js" in ide_target["extra"]
+            and not ide_target["extra"]["staged_main_js"]
+        ):
+            ide_stages = [s for s in ide_stages if s.get("id") != "ide_updater"]
 
         recent_errors = (ag2_errors + ide_errors)[-40:]
         recent_crashes = _count_recent_crashes(sources["crashes_dir"])
@@ -1185,6 +1851,7 @@ def analyze_antigravity_launch(roots=None, targets=None, check_network=True):
         "ag2_session_tail": [sanitize_text(ln) for ln in ag2_session[-20:]],
         "ide_auth_tail": [sanitize_text(ln) for ln in ide_auth[-15:]],
         "ide_cloudcode_tail": [sanitize_text(ln) for ln in ide_cc[-15:]],
+        "ide_agent_tail": ide_agent_tail,
         "session_trace": session_trace,
         "recent_errors": recent_errors,
         "recent_crashes": recent_crashes,
@@ -1346,6 +2013,12 @@ def build_diagnostic_report(analysis=None, trigger_reason="", extra_notes=None):
             lines.append(f"  [cloudcode] {ln}")
         lines.append("")
 
+    if analysis.get("ide_agent_tail"):
+        lines.append("--- 9b. ХВОСТ ЛОГОВ АГЕНТА IDE (renderer / SSH / hub) ---")
+        for ln in (analysis.get("ide_agent_tail") or [])[-12:]:
+            lines.append(f"  {ln}")
+        lines.append("")
+
     # 10. Журнал DePatch
     lines.append("--- 10. ЖУРНАЛ DEPATCH (~/.depatch/guard.log) ---")
     for ln in (analysis.get("guard_logs") or [])[-20:]:
@@ -1363,61 +2036,68 @@ def build_diagnostic_report(analysis=None, trigger_reason="", extra_notes=None):
 
 
 def _copy_windows_clipboard(text):
-    """Копирует Unicode-текст в буфер обмена Windows через Win32 API (CF_UNICODETEXT)."""
+    """Копирует Unicode-текст в буфер обмена Windows через Win32 API (CF_UNICODETEXT, 64-bit safe)."""
     CF_UNICODETEXT = 13
     GMEM_MOVEABLE = 0x0002
 
     user32 = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32
 
+    # Важно: Win32 BOOL — это 32-битный INT (c_int), а все HANDLE / HGLOBAL / LPVOID — 64-битные указатели (c_void_p)!
     user32.OpenClipboard.argtypes = [ctypes.c_void_p]
-    user32.OpenClipboard.restype = ctypes.c_bool
+    user32.OpenClipboard.restype = ctypes.c_int
     user32.EmptyClipboard.argtypes = []
-    user32.EmptyClipboard.restype = ctypes.c_bool
+    user32.EmptyClipboard.restype = ctypes.c_int
     user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
     user32.SetClipboardData.restype = ctypes.c_void_p
     user32.CloseClipboard.argtypes = []
-    user32.CloseClipboard.restype = ctypes.c_bool
+    user32.CloseClipboard.restype = ctypes.c_int
 
     kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
     kernel32.GlobalAlloc.restype = ctypes.c_void_p
     kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
     kernel32.GlobalLock.restype = ctypes.c_void_p
     kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
-    kernel32.GlobalUnlock.restype = ctypes.c_bool
+    kernel32.GlobalUnlock.restype = ctypes.c_int
     kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
     kernel32.GlobalFree.restype = ctypes.c_void_p
 
-    data = (text + "\x00").encode("utf-16-le")
+    data = (str(text) + "\x00").encode("utf-16-le", errors="replace")
     hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
     if not hmem:
         return False
 
-    ptr = kernel32.GlobalLock(hmem)
-    if not ptr:
-        kernel32.GlobalFree(hmem)
-        return False
-    ctypes.memmove(ptr, data, len(data))
-    kernel32.GlobalUnlock(hmem)
-
-    opened = False
-    for _ in range(5):
-        if user32.OpenClipboard(None):
-            opened = True
-            break
-        time.sleep(0.03)
-    if not opened:
-        kernel32.GlobalFree(hmem)
-        return False
-
+    ownership_transferred = False
     try:
-        user32.EmptyClipboard()
-        if not user32.SetClipboardData(CF_UNICODETEXT, hmem):
-            kernel32.GlobalFree(hmem)
+        ptr = kernel32.GlobalLock(hmem)
+        if not ptr:
             return False
-        return True
+        try:
+            ctypes.memmove(ptr, data, len(data))
+        finally:
+            kernel32.GlobalUnlock(hmem)
+
+        opened = False
+        for _ in range(5):
+            if user32.OpenClipboard(None):
+                opened = True
+                break
+            time.sleep(0.03)
+        if not opened:
+            return False
+
+        try:
+            if not user32.EmptyClipboard():
+                return False
+            if not user32.SetClipboardData(CF_UNICODETEXT, hmem):
+                return False
+            ownership_transferred = True
+            return True
+        finally:
+            user32.CloseClipboard()
     finally:
-        user32.CloseClipboard()
+        if not ownership_transferred and hmem:
+            kernel32.GlobalFree(hmem)
 
 
 def copy_to_clipboard(text, tk_root=None):
@@ -1461,7 +2141,7 @@ def copy_to_clipboard(text, tk_root=None):
 
 def _rotate_old_reports(reports_dir, keep=15):
     try:
-        files = sorted(glob.glob(os.path.join(reports_dir, "depatch_report_*.txt")))
+        files = sorted(glob.glob(os.path.join(glob.escape(reports_dir), "depatch_report_*.txt")))
         for old in files[:-keep]:
             try:
                 os.remove(old)
@@ -1530,7 +2210,86 @@ def classify_live_log_line(source_name, raw_line):
     ln = body if sev else cleaned
     if _is_benign_main_noise(ln):
         return None
+    if source_name.startswith("IDE") and _is_benign_ide_noise(ln):
+        return None
     low = ln.lower()
+
+    # Не дублируем промежуточный переход `success` (через 0 мс идёт `signedIn`)
+    if "auth state changed to: success" in low:
+        return None
+
+    # 0.25 Высокосигнальные события DePatch / SSH Remote / локального агента IDE
+    if "[depatch_hub_stage]" in low:
+        idx_st = low.find("[depatch_hub_stage]")
+        st_raw = ln[idx_st + len("[depatch_hub_stage]"):].strip()
+        low_st = st_raw.lower()
+        if "ssh api tunnel active" in low_st:
+            return {"kind": "stage", "source": source_name, "title": "SSH VPN-туннель активирован для удалённого agy --hub", "line": st_raw[:240]}
+        if "remote host has direct google api access" in low_st:
+            return {"kind": "stage", "source": source_name, "title": "Удалённый сервер имеет прямой доступ к Google API", "line": st_raw[:240]}
+        if "v1internal:streamgeneratecontent" in low_st:
+            return {"kind": "stage", "source": source_name, "title": "Чат IDE активен (ответ модели)", "line": st_raw[:240]}
+        if "send_user_cascade_message" in low_st:
+            return {"kind": "stage", "source": source_name, "title": "Отправка сообщения в чат IDE", "line": st_raw[:240]}
+        if "v1internal:loadcodeassist" in low_st:
+            return {"kind": "stage", "source": source_name, "title": "CloudCode API агента IDE: loadCodeAssist", "line": st_raw[:240]}
+        if "v1internal:fetchavailablemodels" in low_st:
+            return {"kind": "stage", "source": source_name, "title": "CloudCode API агента IDE: список моделей получен", "line": st_raw[:240]}
+        if "v1internal:onboarduser" in low_st:
+            return {"kind": "stage", "source": source_name, "title": "CloudCode API агента IDE: onboardUser", "line": st_raw[:240]}
+        if "get_auth_status valid=true" in low_st:
+            return {"kind": "stage", "source": source_name, "title": "Доступ агента IDE подтверждён (valid=true)", "line": st_raw[:240]}
+        if "auth succeeded" in low_st:
+            return {"kind": "stage", "source": source_name, "title": "Авторизация агента IDE подтверждена (Auth succeeded)", "line": st_raw[:240]}
+        if "initialized server successfully" in low_st:
+            return {"kind": "stage", "source": source_name, "title": "Сервер агента IDE (agy --hub) готов", "line": st_raw[:240]}
+        return {"kind": "stage", "source": source_name, "title": "Событие агента IDE (agy --hub)", "line": st_raw[:240]}
+    if "ssh server closed unexpectedly" in low or "resolveauthority(ssh-remote) returned an error" in low:
+        return {"kind": "error", "source": source_name, "title": "Обрыв соединения SSH Remote в IDE", "line": ln[:240]}
+    if "[depatch] ssh api relay ready" in low:
+        return {"kind": "stage", "source": source_name, "title": "Поднят локальный SSH VPN-релей для удалённого агента IDE", "line": ln[:240]}
+    if "[depatch] remote server patched" in low:
+        return {"kind": "stage", "source": source_name, "title": "Удалённый сервер SSH автоматически пропатчен DePatch", "line": ln[:240]}
+    if "[depatch] remote server already patched" in low:
+        return {"kind": "stage", "source": source_name, "title": "Удалённый сервер SSH: патч DePatch активен", "line": ln[:240]}
+    if "[depatch] patched agy binary" in low:
+        return {"kind": "stage", "source": source_name, "title": "Бинарь agy (--hub) автоматически пропатчен перед запуском", "line": ln[:240]}
+    if "skipping update check (depatch)" in low:
+        return {"kind": "stage", "source": source_name, "title": "Проверка обновлений agy пропущена (защита DePatch)", "line": ln[:240]}
+    if "activating remote resolvers ssh-remote" in low or "launching ssh server with command:" in low:
+        return {"kind": "update", "source": source_name, "title": "Открыта сессия SSH Remote (агент работает на удалённом сервере)", "line": ln[:240]}
+    if "[launch] spawning" in low and ("agy" in low or "antigravity" in low):
+        return {"kind": "stage", "source": source_name, "title": "Запуск сервера панели агента (agy --hub)", "line": ln[:240]}
+
+    # Для сырых потоков расширений и SSH-сессии пропускаем только релевантные события Antigravity/DePatch
+    is_ide_ext_stream = source_name in ("IDE/ext", "IDE/agent", "IDE/SSH", "IDE/install")
+    if is_ide_ext_stream:
+        if "[hub stderr]" in low:
+            idx_hub = low.find("[hub stderr]")
+            hub_raw = ln[idx_hub + len("[hub stderr]"):].strip()
+            sev_h, _ts_h, src_h, body_h = parse_glog_line(hub_raw)
+            if _is_benign_ls_noise(src_h, body_h):
+                return None
+            low_h = body_h.lower()
+            if (
+                any(m in low_h for m in _ELIGIBILITY_ERROR_MARKERS)
+                or bool(_HTTP_GEO_STATUS_RE.search(low_h))
+                or "permission_denied" in low_h
+                or "failed_precondition" in low_h
+            ):
+                return {"kind": "error", "source": source_name, "title": "Отказ Google API в агенте IDE (IP/регион)", "line": body_h[:240]}
+            if (
+                sev_h in ("E", "F")
+                or "failed to generate content" in low_h
+                or "agent execution terminated" in low_h
+                or "rpc error:" in low_h
+                or "failed" in low_h
+                or "terminated" in low_h
+            ):
+                return {"kind": "error", "source": source_name, "title": "Ошибка агента IDE (agy --hub)", "line": body_h[:240]}
+            return None
+        if "[auth-status]" not in low and "[hub stdout]" not in low and "[launch process error]" not in low and not any(m in low for m in _ELIGIBILITY_ERROR_MARKERS):
+            return None
 
     # 0.5 Точная классификация строк [auth-status] (DNS vs HTTP 403 vs регион vs до входа)
     if "[auth-status]" in low:
@@ -1594,9 +2353,8 @@ def classify_live_log_line(source_name, raw_line):
         ("v1internal:streamgeneratecontent", "Чат активен (ответ модели)"),
         ("send_user_cascade_message", "Отправка сообщения в чат"),
         ("browser onboarding server started", "Запущен сервер входа IDE"),
-        ("auth state changed to: validatinglogin", "Проверка авторизации IDE (validatingLogin)"),
-        ("auth state changed to: signedin", "Вход в IDE выполнен (signedIn)"),
-        ("auth state changed to: success", "Авторизация IDE подтверждена"),
+        ("auth state changed to: validatinglogin", "Проверка OAuth-токена оболочки IDE"),
+        ("auth state changed to: signedin", "OAuth-токен оболочки IDE активен (хост)"),
     ]
     for needle, title in stage_rules:
         if needle in low:
@@ -1605,9 +2363,9 @@ def classify_live_log_line(source_name, raw_line):
             return {"kind": "stage", "source": source_name, "title": title, "line": ln[:240]}
 
     # 3. Сетевые ошибки, HTTP 4xx/5xx, падения процессов и любые glog E/F строки
-    is_http_err = bool(re.search(r"\b(?:http|status|code)\s*[:=]?\s*(?:400|401|403|429|500|502|503)\b", low))
+    is_http_err = bool(_HTTP_ERROR_STATUS_RE.search(low))
     is_net_err = any(k in low for k in _NET_ERROR_MARKERS) and "onecollector" not in low
-    is_crash = any(k in low for k in ("exited with code", "panic:", "fatal"))
+    is_crash = _has_nonzero_exit_code(low) or any(k in low for k in ("panic:", "fatal"))
     is_electron_err = "[error]" in low and "onecollector" not in low and not ln.endswith("[error]")
     is_glog_err = sev in ("E", "F") or (sev == "W" and any(k in low for k in ("fail", "error", "denied", "ineligible", "unauth", "timeout", "refused")))
 
@@ -1638,24 +2396,37 @@ def watch_antigravity_session(
         return {"events": [], "auto_reported": False, "already_running": True}
 
     sources = discover_antigravity_log_sources(roots=roots)
-    watch_map = {}
-    for key, label in (
+    watch_pairs = (
         ("ag2_main", "AG2"),
         ("ag2_ls", "LS"),
         ("ide_auth", "IDE/auth"),
         ("ide_cloudcode", "IDE/cloudcode"),
         ("ide_main", "IDE/main"),
-    ):
+        ("ide_exthost", "IDE/ext"),
+        ("ide_renderer", "IDE/agent"),
+        ("ide_ssh", "IDE/SSH"),
+        ("ide_install", "IDE/install"),
+        ("ide_cli", "IDE/cli"),
+    )
+    watch_map = {}
+    for key, label in watch_pairs:
         p = sources.get(key)
         if p and os.path.isfile(p):
             try:
-                watch_map[label] = {"path": p, "offset": os.path.getsize(p)}
+                st = os.stat(p)
+                watch_map[label] = {
+                    "path": p,
+                    "offset": st.st_size,
+                    "dev_ino": (st.st_dev, st.st_ino),
+                    "stalled_partial": False,
+                }
             except OSError:
                 pass
 
     started = time.time()
     auto_reported_in_run = False
     events = []
+    max_chunk_bytes = 512 * 1024
     last_chat_stream_ts = 0.0
     last_load_assist_ts = 0.0
     last_seen_ag2_ver = ""
@@ -1680,32 +2451,88 @@ def watch_antigravity_session(
 
             # Подхватываем новую папку сессии IDE или впервые созданные логи
             fresh = discover_antigravity_log_sources(roots=roots)
-            for key, label in (
-                ("ag2_main", "AG2"),
-                ("ag2_ls", "LS"),
-                ("ide_auth", "IDE/auth"),
-                ("ide_cloudcode", "IDE/cloudcode"),
-                ("ide_main", "IDE/main"),
-            ):
+            for key, label in watch_pairs:
                 p = fresh.get(key)
                 if p and os.path.isfile(p):
                     if label not in watch_map or watch_map[label]["path"] != p:
-                        watch_map[label] = {"path": p, "offset": 0}
+                        try:
+                            st_new = os.stat(p)
+                            dev_ino_new = (st_new.st_dev, st_new.st_ino)
+                        except OSError:
+                            dev_ino_new = (0, 0)
+                        watch_map[label] = {
+                            "path": p,
+                            "offset": 0,
+                            "dev_ino": dev_ino_new,
+                            "stalled_partial": False,
+                        }
 
             for label, meta in list(watch_map.items()):
                 path = meta["path"]
                 try:
-                    size = os.path.getsize(path)
-                    if size < meta["offset"]:
-                        # Antigravity перезапустился и пересоздал/обнулил лог-файл
+                    st = os.stat(path)
+                    size = st.st_size
+                    cur_dev_ino = (st.st_dev, st.st_ino)
+                    prev_dev_ino = meta.get("dev_ino", (0, 0))
+                    rotated_inode = (
+                        cur_dev_ino != (0, 0)
+                        and prev_dev_ino != (0, 0)
+                        and cur_dev_ino != prev_dev_ino
+                    )
+                    if size < meta["offset"] or rotated_inode:
+                        # Antigravity перезапустился и пересоздал/ротировал/обнулил лог-файл
                         meta["offset"] = 0
+                        meta["dev_ino"] = cur_dev_ino
+                        meta["stalled_partial"] = False
                         auto_reported_in_run = False
+                    else:
+                        meta["dev_ino"] = cur_dev_ino
+
                     if size == meta["offset"]:
                         continue
+
+                    read_offset = meta["offset"]
+                    skip_leading_partial = False
+                    if (size - read_offset) > max_chunk_bytes:
+                        read_offset = size - max_chunk_bytes
+                        skip_leading_partial = True
+
                     with open(path, "rb") as f:
-                        f.seek(meta["offset"])
-                        chunk = f.read(size - meta["offset"])
-                    meta["offset"] = size
+                        f.seek(read_offset)
+                        chunk = f.read(size - read_offset)
+
+                    if not chunk:
+                        meta["offset"] = size
+                        continue
+
+                    if skip_leading_partial:
+                        first_nl = chunk.find(b"\n")
+                        if first_nl != -1:
+                            chunk = chunk[first_nl + 1:]
+                            read_offset += first_nl + 1
+
+                    # Если писатель ещё не дописал '\n' в хвосте (неполная строка / разрыв UTF-8),
+                    # откладываем короткий хвост до следующего тика опроса (но не дольше 1 тика)
+                    if not chunk.endswith((b"\n", b"\r")):
+                        last_nl = max(chunk.rfind(b"\n"), chunk.rfind(b"\r"))
+                        trailing_len = len(chunk) - (last_nl + 1 if last_nl != -1 else 0)
+                        if trailing_len < 16384 and not meta.get("stalled_partial"):
+                            meta["stalled_partial"] = True
+                            if last_nl == -1:
+                                continue
+                            chunk = chunk[:last_nl + 1]
+                            meta["offset"] = read_offset + last_nl + 1
+                        else:
+                            meta["stalled_partial"] = False
+                            meta["offset"] = read_offset + len(chunk)
+                    else:
+                        meta["stalled_partial"] = False
+                        meta["offset"] = read_offset + len(chunk)
+                except FileNotFoundError:
+                    meta["offset"] = 0
+                    meta["dev_ino"] = (0, 0)
+                    meta["stalled_partial"] = False
+                    continue
                 except OSError:
                     continue
 
@@ -1757,9 +2584,14 @@ def watch_antigravity_session(
                                         pass
                             last_seen_ag2_ver = cur_ver
 
-                    # Дедупликация одинаковых событий в коротком окне (3 сек)
-                    dedup_key = (label, ev["title"], ev["line"][:120])
-                    if (now - seen_recent.get(dedup_key, 0.0)) < 3.0:
+                    # Дедупликация одинаковых событий: этапы/обновления по заголовку (4 сек), ошибки — с фрагментом строки (3 сек)
+                    if ev["kind"] in ("stage", "update"):
+                        dedup_key = (label, ev["title"])
+                        dedup_window = 4.0
+                    else:
+                        dedup_key = (label, ev["title"], ev["line"][:120])
+                        dedup_window = 3.0
+                    if (now - seen_recent.get(dedup_key, 0.0)) < dedup_window:
                         continue
                     seen_recent[dedup_key] = now
                     if len(seen_recent) > 200:
@@ -1776,6 +2608,8 @@ def watch_antigravity_session(
                         last_load_assist_ts = now
 
                     events.append(ev)
+                    if len(events) > 1000:
+                        del events[:-500]
                     if ev["kind"] == "error":
                         log_line = f"[Монитор · {label}] {ev['title']}: {ev['line'][:160]}"
                     elif ev["kind"] == "update":
@@ -1804,7 +2638,11 @@ def watch_antigravity_session(
                             except Exception:
                                 pass
 
-            time.sleep(poll_interval)
+            if stop_event is not None:
+                if stop_event.wait(poll_interval):
+                    break
+            else:
+                time.sleep(poll_interval)
     finally:
         _release_monitor_lock(lock_file)
 

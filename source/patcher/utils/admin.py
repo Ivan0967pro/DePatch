@@ -1,17 +1,126 @@
 import os
 import sys
 import ctypes
+import shutil
 import signal
 import subprocess
+
+try:
+    import pwd
+except ImportError:
+    pwd = None
+
+_PRESERVED_POSIX_ENV_KEYS = (
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "LANG",
+    "LC_ALL",
+    "NO_COLOR",
+    "SKIP_UPDATE_CHECK",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "ALL_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "all_proxy",
+)
+
+
+def get_real_user_home():
+    """Возвращает домашний каталог реального пользователя даже при запуске через sudo / pkexec / doas."""
+    if os.name == "posix":
+        env_home = (os.environ.get("DEPATCH_USER_HOME") or "").strip()
+        if env_home and os.path.isabs(env_home):
+            return env_home
+
+        if pwd is not None:
+            for uid_var in ("SUDO_UID", "PKEXEC_UID"):
+                raw_uid = (os.environ.get(uid_var) or "").strip()
+                if raw_uid.isdigit():
+                    try:
+                        pw_dir = pwd.getpwuid(int(raw_uid)).pw_dir
+                        if pw_dir:
+                            return pw_dir
+                    except Exception:
+                        pass
+
+            for user_var in ("SUDO_USER", "DOAS_USER"):
+                raw_user = (os.environ.get(user_var) or "").strip()
+                if raw_user and raw_user != "root":
+                    try:
+                        pw_dir = pwd.getpwnam(raw_user).pw_dir
+                        if pw_dir:
+                            return pw_dir
+                    except Exception:
+                        pass
+
+        try:
+            from patcher.utils.file import get_posix_invoking_user_home
+            inv_home = get_posix_invoking_user_home()
+            if inv_home:
+                return inv_home
+        except Exception:
+            pass
+
+        home = (os.environ.get("HOME") or "").strip()
+        if home:
+            return home
+        return os.path.expanduser("~")
+
+    return os.environ.get("USERPROFILE") or os.path.expanduser("~")
+
+
+def expand_user_path(raw_path):
+    """Раскрывает '~' относительно реального пользователя (без подмены на /root под sudo)."""
+    if not raw_path:
+        return ""
+    if raw_path == "~":
+        return get_real_user_home()
+    if raw_path.startswith("~/") or (os.name == "nt" and raw_path.startswith("~\\")):
+        return os.path.join(get_real_user_home(), raw_path[2:])
+    return os.path.expanduser(raw_path)
 
 
 def is_admin():
     try:
         if os.name == "posix":
-            return os.getuid() == 0
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+            uid_fn = getattr(os, "geteuid", None) or getattr(os, "getuid", None)
+            return bool(uid_fn is not None and uid_fn() == 0)
+        shell32 = ctypes.windll.shell32
+        shell32.IsUserAnAdmin.argtypes = []
+        shell32.IsUserAnAdmin.restype = ctypes.c_int
+        return bool(shell32.IsUserAnAdmin())
     except Exception:
         return False
+
+
+def build_windows_admin_command(gui_mode=False, argv=None):
+    """Формирует (executable, args_str, cwd) с экранированием кавычек/пробелов по правилам CommandLineToArgvW."""
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = ""
+
+    if getattr(sys, "frozen", False):
+        executable = os.path.abspath(sys.executable)
+        args_str = subprocess.list2cmdline(raw_args) if raw_args else ""
+    else:
+        executable = os.path.abspath(sys.executable)
+        if gui_mode:
+            pyw = os.path.join(os.path.dirname(executable), "pythonw.exe")
+            if os.path.isfile(pyw):
+                executable = pyw
+        script = os.path.abspath(sys.argv[0]) if (sys.argv and sys.argv[0]) else ""
+        cmd_args = ([script] + raw_args) if script else raw_args
+        args_str = subprocess.list2cmdline(cmd_args) if cmd_args else ""
+
+    if not cwd or not os.path.isdir(cwd):
+        cwd = os.path.dirname(executable)
+    return executable, args_str, cwd
 
 
 def run_as_admin(gui_mode=False):
@@ -20,24 +129,52 @@ def run_as_admin(gui_mode=False):
     if is_admin():
         return True
 
-    # Автоматическое повышение прав с обработкой путей с пробелами
-    if getattr(sys, "frozen", False):
-        executable = sys.executable
-        args_str = " ".join([f'"{a}"' for a in sys.argv[1:]])
-    else:
-        executable = sys.executable
-        if gui_mode:
-            pyw = os.path.join(os.path.dirname(executable), "pythonw.exe")
-            if os.path.isfile(pyw):
-                executable = pyw
-        script = sys.argv[0]
-        args_str = " ".join([f'"{a}"' for a in [script] + sys.argv[1:]])
-
+    executable, args_str, cwd = build_windows_admin_command(gui_mode=gui_mode)
     try:
-        ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", executable, args_str, None, 1)
-        return ret > 32
+        shell32 = ctypes.windll.shell32
+        shell32.ShellExecuteW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+            ctypes.c_int,
+        ]
+        shell32.ShellExecuteW.restype = ctypes.c_void_p
+        ret = shell32.ShellExecuteW(None, "runas", executable, args_str, cwd, 1)
+        return int(ret or 0) > 32
     except Exception:
         return False
+
+
+def build_posix_elevation_cmd(argv=None, gui_mode=False):
+    """Собирает безопасную команду повышения прав на Linux/macOS с сохранением X11/Wayland и реального HOME."""
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if getattr(sys, "frozen", False):
+        target_cmd = [os.path.abspath(sys.executable)] + raw_args
+    else:
+        script = os.path.abspath(sys.argv[0]) if (sys.argv and sys.argv[0]) else ""
+        target_cmd = [os.path.abspath(sys.executable)] + ([script] if script else []) + raw_args
+
+    env_pairs = []
+    real_home = get_real_user_home()
+    if real_home:
+        env_pairs.append(f"DEPATCH_USER_HOME={real_home}")
+    for key in _PRESERVED_POSIX_ENV_KEYS:
+        val = os.environ.get(key)
+        if val:
+            env_pairs.append(f"{key}={val}")
+
+    env_bin = shutil.which("env") or "/usr/bin/env"
+    has_tty = bool(sys.stdin is not None and hasattr(sys.stdin, "isatty") and sys.stdin.isatty())
+    if gui_mode and not has_tty and sys.platform != "darwin" and shutil.which("pkexec"):
+        elev_bin = "pkexec"
+    else:
+        elev_bin = "sudo"
+
+    if env_pairs:
+        return [elev_bin, env_bin, *env_pairs, *target_cmd]
+    return [elev_bin, *target_cmd]
 
 
 def _posix_protected_pids():
@@ -115,13 +252,27 @@ def focus_existing_window(title_prefix="DePatch"):
         return False
     try:
         user32 = ctypes.windll.user32
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+        user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+        user32.IsWindowVisible.restype = ctypes.c_int
+        user32.IsIconic.argtypes = [ctypes.c_void_p]
+        user32.IsIconic.restype = ctypes.c_int
+        user32.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.EnumWindows.argtypes = [WNDENUMPROC, ctypes.c_void_p]
+        user32.EnumWindows.restype = ctypes.c_int
+        user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        user32.ShowWindow.restype = ctypes.c_int
+        user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+        user32.SetForegroundWindow.restype = ctypes.c_int
+
         found_hwnd = ctypes.c_void_p(0)
         prefix_low = title_prefix.lower()
 
-        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-
         def _cb(hwnd, _lparam):
-            if not user32.IsWindowVisible(hwnd):
+            if not hwnd or not user32.IsWindowVisible(hwnd):
                 return True
             length = user32.GetWindowTextLengthW(hwnd)
             if length <= 0 or length > 256:
@@ -133,10 +284,12 @@ def focus_existing_window(title_prefix="DePatch"):
                 return False
             return True
 
-        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+        cb_ref = WNDENUMPROC(_cb)
+        user32.EnumWindows(cb_ref, None)
         if found_hwnd.value:
-            SW_RESTORE = 9
-            user32.ShowWindow(found_hwnd.value, SW_RESTORE)
+            if user32.IsIconic(found_hwnd.value):
+                SW_RESTORE = 9
+                user32.ShowWindow(found_hwnd.value, SW_RESTORE)
             user32.SetForegroundWindow(found_hwnd.value)
             return True
     except Exception:
@@ -157,15 +310,19 @@ def acquire_single_instance_lock(name="DePatch_GUI", wait_sec=0.0):
     deadline = time.monotonic() + max(0.0, float(wait_sec or 0.0))
 
     if os.name == "nt":
-        k32 = ctypes.windll.kernel32
-        k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        raw_k32 = ctypes.windll.kernel32
+        use_win_last_err = isinstance(raw_k32, ctypes.WinDLL)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True) if use_win_last_err else raw_k32
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
         k32.CreateMutexW.restype = ctypes.c_void_p
         k32.CloseHandle.argtypes = [ctypes.c_void_p]
-        k32.CloseHandle.restype = ctypes.c_bool
+        k32.CloseHandle.restype = ctypes.c_int
         mutex_name = f"Local\\{name}"
         while True:
+            if use_win_last_err:
+                ctypes.set_last_error(0)
             handle = k32.CreateMutexW(None, False, mutex_name)
-            last_err = k32.GetLastError()
+            last_err = ctypes.get_last_error() if use_win_last_err else k32.GetLastError()
             if handle:
                 if last_err == 183:  # ERROR_ALREADY_EXISTS
                     k32.CloseHandle(handle)
@@ -173,25 +330,28 @@ def acquire_single_instance_lock(name="DePatch_GUI", wait_sec=0.0):
                         time.sleep(0.15)
                         continue
                     return False
-                _INSTANCE_LOCKS[name] = ("nt", handle)
+                _INSTANCE_LOCKS[name] = ("nt", handle, k32)
                 return True
             return True
 
     import fcntl
     from patcher.core.engine import get_state_dir
+    from patcher.utils.file import fix_posix_permissions
 
     lock_dir = get_state_dir()
     os.makedirs(lock_dir, exist_ok=True)
+    fix_posix_permissions(lock_dir)
     lock_path = os.path.join(lock_dir, f"{name}.lock")
     while True:
         f = open(lock_path, "a+", encoding="utf-8")
         try:
+            fix_posix_permissions(lock_path)
             fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             f.seek(0)
             f.truncate()
             f.write(str(os.getpid()))
             f.flush()
-            _INSTANCE_LOCKS[name] = ("posix", f)
+            _INSTANCE_LOCKS[name] = ("posix", f, None)
             return True
         except OSError:
             f.close()
@@ -206,10 +366,15 @@ def release_single_instance_lock(name="DePatch_GUI"):
     entry = _INSTANCE_LOCKS.pop(name, None)
     if not entry:
         return
-    kind, obj = entry
+    kind = entry[0]
+    obj = entry[1]
+    extra = entry[2] if len(entry) > 2 else None
     try:
         if kind == "nt":
-            ctypes.windll.kernel32.CloseHandle(obj)
+            k32 = extra or ctypes.windll.kernel32
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle.restype = ctypes.c_int
+            k32.CloseHandle(obj)
         else:
             import fcntl
             fcntl.flock(obj.fileno(), fcntl.LOCK_UN)

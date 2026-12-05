@@ -242,11 +242,94 @@ def find_main_js(root):
     return ""
 
 
+def find_ide_companion_files(main_js_path):
+    """Возвращает сопутствующие файлы установки Antigravity IDE v2.8+/v2.9+:
+    - builtin_agy_js:     встроенное расширение resources/app/extensions/agy/vscode/extension.js
+    - builtin_openssh_js: встроенное расширение SSH Remote (bootstrap-скрипт удалённого сервера)
+    - builtin_wsl_js:     встроенное расширение WSL Remote (bootstrap-скрипт WSL-сервера)
+    - staged_main_js:     предзагруженное обновление InnoSetup _/resources/app/out/main.js
+    - staged_agy_js:      встроенное расширение extensions/agy внутри _/resources/app/
+    - staged_openssh_js:  SSH Remote внутри _/resources/app/
+    - staged_wsl_js:      WSL Remote внутри _/resources/app/
+    """
+    result = {
+        "builtin_agy_js": "",
+        "builtin_openssh_js": "",
+        "builtin_wsl_js": "",
+        "staged_main_js": "",
+        "staged_agy_js": "",
+        "staged_openssh_js": "",
+        "staged_wsl_js": "",
+    }
+    if not main_js_path or not os.path.isfile(main_js_path):
+        return result
+
+    main_dir = os.path.dirname(os.path.abspath(main_js_path))
+    app_dir = os.path.dirname(main_dir) if os.path.basename(main_dir).lower() == "out" else main_dir
+
+    def _fill_ext_paths(root_app, prefix):
+        for rel in (
+            os.path.join("extensions", "agy", "vscode", "extension.js"),
+            os.path.join("extensions", "agy", "extension.js"),
+        ):
+            cand = os.path.join(root_app, rel)
+            if os.path.isfile(cand):
+                result[f"{prefix}_agy_js"] = cand
+                break
+        openssh_cand = os.path.join(root_app, "extensions", "antigravity-remote-openssh", "dist", "extension.js")
+        if os.path.isfile(openssh_cand):
+            result[f"{prefix}_openssh_js"] = openssh_cand
+        wsl_cand = os.path.join(root_app, "extensions", "antigravity-remote-wsl", "dist", "extension.js")
+        if os.path.isfile(wsl_cand):
+            result[f"{prefix}_wsl_js"] = wsl_cand
+
+    _fill_ext_paths(app_dir, "builtin")
+
+    # Windows InnoSetup (VS Code background updater) распаковывает следующее обновление в <install_root>/_/resources/app/
+    res_dir = os.path.dirname(app_dir)
+    if os.path.basename(app_dir).lower() == "app" and os.path.basename(res_dir).lower() == "resources":
+        install_root = os.path.dirname(res_dir)
+        if os.path.basename(install_root) != "_":
+            staged_app = os.path.join(install_root, "_", "resources", "app")
+            staged_main = os.path.join(staged_app, "out", "main.js")
+            if os.path.isfile(staged_main):
+                result["staged_main_js"] = staged_main
+            if os.path.isdir(staged_app):
+                _fill_ext_paths(staged_app, "staged")
+
+    return result
+
+
+def _read_product_ide_version(main_js_path):
+    """Читает реальную версию Antigravity IDE (`ideVersion`, напр. 2.8.0/2.9.0) из product.json."""
+    if not main_js_path:
+        return ""
+    main_dir = os.path.dirname(os.path.abspath(main_js_path))
+    for rel in (
+        os.path.join(main_dir, "..", "product.json"),
+        os.path.join(main_dir, "product.json"),
+    ):
+        prod = os.path.normpath(rel)
+        if os.path.isfile(prod):
+            try:
+                with open(prod, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                ver = str(data.get("ideVersion") or "").strip()
+                if ver:
+                    return ver
+            except Exception:
+                pass
+    return ""
+
+
 def get_ag_version(main_js_path):
-    """Читает версию Antigravity IDE из реестра Windows, Info.plist на macOS или dpkg/rpm/package.json на Linux.
+    """Читает версию Antigravity IDE из реестра Windows, Info.plist на macOS или dpkg/rpm/product.json/package.json на Linux.
     Возвращает (version_str, is_pkg_mgr).
     """
     if sys.platform == "darwin":
+        prod_ver = _read_product_ide_version(main_js_path)
+        if prod_ver:
+            return prod_ver, True
         app_path = ""
         p = os.path.dirname(main_js_path)
         while p and p != os.path.dirname(p):
@@ -317,7 +400,11 @@ def get_ag_version(main_js_path):
             except Exception:
                 pass
 
-        # Fallback: package.json (portable / snap / flatpak / AppImage)
+        # Fallback: product.json (ideVersion) -> package.json (portable / snap / flatpak / AppImage)
+        prod_ver = _read_product_ide_version(main_js_path)
+        if prod_ver:
+            return prod_ver, True
+
         for rel in (
             os.path.join(os.path.dirname(main_js_path), "..", "package.json"),
             os.path.join(os.path.dirname(main_js_path), "package.json"),
@@ -347,6 +434,10 @@ def get_ag_version(main_js_path):
                     pass
         except ImportError:
             pass
+
+        prod_ver = _read_product_ide_version(main_js_path)
+        if prod_ver:
+            return prod_ver, True
 
     return None, False
 
