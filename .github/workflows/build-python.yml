@@ -462,33 +462,21 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Package cross-platform launcher bundles & versioned release assets
+      - name: Prepare versioned release assets
         run: |
           TAG="${GITHUB_REF_NAME}"
-          mkdir -p release-assets pkg_win pkg_linux pkg_macos
+          mkdir -p release-assets
 
           # Versioned copies for manual downloads (e.g. DePatch_v1.1.0_Windows_x64.exe)
           # while keeping unversioned binaries for backward compatibility with v1.0.x auto-updater and 1-click installers.
+          # Keeping 10 binary assets ensures all Windows/Linux/macOS executables stay visible above GitHub's 10-asset fold
+          # (GitHub already attaches Source code zip/tar.gz automatically).
           for base in DePatch_Windows_x64.exe DePatch_Windows_arm64.exe DePatch_Linux_x64 DePatch_Linux_arm64 DePatch_macOS; do
             if [ -f "release-assets/${base}" ]; then
               suffix="${base#DePatch_}"
               cp -p "release-assets/${base}" "release-assets/DePatch_${TAG}_${suffix}"
             fi
           done
-
-          cp -r source run_windows.bat scripts LICENSE NOTICE README.md README.en.md CHANGELOG.md pyproject.toml pkg_win/
-          find pkg_win -name "__pycache__" -type d -exec rm -rf {} +
-          (cd pkg_win && zip -rq "../release-assets/DePatch_${TAG}_Windows.zip" .)
-
-          cp -r source run_ubuntu.sh run_linux.sh scripts LICENSE NOTICE README.md README.en.md CHANGELOG.md pyproject.toml pkg_linux/
-          find pkg_linux -name "__pycache__" -type d -exec rm -rf {} +
-          chmod +x pkg_linux/run_ubuntu.sh pkg_linux/run_linux.sh pkg_linux/scripts/*.sh
-          tar -czf "release-assets/DePatch_${TAG}_Ubuntu_Linux.tar.gz" -C pkg_linux .
-
-          cp -r source run_macos.command scripts LICENSE NOTICE README.md README.en.md CHANGELOG.md pyproject.toml pkg_macos/
-          find pkg_macos -name "__pycache__" -type d -exec rm -rf {} +
-          chmod +x pkg_macos/run_macos.command pkg_macos/scripts/*.sh
-          tar -czf "release-assets/DePatch_${TAG}_macOS.tar.gz" -C pkg_macos .
 
       - name: Generate SHA256SUMS.txt
         working-directory: release-assets
