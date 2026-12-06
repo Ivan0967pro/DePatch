@@ -8,11 +8,13 @@ import locale
 import os
 import platform
 import re
+import socket
 import subprocess
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlsplit
 
 import patcher.core.engine as _engine_mod
 from patcher.constants import VERSION
@@ -45,7 +47,9 @@ def save_config(cfg):
 
 
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-_SSH_USER_HOST_RE = re.compile(r"(?i)\b((?:ssh|sftp|scp)://)([^/@\s\"']+)@")
+_URL_CREDENTIALS_RE = re.compile(
+    r"(?i)\b((?:https?|socks(?:4a?|5h?)?|ftp|ssh|sftp|scp)://)([^/@\s\"']+)@"
+)
 _REMOTE_AUTHORITY_HEX_RE = re.compile(
     r"(?i)\b(ssh-remote|wsl|dev-container|attached-container|tunnel)(\+|%2b)[0-9a-fA-F]{8,}"
 )
@@ -62,8 +66,9 @@ _STANDALONE_TOKEN_RE = re.compile(
 _SECRET_KV_RE = re.compile(
     r"(?i)((?:bearer\s+|ya29\.|AIza|#t=|"
     r"[?&](?:token|access_token|accessToken|refresh_token|refreshToken|id_token|idToken|code|key|api_key|apiKey|auth|auth_token|authToken|client_secret|clientSecret|session_token|sessionToken|csrf_token|csrfToken)=|"
-    r"(?<![a-z0-9_])(?:access_token|accessToken|refresh_token|refreshToken|id_token|idToken|authorization|cookie|set-cookie|x-goog-api-key|api_key|apiKey|client_secret|clientSecret|auth_token|authToken|session_token|sessionToken|csrf_token|csrfToken|bearer_token|bearerToken)(?:\\\"|[\"'])?\s*[:=]\s*(?:\\\"|[\"'])?))"
-    r"(?!true\b|false\b|null\b|none\b|<REDACTED>|<JWT_REDACTED>)"
+    r"(?<![a-z0-9_])(?:proxy[-_])?authorization(?:\\\"|[\"'])?\s*[:=]\s*(?:\\\"|[\"'])?(?:(?:bearer|basic|digest|token)\s+)?|"
+    r"(?<![a-z0-9_])(?:access_token|accessToken|refresh_token|refreshToken|id_token|idToken|cookie|set-cookie|x-goog-api-key|api_key|apiKey|client_secret|clientSecret|auth_token|authToken|session_token|sessionToken|csrf_token|csrfToken|bearer_token|bearerToken)(?:\\\"|[\"'])?\s*[:=]\s*(?:\\\"|[\"'])?))"
+    r"(?!true\b|false\b|null\b|none\b|bearer\b|basic\b|digest\b|<REDACTED>|<JWT_REDACTED>)"
     r"[A-Za-z0-9._\-/+%=]{6,}"
 )
 _CONV_ID_RE = re.compile(
@@ -165,8 +170,15 @@ def sanitize_text(text):
     out = _JWT_RE.sub("<JWT_REDACTED>", out)
     out = _STANDALONE_TOKEN_RE.sub("<REDACTED>", out)
     out = _SECRET_KV_RE.sub(r"\1<REDACTED>", out)
+
+    def _mask_url_creds(match):
+        scheme, creds = match.group(1), match.group(2)
+        if ":" in creds:
+            return f"{scheme}<CREDENTIALS>@"
+        return f"{scheme}<USER>@"
+
+    out = _URL_CREDENTIALS_RE.sub(_mask_url_creds, out)
     out = _EMAIL_RE.sub("<EMAIL>", out)
-    out = _SSH_USER_HOST_RE.sub(r"\1<USER>@", out)
     out = _REMOTE_AUTHORITY_HEX_RE.sub(r"\1\2<REDACTED>", out)
     out = _CONV_ID_RE.sub(r"\1<ID>", out)
     out = _UUID_RE.sub("<UUID>", out)
@@ -646,18 +658,172 @@ def _collect_static_hw_profile():
     return _CACHED_STATIC_HW
 
 
-def collect_device_profile(targets=None):
+def _is_ipv4_loopback(host):
+    parts = (host or "").split(".")
+    if len(parts) != 4:
+        return False
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return False
+    return nums[0] == 127 and all(0 <= n <= 255 for n in nums)
+
+
+def _parse_proxy_entry(raw_value, source, allow_scheme_map=False):
+    """Разбирает строку прокси без сохранения логинов/паролей и внешних хостов."""
+    out = []
+    txt = (raw_value or "").strip()
+    if not txt:
+        return out
+    parts = [p.strip() for p in txt.split(";") if p.strip()] if allow_scheme_map else [txt]
+    for item in parts:
+        addr = item
+        if allow_scheme_map and "=" in item:
+            eq_idx = item.find("=")
+            scheme_idx = item.find("://")
+            if scheme_idx == -1 or eq_idx < scheme_idx:
+                addr = item[eq_idx + 1:].strip()
+        if not addr:
+            continue
+        candidate = addr if "://" in addr else f"http://{addr}"
+        try:
+            parsed = urlsplit(candidate)
+            host = (parsed.hostname or "").strip().lower()
+            port = parsed.port
+        except ValueError:
+            continue
+        if not host:
+            continue
+        if host in ("localhost", "::1") or _is_ipv4_loopback(host):
+            if port and 1 <= port <= 65535:
+                disp_host = f"[{host}]" if ":" in host else host
+                out.append({
+                    "host": host,
+                    "port": port,
+                    "endpoint": f"{disp_host}:{port}",
+                    "loopback": True,
+                    "source": source,
+                })
+        else:
+            out.append({
+                "endpoint": "<remote-proxy>",
+                "loopback": False,
+                "source": source,
+            })
+    return out
+
+
+def _probe_loopback_port(host, port, timeout=0.35):
+    """Read-only проверка, слушает ли локальный loopback-порт."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _read_windows_system_proxy():
+    """Read-only чтение настроек системного прокси Windows (Internet Settings)."""
+    if os.name != "nt":
+        return {"enabled": False, "server": "", "pac": False}
+    try:
+        import winreg
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+            try:
+                enabled_val, _ = winreg.QueryValueEx(key, "ProxyEnable")
+                enabled = bool(int(enabled_val))
+            except (OSError, ValueError, TypeError):
+                enabled = False
+            try:
+                server_val, _ = winreg.QueryValueEx(key, "ProxyServer")
+                server = str(server_val or "").strip()
+            except OSError:
+                server = ""
+            try:
+                pac_val, _ = winreg.QueryValueEx(key, "AutoConfigURL")
+                pac = bool(str(pac_val or "").strip())
+            except OSError:
+                pac = False
+            return {"enabled": enabled, "server": server, "pac": pac}
+    except OSError:
+        return {"enabled": False, "server": "", "pac": False}
+
+
+def inspect_proxy_configuration(probe=True, probe_timeout=0.35):
+    """Read-only, приватная диагностика env и системного прокси Windows (без изменения настроек).
+
+    Для loopback-адресов (`127.0.0.1`, `localhost`, `[::1]`) сохраняет `host:port` и проверяет
+    доступность TCP-порта; внешние хосты и учётные данные никогда не возвращаются.
+    """
+    env_vars = []
+    entries = []
+    for k in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"):
+        val = os.environ.get(k)
+        if val and val.strip():
+            env_vars.append(k)
+            entries.extend(_parse_proxy_entry(val, f"env {k}", allow_scheme_map=False))
+
+    win_cfg = _read_windows_system_proxy()
+    win_proxy_enabled = bool(win_cfg.get("enabled") and win_cfg.get("server"))
+    pac_configured = bool(win_cfg.get("pac"))
+    if win_proxy_enabled:
+        entries.extend(_parse_proxy_entry(win_cfg["server"], "системный прокси Windows", allow_scheme_map=True))
+
+    loopback_alive = []
+    loopback_dead = []
+    loopback_all = []
+    remote_sources = []
+    probe_cache = {}
+    seen_ep_src = set()
+
+    for item in entries:
+        if item["loopback"]:
+            ep = item["endpoint"]
+            src = item["source"]
+            if (ep, src) in seen_ep_src:
+                continue
+            seen_ep_src.add((ep, src))
+            rec = {"endpoint": ep, "source": src}
+            loopback_all.append(rec)
+            if probe:
+                key = (item["host"], item["port"])
+                if key not in probe_cache:
+                    if len(probe_cache) < 4:
+                        probe_cache[key] = _probe_loopback_port(item["host"], item["port"], timeout=probe_timeout)
+                    else:
+                        probe_cache[key] = None
+                alive = probe_cache[key]
+                if alive is True:
+                    loopback_alive.append(rec)
+                elif alive is False:
+                    loopback_dead.append(rec)
+        else:
+            if item["source"] not in remote_sources:
+                remote_sources.append(item["source"])
+
+    return {
+        "env_vars": env_vars,
+        "win_proxy_enabled": win_proxy_enabled,
+        "pac_configured": pac_configured,
+        "loopback": loopback_all,
+        "loopback_alive": loopback_alive,
+        "loopback_dead": loopback_dead,
+        "remote_configured": bool(remote_sources),
+        "remote_sources": remote_sources,
+    }
+
+
+def collect_device_profile(targets=None, probe_proxy=True):
     """Собирает строго анонимный технический профиль устройства для open-source диагностики.
 
     НЕ собирает и НЕ сохраняет: имя ПК (hostname), имя пользователя, IP/MAC-адреса,
     серийные номера BIOS/дисков, HWID/UUID, токены или содержимое переписок.
     """
     base = dict(_collect_static_hw_profile())
-    proxy_set = any(
-        bool(os.environ.get(k))
-        for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
-    )
-    base["proxy_env"] = proxy_set
+    proxy_info = inspect_proxy_configuration(probe=probe_proxy)
+    base["proxy_env"] = bool(proxy_info["env_vars"])
+    base["proxy_info"] = proxy_info
     base["admin"] = bool(is_admin())
     base["ag2_bundle_type"] = _detect_ag2_bundle_type(targets)
     return base
@@ -891,6 +1057,8 @@ def _is_benign_ls_noise(src_file, body):
         return True
     if "websocket: close 1005" in low_body:
         return True
+    if _PLUGIN_SIDECAR_EXIT_RE.search(low_body):
+        return True
     if any(
         k in low_body
         for k in (
@@ -1081,16 +1249,90 @@ _AUTH_ERROR_MARKERS = (
     "hasvalidauth=false",
 )
 
-_NET_ERROR_MARKERS = (
+_PLUGIN_SIDECAR_EXIT_RE = re.compile(
+    r"\bsidecar\s+[a-z0-9._-]+/[a-z0-9._-]+\s+exited\s+with\s+error\b",
+    re.IGNORECASE,
+)
+
+_PROXY_ERROR_MARKERS = (
+    "proxyconnect",
+    "err_proxy_connection_failed",
+    "err_tunnel_connection_failed",
+    "err_mandatory_proxy_configuration_failed",
+    "proxy authentication required",
+    "http/1.1 407",
+    "status=407",
+)
+
+_DNS_ERROR_MARKERS = (
     "no such host",
     "err_name_not_resolved",
+    "net_error=dns",
+    "server misbehaving",
+    "temporary failure in name resolution",
+)
+
+_STRICT_NET_ERROR_MARKERS = (
+    *_PROXY_ERROR_MARKERS,
+    *_DNS_ERROR_MARKERS,
     "err_connection_refused",
+    "err_connection_reset",
+    "err_timed_out",
     "err_ssl_protocol_error",
+    "connectex:",
+    "actively refused it",
+    "connection refused",
+    "tls handshake timeout",
+    "i/o timeout",
     "x509:",
     "context deadline exceeded",
     "connection reset by peer",
+    "network is unreachable",
+    "no route to host",
+)
+
+_NET_ERROR_MARKERS = (
+    *_STRICT_NET_ERROR_MARKERS,
     "eof",
 )
+
+_PROXY_LOOPBACK_RE = re.compile(
+    r"(?i)(?:proxyconnect(?:\s+\w+)?:|err_proxy_connection_failed|err_tunnel_connection_failed|proxy(?:\s+server)?[:=\s]+)"
+    r"[^;\r\n]{0,80}?"
+    r"(?<![0-9A-Za-z._:-])((?:127(?:\.\d{1,3}){3}|localhost|\[::1\]):(\d{1,5}))(?![0-9])"
+)
+
+
+def _is_proxy_error_line(low_text):
+    return any(k in low_text for k in _PROXY_ERROR_MARKERS)
+
+
+def _is_dns_error_line(low_text):
+    return any(k in low_text for k in _DNS_ERROR_MARKERS)
+
+
+def _extract_proxy_loopback_endpoints(text):
+    """Извлекает уникальные loopback-адреса прокси (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`)."""
+    found = []
+    for m in _PROXY_LOOPBACK_RE.finditer(text or ""):
+        ep = m.group(1).lower()
+        try:
+            port = int(m.group(2))
+        except ValueError:
+            continue
+        if not (1 <= port <= 65535):
+            continue
+        host_part = ep.rsplit(":", 1)[0]
+        if host_part.startswith("127.") and not _is_ipv4_loopback(host_part):
+            continue
+        if ep not in found:
+            found.append(ep)
+    return found
+
+
+def _extract_proxy_loopback_endpoint(text):
+    eps = _extract_proxy_loopback_endpoints(text)
+    return eps[0] if eps else ""
 
 
 def _parse_ag2_stages(session_lines, ls_lines):
@@ -1203,11 +1445,12 @@ def _parse_ag2_stages(session_lines, ls_lines):
             ls_key_lines.append(f"[{ts or '--'}] [ERR] {body[:200]}")
 
         # CloudCode API & загрузка моделей
+        is_line_net_err = any(k in low for k in _STRICT_NET_ERROR_MARKERS)
         for ep in ("loadCodeAssist", "onboardUser", "fetchAvailableModels"):
             if f"v1internal:{ep.lower()}" in low:
                 if ep not in cc_endpoints:
                     cc_endpoints.append(ep)
-                if sev not in ("E", "F") and "failed" not in low and "error" not in low:
+                if sev not in ("E", "F") and "failed" not in low and "error" not in low and not is_line_net_err:
                     by_id["ag2_cloudcode"].update(status="ok", time=ts, detail=", ".join(cc_endpoints))
                 ls_key_lines.append(f"[{ts or '--'}] CloudCode {ep}")
         if "state refresh took" in low:
@@ -1233,12 +1476,23 @@ def _parse_ag2_stages(session_lines, ls_lines):
         is_glog_err = sev in ("E", "F")
         is_http_err = bool(_HTTP_ERROR_STATUS_RE.search(low))
         is_warn_err = sev == "W" and any(k in low for k in ("fail", "error", "denied", "ineligible", "unauth", "timeout", "refused", "invalid"))
-        if is_glog_err or is_http_err or is_warn_err:
+        if is_glog_err or is_http_err or is_warn_err or is_line_net_err:
             tag = f"[AG2 language_server.log] [{sev or 'ERR'}] {body[:260]}"
             if tag not in errors:
                 errors.append(tag)
+            if "oauth2.googleapis.com/token" in low and (is_glog_err or is_http_err or is_line_net_err):
+                proxy_ep = _extract_proxy_loopback_endpoint(body)
+                if _is_proxy_error_line(low) and proxy_ep:
+                    detail = f"Сбой обновления OAuth-токена: локальный прокси {proxy_ep} недоступен"
+                elif _is_proxy_error_line(low):
+                    detail = f"Сбой обновления OAuth-токена через прокси ({body[:100]})"
+                elif _is_dns_error_line(low):
+                    detail = f"Сбой обновления OAuth-токена: ошибка DNS ({body[:100]})"
+                else:
+                    detail = f"Сбой обновления OAuth-токена ({body[:110]})"
+                by_id["ag2_auth_result"].update(status="error", time=ts, detail=detail)
             is_core_cc = any(k in low for k in ("loadcodeassist", "onboarduser", "fetchavailablemodels", "streamgeneratecontent")) or (
-                "cloudcode-pa.googleapis.com" in low and bool(re.search(r"\b(?:401|403|429)\b", low))
+                "cloudcode-pa.googleapis.com" in low and (bool(re.search(r"\b(?:401|403|429)\b", low)) or is_line_net_err)
             )
             if is_core_cc:
                 by_id["ag2_cloudcode"].update(status="error", time=ts, detail=body[:140])
@@ -1317,7 +1571,23 @@ def _parse_ide_stages(
                 by_id["ide_auth_signed_in"].update(status="error", time=ts, detail=st_name)
         elif "handleauthrefresh" in low:
             by_id["ide_auth_validate"].update(status="ok", time=ts, detail="OAuth token refresh")
-        if any(k in low for k in ("[error]", "failed", "user location", "not eligible", "ineligible", "3501")):
+        if any(
+            k in low
+            for k in (
+                "[error]",
+                "failed",
+                "user location",
+                "not eligible",
+                "ineligible",
+                "3501",
+                "proxyconnect",
+                "no such host",
+                "err_name_not_resolved",
+                "err_proxy_connection_failed",
+                "connection refused",
+                "connectex:",
+            )
+        ):
             errors.append(f"[IDE auth.log] {ln[:260]}")
 
     if by_id["ide_auth_validate"]["status"] == "ok" and by_id["ide_auth_signed_in"]["status"] == "pending":
@@ -1330,7 +1600,22 @@ def _parse_ide_stages(
         ts = _extract_timestamp(ln)
         is_cc_err = bool(_HTTP_ERROR_STATUS_RE.search(low)) or any(
             k in low
-            for k in ("[error]", "failed", "user location", "not supported", "not eligible", "ineligible", "3501", "valid license", "no such host")
+            for k in (
+                "[error]",
+                "failed",
+                "user location",
+                "not supported",
+                "not eligible",
+                "ineligible",
+                "3501",
+                "valid license",
+                "no such host",
+                "err_name_not_resolved",
+                "proxyconnect",
+                "err_proxy_connection_failed",
+                "connection refused",
+                "connectex:",
+            )
         )
         if is_cc_err:
             if "cascadenuxes" in low and any(t in low for t in ("eof", "disconnected", "timeout", "deadline")):
@@ -1447,6 +1732,10 @@ def _parse_ide_stages(
                     "ineligible",
                     "rpc error:",
                     "failed",
+                    "proxyconnect",
+                    "no such host",
+                    "connection refused",
+                    "connectex:",
                 )
             ):
                 tag = f"[IDE agy --hub] {body_h[:260]}"
@@ -1560,7 +1849,16 @@ def _extract_ag2_update_history(raw_main_lines):
     return events[-12:]
 
 
-def classify_problems(targets, network_res, ag2_stages, ide_stages, recent_errors, recent_crashes=0, session_trace=None):
+def classify_problems(
+    targets,
+    network_res,
+    ag2_stages,
+    ide_stages,
+    recent_errors,
+    recent_crashes=0,
+    session_trace=None,
+    proxy_info=None,
+):
     """Классифицирует найденные сбои и формирует точные причины + рекомендации."""
     problems = []
     cur_err_text = "\n".join(recent_errors or []).lower()
@@ -1634,7 +1932,74 @@ def classify_problems(targets, network_res, ag2_stages, ide_stages, recent_error
             "hint": "Серверная ошибка на стороне аккаунта Google API — попробуйте войти под другим аккаунтом.",
         })
 
-    if any(k in joined_errors for k in ("err_name_not_resolved", "no such host", "net_error=dns", "err_ssl_protocol_error", "err_connection_refused", "x509:")):
+    log_proxy_err = _is_proxy_error_line(joined_errors)
+    log_proxy_eps = _extract_proxy_loopback_endpoints(joined_errors) if log_proxy_err else []
+    dead_local_proxies = list((proxy_info or {}).get("loopback_dead") or [])
+    configured_local_eps = {item["endpoint"] for item in ((proxy_info or {}).get("loopback") or [])}
+
+    if log_proxy_err or dead_local_proxies:
+        if dead_local_proxies:
+            dead_desc = ", ".join(f"{item['endpoint']} ({item['source']})" for item in dead_local_proxies)
+            problems.append({
+                "code": "PROXY_CONNECTION_FAILED",
+                "severity": "error",
+                "title": f"Недоступен настроенный локальный прокси: {dead_desc}",
+                "hint": (
+                    "На указанном локальном порту ничего не слушает (connection refused). "
+                    "Запустите прокси/VPN-клиент или уберите зависший локальный прокси в настройках Windows / переменных окружения "
+                    "(HTTP_PROXY / HTTPS_PROXY / ALL_PROXY), затем полностью перезапустите Antigravity."
+                ),
+            })
+        elif log_proxy_eps:
+            ep_str = ", ".join(log_proxy_eps)
+            if proxy_info is not None and not any(ep in configured_local_eps for ep in log_proxy_eps):
+                hint_txt = (
+                    f"В текущих настройках системы порт {ep_str} уже не указан — вероятно, завис старый процесс "
+                    "language_server после отключения или перезапуска VPN/прокси. Полностью закройте Antigravity "
+                    "(включая все процессы language_server в Диспетчере задач) и запустите снова."
+                )
+            else:
+                hint_txt = (
+                    f"language_server не смог подключиться к локальному прокси {ep_str} (порт закрыт). "
+                    "Проверьте, запущен ли ваш VPN/прокси, проверьте системный прокси Windows и переменные "
+                    "HTTP_PROXY / HTTPS_PROXY / ALL_PROXY, затем полностью перезапустите Antigravity и language_server."
+                )
+            problems.append({
+                "code": "PROXY_CONNECTION_FAILED",
+                "severity": "error",
+                "title": f"Недоступен локальный прокси в логах Antigravity ({ep_str})",
+                "hint": hint_txt,
+            })
+        else:
+            problems.append({
+                "code": "PROXY_CONNECTION_FAILED",
+                "severity": "error",
+                "title": "Ошибка подключения через прокси в логах Antigravity",
+                "hint": "Проверьте доступность и настройки прокси (системный прокси ОС или HTTP_PROXY / HTTPS_PROXY / ALL_PROXY) и перезапустите Antigravity.",
+            })
+
+    non_proxy_err_lines = [ln for ln in joined_errors.splitlines() if not _is_proxy_error_line(ln)]
+    non_proxy_joined = "\n".join(non_proxy_err_lines)
+    if any(
+        k in non_proxy_joined
+        for k in (
+            "err_name_not_resolved",
+            "no such host",
+            "net_error=dns",
+            "server misbehaving",
+            "temporary failure in name resolution",
+            "err_ssl_protocol_error",
+            "err_connection_refused",
+            "err_connection_reset",
+            "err_timed_out",
+            "connection refused",
+            "connectex:",
+            "actively refused it",
+            "tls handshake timeout",
+            "i/o timeout",
+            "x509:",
+        )
+    ):
         problems.append({
             "code": "LOG_NETWORK_ERROR",
             "severity": "warn",
@@ -1811,6 +2176,7 @@ def analyze_antigravity_launch(roots=None, targets=None, check_network=True):
         recent_errors,
         recent_crashes,
         session_trace=session_trace,
+        proxy_info=device.get("proxy_info") if isinstance(device, dict) else None,
     )
     if legacy_traces and (legacy_traces.get("tasks") or legacy_traces.get("autostart_files")):
         problems.append({
@@ -1890,9 +2256,26 @@ def build_diagnostic_report(analysis=None, trigger_reason="", extra_notes=None):
         f"Локаль: {dev.get('locale', '—')}",
         f"Прокси (env): {'да' if dev.get('proxy_env') else 'нет'}",
     ]
+    pinfo = dev.get("proxy_info") if isinstance(dev.get("proxy_info"), dict) else None
+    if pinfo:
+        if pinfo.get("win_proxy_enabled"):
+            env_parts.append("Прокси (система): вкл")
+        if pinfo.get("pac_configured"):
+            env_parts.append("PAC: да")
     if dev.get("session_env"):
         env_parts.append(f"Графика: {dev['session_env']}")
     lines.append("  " + " | ".join(env_parts))
+    if pinfo and (pinfo.get("loopback") or pinfo.get("remote_configured")):
+        p_details = []
+        dead_set = {(d["endpoint"], d["source"]) for d in (pinfo.get("loopback_dead") or [])}
+        alive_set = {(a["endpoint"], a["source"]) for a in (pinfo.get("loopback_alive") or [])}
+        for item in pinfo.get("loopback") or []:
+            key = (item["endpoint"], item["source"])
+            st_lbl = "НЕ ОТВЕЧАЕТ" if key in dead_set else ("OK" if key in alive_set else "не проверен")
+            p_details.append(f"{item['endpoint']} ({item['source']}: {st_lbl})")
+        if pinfo.get("remote_configured"):
+            p_details.append(f"<remote-proxy> ({', '.join(pinfo.get('remote_sources') or [])})")
+        lines.append("  Прокси-детали: " + "; ".join(p_details))
     lines.append(f"  Сборка Antigravity 2.0: {dev.get('ag2_bundle_type', '—')}")
     lines.append("")
 
@@ -2278,6 +2661,12 @@ def classify_live_log_line(source_name, raw_line):
                 or "failed_precondition" in low_h
             ):
                 return {"kind": "error", "source": source_name, "title": "Отказ Google API в агенте IDE (IP/регион)", "line": body_h[:240]}
+            if _is_proxy_error_line(low_h):
+                ep_h = _extract_proxy_loopback_endpoint(body_h)
+                t_h = f"Недоступен локальный прокси ({ep_h}) в агенте IDE" if ep_h else "Ошибка прокси в агенте IDE (agy --hub)"
+                return {"kind": "error", "source": source_name, "title": t_h, "line": body_h[:240]}
+            if _is_dns_error_line(low_h):
+                return {"kind": "error", "source": source_name, "title": "Ошибка DNS (no such host) в агенте IDE", "line": body_h[:240]}
             if (
                 sev_h in ("E", "F")
                 or "failed to generate content" in low_h
@@ -2285,6 +2674,8 @@ def classify_live_log_line(source_name, raw_line):
                 or "rpc error:" in low_h
                 or "failed" in low_h
                 or "terminated" in low_h
+                or "connection refused" in low_h
+                or "connectex:" in low_h
             ):
                 return {"kind": "error", "source": source_name, "title": "Ошибка агента IDE (agy --hub)", "line": body_h[:240]}
             return None
@@ -2358,11 +2749,30 @@ def classify_live_log_line(source_name, raw_line):
     ]
     for needle, title in stage_rules:
         if needle in low:
-            if sev in ("E", "F") or "[error]" in low or "fail" in low:
+            if _is_proxy_error_line(low):
+                ep = _extract_proxy_loopback_endpoint(ln)
+                p_title = f"Недоступен локальный прокси ({ep}): {title}" if ep else f"Ошибка прокси: {title}"
+                return {"kind": "error", "source": source_name, "title": p_title, "line": ln[:240]}
+            if _is_dns_error_line(low):
+                return {"kind": "error", "source": source_name, "title": f"Ошибка DNS (no such host): {title}", "line": ln[:240]}
+            if (
+                sev in ("E", "F")
+                or "[error]" in low
+                or "fail" in low
+                or bool(_HTTP_ERROR_STATUS_RE.search(low))
+                or any(k in low for k in _STRICT_NET_ERROR_MARKERS)
+            ):
                 return {"kind": "error", "source": source_name, "title": f"Сбой: {title}", "line": ln[:240]}
             return {"kind": "stage", "source": source_name, "title": title, "line": ln[:240]}
 
     # 3. Сетевые ошибки, HTTP 4xx/5xx, падения процессов и любые glog E/F строки
+    if "onecollector" not in low:
+        if _is_proxy_error_line(low):
+            ep = _extract_proxy_loopback_endpoint(ln)
+            p_title = f"Недоступен локальный прокси ({ep})" if ep else "Ошибка подключения через прокси"
+            return {"kind": "error", "source": source_name, "title": p_title, "line": ln[:240]}
+        if _is_dns_error_line(low):
+            return {"kind": "error", "source": source_name, "title": "Ошибка DNS (no such host)", "line": ln[:240]}
     is_http_err = bool(_HTTP_ERROR_STATUS_RE.search(low))
     is_net_err = any(k in low for k in _NET_ERROR_MARKERS) and "onecollector" not in low
     is_crash = _has_nonzero_exit_code(low) or any(k in low for k in ("panic:", "fatal"))
@@ -2458,11 +2868,13 @@ def watch_antigravity_session(
                         try:
                             st_new = os.stat(p)
                             dev_ino_new = (st_new.st_dev, st_new.st_ino)
+                            init_offset = st_new.st_size if st_new.st_mtime < (started - 5.0) else 0
                         except OSError:
                             dev_ino_new = (0, 0)
+                            init_offset = 0
                         watch_map[label] = {
                             "path": p,
-                            "offset": 0,
+                            "offset": init_offset,
                             "dev_ino": dev_ino_new,
                             "stalled_partial": False,
                         }
@@ -2611,7 +3023,7 @@ def watch_antigravity_session(
                     if len(events) > 1000:
                         del events[:-500]
                     if ev["kind"] == "error":
-                        log_line = f"[Монитор · {label}] {ev['title']}: {ev['line'][:160]}"
+                        log_line = f"[Монитор · {label}] {ev['title']}: {ev['line'][:220]}"
                     elif ev["kind"] == "update":
                         log_line = f"[Обновление · {label}] {ev['title']}"
                     else:

@@ -593,6 +593,288 @@ class TestDiagnosticsPrivacyAndEdgeCases(unittest.TestCase):
         self.assertEqual(ev_hub_451["kind"], "error")
         self.assertIn("IP/регион", ev_hub_451["title"])
 
+    def test_sanitize_redacts_proxy_url_credentials_and_auth_headers(self):
+        jwt_tok = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sigValue123456"
+        raw = (
+            "proxyconnect tcp: http://alice:MySecretPass@proxy.corp.local:8080\n"
+            "socks5h://bob:topsecret@10.20.30.40:1080\n"
+            "Authorization: Bearer secretAccessTok123\n"
+            "Proxy-Authorization: Basic dXNlcjpwYXNz\n"
+            f"Authorization: Bearer {jwt_tok}\n"
+            "basic settings enabled and default config ok\n"
+        )
+        cleaned = diagnostics.sanitize_text(raw)
+        for leak in ("alice", "MySecretPass", "bob", "topsecret", "10.20.30.40", "secretAccessTok123", "dXNlcjpwYXNz", jwt_tok):
+            self.assertNotIn(leak, cleaned, f"Sanitizer leaked: {leak}")
+        self.assertIn("http://<CREDENTIALS>@proxy.corp.local:8080", cleaned)
+        self.assertIn("socks5h://<CREDENTIALS>@<IP>:1080", cleaned)
+        self.assertIn("Authorization: Bearer <REDACTED>", cleaned)
+        self.assertIn("Proxy-Authorization: Basic <REDACTED>", cleaned)
+        self.assertIn("Authorization: Bearer <JWT_REDACTED>", cleaned)
+        self.assertIn("basic settings enabled and default config ok", cleaned)
+
+    def test_plugin_sidecar_noise_ignored_and_does_not_suppress_proxy_autoreport(self):
+        sidecar_1 = "E1206 22:49:13.100 1 sidecar.go:42] Sidecar android-cli-plugin/compose-preview exited with error: sidecar process failed: exit status 1"
+        sidecar_2 = "E1206 22:49:14.100 1 sidecar.go:42] Sidecar android-cli-plugin/device-hub exited with error: sidecar process failed: exit status 1"
+        self.assertIsNone(diagnostics.classify_live_log_line("LS", sidecar_1))
+        self.assertIsNone(diagnostics.classify_live_log_line("LS", sidecar_2))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ag2_logs = root / "ag2" / "logs"
+            ag2_logs.mkdir(parents=True)
+            ls_log = ag2_logs / "language_server.log"
+            ls_log.write_text("", encoding="utf-8")
+            roots = {"ag2": str(root / "ag2"), "ide": str(root / "ide"), "gemini": str(root / "gemini")}
+
+            seen = []
+            reports = []
+            stop_ev = threading.Event()
+            proxy_line = (
+                'E1206 22:49:25.100 1 auth.go:99] Error: Post "https://oauth2.googleapis.com/token": '
+                "proxyconnect tcp: dial tcp 127.0.0.1:53129: connectex: No connection could be made because the target machine actively refused it.\n"
+            )
+
+            def _writer():
+                time.sleep(0.08)
+                with open(ls_log, "a", encoding="utf-8") as f:
+                    f.write(sidecar_1 + "\n")
+                    f.write(sidecar_2 + "\n")
+                time.sleep(0.10)
+                with open(ls_log, "a", encoding="utf-8") as f:
+                    f.write(proxy_line)
+                time.sleep(0.16)
+                stop_ev.set()
+
+            t = threading.Thread(target=_writer, daemon=True)
+            t.start()
+            with (
+                mock.patch.object(diagnostics, "append_guard_log"),
+                mock.patch.object(diagnostics, "append_session_trace"),
+                mock.patch.object(
+                    diagnostics,
+                    "export_diagnostic_report",
+                    return_value={"ok": True, "report_text": "rep", "report_path": "r.txt", "saved": True, "copied": True},
+                ) as mock_exp,
+            ):
+                res = diagnostics.watch_antigravity_session(
+                    on_event=seen.append,
+                    on_error_report=lambda rep, ev: reports.append(ev),
+                    stop_event=stop_ev,
+                    poll_interval=0.04,
+                    roots=roots,
+                    use_lock=False,
+                    quiet_lifecycle=True,
+                )
+            t.join(timeout=2)
+            self.assertTrue(res["auto_reported"])
+            self.assertEqual(mock_exp.call_count, 1)
+            self.assertEqual(len(seen), 1)
+            self.assertIn("127.0.0.1:53129", reports[0]["title"])
+            self.assertIn("прокси", reports[0]["title"].lower())
+
+    def test_proxy_and_dns_live_classification_and_stage_errors(self):
+        ev_v4 = diagnostics.classify_live_log_line(
+            "LS",
+            'E1206 22:49:25.100 1 auth.go:99] Error: Post "https://oauth2.googleapis.com/token": '
+            "proxyconnect tcp: dial tcp 127.0.0.1:53129: connectex: No connection could be made because the target machine actively refused it.",
+        )
+        self.assertEqual(ev_v4["kind"], "error")
+        self.assertIn("127.0.0.1:53129", ev_v4["title"])
+
+        ev_v6 = diagnostics.classify_live_log_line(
+            "LS",
+            'E1206 22:49:25.100 1 auth.go:99] Post "https://oauth2.googleapis.com/token": '
+            "proxyconnect tcp: dial tcp [::1]:10808: connect: connection refused",
+        )
+        self.assertEqual(ev_v6["kind"], "error")
+        self.assertIn("[::1]:10808", ev_v6["title"])
+
+        # Info-level CloudCode loadCodeAssist with DNS `no such host` MUST be an error with "DNS" in title, never a green stage
+        ev_dns_cc = diagnostics.classify_live_log_line(
+            "LS",
+            'I1206 22:49:26.100 1 cc.go:50] Post "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": '
+            "dial tcp: lookup cloudcode-pa.googleapis.com: no such host",
+        )
+        self.assertEqual(ev_dns_cc["kind"], "error")
+        self.assertIn("DNS", ev_dns_cc["title"])
+
+        ev_hub_proxy = diagnostics.classify_live_log_line(
+            "IDE/agent",
+            '2026-12-06 22:49:25.000 [error] [Extension Host] [HUB STDERR] E1206 22:49:25.000 1 a.go:1] '
+            'Post "https://oauth2.googleapis.com/token": proxyconnect tcp: dial tcp 127.0.0.1:53129: connect: connection refused',
+        )
+        self.assertEqual(ev_hub_proxy["kind"], "error")
+        self.assertIn("127.0.0.1:53129", ev_hub_proxy["title"])
+
+        ls_lines = [
+            "I1206 22:49:13.000 1 server.go:1] Starting language server process",
+            "I1206 22:49:13.100 1 server.go:2] Auth succeeded, refreshing features",
+            "E1206 22:49:13.200 1 sidecar.go:9] Sidecar android-cli-plugin/compose-preview exited with error: sidecar process failed: exit status 1",
+            'I1206 22:49:20.000 1 cc.go:50] Post "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": dial tcp: lookup cloudcode-pa.googleapis.com: no such host',
+            'E1206 22:49:25.000 1 auth.go:99] Post "https://oauth2.googleapis.com/token": proxyconnect tcp: dial tcp 127.0.0.1:53129: connectex: No connection could be made because the target machine actively refused it.',
+        ]
+        stages, errs, _ = diagnostics._parse_ag2_stages([], ls_lines)
+        by_id = {s["id"]: s for s in stages}
+        self.assertEqual(by_id["ag2_auth_result"]["status"], "error")
+        self.assertIn("127.0.0.1:53129", by_id["ag2_auth_result"]["detail"])
+        self.assertEqual(by_id["ag2_cloudcode"]["status"], "error")
+        self.assertFalse(any("android-cli-plugin" in e for e in errs))
+        self.assertTrue(any("127.0.0.1:53129" in e for e in errs))
+
+    def test_inspect_proxy_configuration_privacy_and_problem_classification(self):
+        import socket as _sock
+
+        with _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM) as srv:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            alive_port = srv.getsockname()[1]
+
+            # Find a guaranteed-unused ephemeral port by binding and closing
+            tmp_s = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+            tmp_s.bind(("127.0.0.1", 0))
+            dead_port = tmp_s.getsockname()[1]
+            tmp_s.close()
+
+            fake_win = {
+                "enabled": True,
+                "server": f"http=127.0.0.1:{alive_port};https=127.0.0.1:{dead_port}",
+                "pac": True,
+            }
+            clean_env = {
+                "HTTPS_PROXY": "http://secretuser:secretpass@corp.example.com:8080",
+            }
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch.object(diagnostics, "_read_windows_system_proxy", return_value=fake_win),
+            ):
+                pinfo = diagnostics.inspect_proxy_configuration(probe=True, probe_timeout=0.35)
+
+        serialized = str(pinfo)
+        for secret in ("secretuser", "secretpass", "corp.example.com"):
+            self.assertNotIn(secret, serialized)
+        self.assertTrue(pinfo["win_proxy_enabled"])
+        self.assertTrue(pinfo["pac_configured"])
+        self.assertTrue(pinfo["remote_configured"])
+        self.assertEqual([x["endpoint"] for x in pinfo["loopback_alive"]], [f"127.0.0.1:{alive_port}"])
+        self.assertEqual([x["endpoint"] for x in pinfo["loopback_dead"]], [f"127.0.0.1:{dead_port}"])
+
+        # 1. Dead configured proxy surfaces PROXY_CONNECTION_FAILED naming endpoint & source
+        probs_dead = diagnostics.classify_problems([], {"ok": True}, [], [], [], proxy_info=pinfo)
+        p_dead = next(p for p in probs_dead if p["code"] == "PROXY_CONNECTION_FAILED")
+        self.assertIn(f"127.0.0.1:{dead_port}", p_dead["title"])
+        self.assertIn("Windows", p_dead["title"])
+
+        # 2. Proxy error in logs whose port is NO LONGER configured -> points to stale language_server, no duplicate LOG_NETWORK_ERROR
+        empty_proxy = {
+            "env_vars": [],
+            "win_proxy_enabled": False,
+            "pac_configured": False,
+            "loopback": [],
+            "loopback_alive": [],
+            "loopback_dead": [],
+            "remote_configured": False,
+            "remote_sources": [],
+        }
+        proxy_err = [
+            '[AG2 language_server.log] [E] Post "https://oauth2.googleapis.com/token": proxyconnect tcp: dial tcp 127.0.0.1:53129: connectex: No connection could be made because the target machine actively refused it.'
+        ]
+        probs_stale = diagnostics.classify_problems([], {"ok": True}, [], [], proxy_err, proxy_info=empty_proxy)
+        codes_stale = {p["code"] for p in probs_stale}
+        self.assertIn("PROXY_CONNECTION_FAILED", codes_stale)
+        self.assertNotIn("LOG_NETWORK_ERROR", codes_stale)
+        stale_prob = next(p for p in probs_stale if p["code"] == "PROXY_CONNECTION_FAILED")
+        self.assertIn("language_server", stale_prob["hint"])
+
+        # 3. Both proxyconnect AND no such host -> both codes reported
+        both_errs = proxy_err + [
+            '[AG2 language_server.log] [E] Post "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": dial tcp: lookup cloudcode-pa.googleapis.com: no such host'
+        ]
+        probs_both = diagnostics.classify_problems([], {"ok": True}, [], [], both_errs, proxy_info=empty_proxy)
+        codes_both = {p["code"] for p in probs_both}
+        self.assertIn("PROXY_CONNECTION_FAILED", codes_both)
+        self.assertIn("LOG_NETWORK_ERROR", codes_both)
+
+        # 4. Report renders proxy summary without leaking remote host
+        fake_analysis = {
+            "summary": "ok",
+            "device": {
+                "os": "Windows",
+                "form_factor": "ПК",
+                "device_model": "Test",
+                "cpu": "x64",
+                "ram_gb": "16 ГБ",
+                "run_mode": "source",
+                "admin": False,
+                "locale": "ru_RU",
+                "proxy_env": True,
+                "proxy_info": pinfo,
+                "ag2_bundle_type": "—",
+            },
+            "problems": probs_dead,
+            "targets": [],
+            "protected": [],
+            "guard": {"enabled": False, "method": "—"},
+        }
+        rep_txt = diagnostics.build_diagnostic_report(analysis=fake_analysis)
+        self.assertIn("Прокси (система): вкл", rep_txt)
+        self.assertIn("PAC: да", rep_txt)
+        self.assertIn(f"127.0.0.1:{dead_port} (системный прокси Windows: НЕ ОТВЕЧАЕТ)", rep_txt)
+        self.assertIn("<remote-proxy>", rep_txt)
+        self.assertNotIn("corp.example.com", rep_txt)
+
+    def test_watch_session_skips_stale_preexisting_log_file_added_mid_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ag2_logs = root / "ag2" / "logs"
+            ag2_logs.mkdir(parents=True)
+            stale_log = ag2_logs / "main.log"
+            stale_log.write_text("[2026-12-01 01:00:00] [info] Starting app (v2.30.0)\n", encoding="utf-8")
+            old_ts = time.time() - 120.0
+            os.utime(stale_log, (old_ts, old_ts))
+
+            state = {"visible": False}
+            real_discover = diagnostics.discover_antigravity_log_sources
+
+            def _discover(roots=None):
+                res = real_discover(roots=roots)
+                if not state["visible"]:
+                    res["ag2_main"] = None
+                return res
+
+            seen = []
+            stop_ev = threading.Event()
+            roots = {"ag2": str(root / "ag2"), "ide": str(root / "ide"), "gemini": str(root / "gemini")}
+
+            def _driver():
+                time.sleep(0.06)
+                state["visible"] = True
+                time.sleep(0.10)
+                with open(stale_log, "a", encoding="utf-8") as f:
+                    f.write("[2026-12-06 22:50:00] [info] [AutoUpdater] Update available: 2.38.0\n")
+                time.sleep(0.12)
+                stop_ev.set()
+
+            t = threading.Thread(target=_driver, daemon=True)
+            t.start()
+            with (
+                mock.patch.object(diagnostics, "discover_antigravity_log_sources", side_effect=_discover),
+                mock.patch.object(diagnostics, "append_guard_log"),
+                mock.patch.object(diagnostics, "append_session_trace"),
+            ):
+                diagnostics.watch_antigravity_session(
+                    on_event=seen.append,
+                    stop_event=stop_ev,
+                    poll_interval=0.03,
+                    roots=roots,
+                    use_lock=False,
+                    quiet_lifecycle=True,
+                )
+            t.join(timeout=2)
+            titles = [ev["title"] for ev in seen]
+            self.assertNotIn("Старт Antigravity 2.0", titles)
+            self.assertTrue(any("2.38.0" in title for title in titles))
+
 
 if __name__ == "__main__":
     unittest.main()
