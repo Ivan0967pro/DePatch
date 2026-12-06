@@ -500,9 +500,9 @@ jobs:
             > **Про VPN / DNS:** DePatch убирает локальную проверку аккаунта/региона в приложении (которая мешает войти даже с VPN). Для запросов моделей к серверам Google API из неподдерживаемых регионов всё равно нужен VPN или рабочий DNS-прокси.
 
             ### Что нового в `${{ github.ref_name }}`
-            - **Диагностика прокси и DNS (`PROXY_CONNECTION_FAILED`):** распознаёт недоступный локальный прокси (`proxyconnect` / `connectex` / системный прокси Windows и `HTTP(S)_PROXY`) и ошибки `no such host` на этапах авторизации и `loadCodeAssist`, различая мёртвый настроенный прокси и зависший `language_server`.
-            - **Чистый живой монитор без шума `Sidecar`:** фильтрует циклические падения sidecar-процессов плагинов (`android-cli-plugin` и др.), чтобы не перехватывать авто-отчёт до реальной ошибки, и не перечитывает старые логи при первом подхвате.
-            - **Усиленный санитайзер отчётов (`sanitize_text`):** маскирует учётные данные в URL (`http/https/socks/ftp/ssh`) и заголовки `Authorization: Bearer` / `Proxy-Authorization: Basic` (**121** автотест).
+            - **Чище отчёт о прокси на Windows/Linux/macOS (`inspect_proxy_configuration`):** убраны дубли одинаковых env-переменных в разном регистре (`HTTP(S)_PROXY`/`http(s)_proxy`, `ALL_PROXY`/`all_proxy`) при сохранении различающихся значений на POSIX.
+            - **Точнее санитайзер URL (`sanitize_text`):** исключены `?` и `#` из userinfo по RFC 3986 (`https://example.com?email=alice@corp.com` → `https://example.com?email=<EMAIL>`).
+            - **Включает все улучшения `v1.0.4`:** диагностика мёртвого локального прокси и DNS (`PROXY_CONNECTION_FAILED`), фильтрация спама `Sidecar` сторонних плагинов, защита от вычитки старых логов и редакция `Authorization: Bearer` / `Proxy-Authorization: Basic` (**121** автотест).
 
             ### Основные возможности
             - **Двойная защита входа Antigravity 2.0 (`hasValidAuth` + `onboardUser`):** снимает и локальную проверку `Sorry, this account is ineligible`, и сбой первичной активации *«There was an unexpected issue setting up your account / Gemini Code Assist for individuals»* (`PERMISSION_DENIED · UNSUPPORTED_LOCATION`) — OAuth-токен больше не сбрасывается.

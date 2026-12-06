@@ -601,6 +601,8 @@ class TestDiagnosticsPrivacyAndEdgeCases(unittest.TestCase):
             "Authorization: Bearer secretAccessTok123\n"
             "Proxy-Authorization: Basic dXNlcjpwYXNz\n"
             f"Authorization: Bearer {jwt_tok}\n"
+            "https://example.com?email=alice@corp.com\n"
+            "https://unpkg.com/@scope/pkg\n"
             "basic settings enabled and default config ok\n"
         )
         cleaned = diagnostics.sanitize_text(raw)
@@ -611,6 +613,8 @@ class TestDiagnosticsPrivacyAndEdgeCases(unittest.TestCase):
         self.assertIn("Authorization: Bearer <REDACTED>", cleaned)
         self.assertIn("Proxy-Authorization: Basic <REDACTED>", cleaned)
         self.assertIn("Authorization: Bearer <JWT_REDACTED>", cleaned)
+        self.assertIn("https://example.com?email=<EMAIL>", cleaned)
+        self.assertIn("https://unpkg.com/@scope/pkg", cleaned)
         self.assertIn("basic settings enabled and default config ok", cleaned)
 
     def test_plugin_sidecar_noise_ignored_and_does_not_suppress_proxy_autoreport(self):
@@ -822,6 +826,32 @@ class TestDiagnosticsPrivacyAndEdgeCases(unittest.TestCase):
         self.assertIn(f"127.0.0.1:{dead_port} (системный прокси Windows: НЕ ОТВЕЧАЕТ)", rep_txt)
         self.assertIn("<remote-proxy>", rep_txt)
         self.assertNotIn("corp.example.com", rep_txt)
+
+        # 5. Case-variant env vars with identical value deduplicate on Windows and POSIX
+        dup_env = {
+            "ALL_PROXY": "socks5://127.0.0.1:10808",
+            "all_proxy": "socks5://127.0.0.1:10808",
+        }
+        with (
+            mock.patch.dict(os.environ, dup_env, clear=True),
+            mock.patch.object(diagnostics, "_read_windows_system_proxy", return_value={"enabled": False, "server": "", "pac": False}),
+        ):
+            p_dup = diagnostics.inspect_proxy_configuration(probe=False)
+        self.assertEqual(p_dup["env_vars"], ["ALL_PROXY"])
+        self.assertEqual(p_dup["loopback"], [{"endpoint": "127.0.0.1:10808", "source": "env ALL_PROXY"}])
+
+        # Distinct values for upper vs lower case env vars are both preserved when os.environ is case-sensitive
+        fake_posix_env = {
+            "HTTP_PROXY": "http://127.0.0.1:7890",
+            "http_proxy": "http://127.0.0.1:8080",
+        }
+        with (
+            mock.patch.object(diagnostics.os, "environ", fake_posix_env),
+            mock.patch.object(diagnostics, "_read_windows_system_proxy", return_value={"enabled": False, "server": "", "pac": False}),
+        ):
+            p_diff = diagnostics.inspect_proxy_configuration(probe=False)
+        self.assertEqual(p_diff["env_vars"], ["HTTP_PROXY", "http_proxy"])
+        self.assertEqual([x["endpoint"] for x in p_diff["loopback"]], ["127.0.0.1:7890", "127.0.0.1:8080"])
 
     def test_watch_session_skips_stale_preexisting_log_file_added_mid_run(self):
         with tempfile.TemporaryDirectory() as tmp:

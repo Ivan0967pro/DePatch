@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+## [1.0.5] - 2026-12-06
+
+### Fixed
+- **Дедупликация регистрозависимых env-переменных прокси (`inspect_proxy_configuration`):** исключены дубли одинаковых записей (`ALL_PROXY` / `all_proxy`, `HTTP_PROXY` / `http_proxy`, `HTTPS_PROXY` / `https_proxy`) в отчёте на Windows (где `os.environ` регистронезависим) и при одинаковом экспорте на Linux/macOS; различные значения в верхнем и нижнем регистре на POSIX по-прежнему сохраняются оба.
+- **Точная граница userinfo в URL (`sanitize_text`):** в `_URL_CREDENTIALS_RE` исключены `?` и `#` по RFC 3986 — URL вида `https://example.com?email=alice@corp.com` теперь сохраняют путь/параметр и корректно маскируют только e-mail (`https://example.com?email=<EMAIL>`).
+
 ## [1.0.4] - 2026-12-06
 
 ### Fixed & Improved
@@ -230,7 +236,8 @@
 ### Added
 - Кроссплатформенные лаунчеры (`run_windows.bat`, `run_ubuntu.sh`, `run_linux.sh`, `run_macos.command`), набор юнит-тестов и GitHub Actions CI/CD для Windows, Linux и macOS.
 
-[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.4...HEAD
+[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.5...HEAD
+[1.0.5]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.1...v1.0.2

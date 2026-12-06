@@ -48,7 +48,7 @@ def save_config(cfg):
 
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _URL_CREDENTIALS_RE = re.compile(
-    r"(?i)\b((?:https?|socks(?:4a?|5h?)?|ftp|ssh|sftp|scp)://)([^/@\s\"']+)@"
+    r"(?i)\b((?:https?|socks(?:4a?|5h?)?|ftp|ssh|sftp|scp)://)([^/@?#\s\"']+)@"
 )
 _REMOTE_AUTHORITY_HEX_RE = re.compile(
     r"(?i)\b(ssh-remote|wsl|dev-container|attached-container|tunnel)(\+|%2b)[0-9a-fA-F]{8,}"
@@ -758,11 +758,17 @@ def inspect_proxy_configuration(probe=True, probe_timeout=0.35):
     """
     env_vars = []
     entries = []
+    seen_env_vals = set()
     for k in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"):
         val = os.environ.get(k)
         if val and val.strip():
+            val_clean = val.strip()
+            env_sig = (k.upper(), val_clean)
+            if env_sig in seen_env_vals:
+                continue
+            seen_env_vals.add(env_sig)
             env_vars.append(k)
-            entries.extend(_parse_proxy_entry(val, f"env {k}", allow_scheme_map=False))
+            entries.extend(_parse_proxy_entry(val_clean, f"env {k}", allow_scheme_map=False))
 
     win_cfg = _read_windows_system_proxy()
     win_proxy_enabled = bool(win_cfg.get("enabled") and win_cfg.get("server"))
