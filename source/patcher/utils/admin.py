@@ -33,13 +33,15 @@ _PRESERVED_POSIX_ENV_KEYS = (
 _MEI_SEGMENT_RE = re.compile(r"(?i)(?:^|[\\/])_mei[0-9a-f]{4,}(?:[\\/]|$)")
 
 
-def clean_pyinstaller_env(base_env=None):
+def clean_pyinstaller_env(base_env=None, reset_pyi=True):
     """Возвращает копию окружения без внутренних переменных PyInstaller `--onefile`.
 
-    PyInstaller 6.22+ проверяет `_PYI_PARENT_PROCESS_LEVEL` / `_PYI_APPLICATION_HOME_DIR`
-    при запуске дочернего `--onefile` бинарника: если исходный родительский процесс уже
-    завершился (самообновление, фоновый `--guard`, повышение прав), загрузчик падает с
-    `Security validation failure: invalid originating onefile parent process (PID not found)!`.
+    PyInstaller 6.9+ отслеживает `_PYI_PARENT_PROCESS_LEVEL` / `_PYI_APPLICATION_HOME_DIR`
+    при запуске дочернего `--onefile` бинарника (а 6.22.1+ дополнительно валидирует PID
+    исходного родителя): если родительский процесс уже завершился (самообновление, фоновый
+    `--guard`, повышение прав), загрузчик падает с `Security validation failure` или
+    `Failed to load Python DLL`. Дополнительно выставляет официальный флаг
+    `PYINSTALLER_RESET_ENVIRONMENT=1` для гарантированного чистого старта нового экземпляра.
     """
     env = dict(os.environ if base_env is None else base_env)
     for key in list(env.keys()):
@@ -80,6 +82,9 @@ def clean_pyinstaller_env(base_env=None):
         in_current_mei = bool(mei_norm and (val_norm == mei_norm or val_norm.startswith(mei_norm + os.sep)))
         if in_current_mei or _MEI_SEGMENT_RE.search(raw_val):
             env.pop(tk_key, None)
+
+    if reset_pyi:
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
 
     return env
 
@@ -186,10 +191,13 @@ def run_as_admin(gui_mode=False):
 
     executable, args_str, cwd = build_windows_admin_command(gui_mode=gui_mode)
     saved_pyi = {}
+    had_reset = "PYINSTALLER_RESET_ENVIRONMENT" in os.environ
+    prev_reset = os.environ.get("PYINSTALLER_RESET_ENVIRONMENT")
     for key in list(os.environ.keys()):
         ku = key.upper()
         if ku.startswith("_PYI_") or ku in ("_MEIPASS", "_MEIPASS2"):
             saved_pyi[key] = os.environ.pop(key)
+    os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
     try:
         shell32 = ctypes.windll.shell32
         shell32.ShellExecuteW.argtypes = [
@@ -208,6 +216,10 @@ def run_as_admin(gui_mode=False):
     finally:
         for key, val in saved_pyi.items():
             os.environ[key] = val
+        if had_reset:
+            os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = prev_reset
+        else:
+            os.environ.pop("PYINSTALLER_RESET_ENVIRONMENT", None)
 
 
 def build_posix_elevation_cmd(argv=None, gui_mode=False):

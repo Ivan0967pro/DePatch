@@ -5,36 +5,24 @@
 
 ## [Unreleased]
 
-## [1.0.6] - 2026-12-06
+## [1.1.0] - 2026-12-06
 
-### Fixed
-- **Исправлен сбой автоперезапуска PyInstaller 6.22+ (`Security validation failure: invalid originating onefile parent process (PID not found)!`):**
-  - В `utils/admin.py` добавлен `clean_pyinstaller_env()` — очищает `_PYI_*`, `_MEIPASS`/`_MEIPASS2`, восстанавливает `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH` / `LIBPATH` из `*_ORIG` (или удаляет сегмент `sys._MEIPASS`) и убирает `TCL_LIBRARY` / `TK_LIBRARY` / `PYTHONHOME`, указывающие внутрь временного каталога `_MEI<hex>`.
-  - Очистка окружения подключена во всех точках перезапуска и фонового запуска: `_spawn_windows_self_replace()` (плюс дублирующая очистка `Env:_PYI_*` / `_MEIPASS*` в PowerShell перед `Start-Process`), POSIX-перезапуск `perform_self_update()`, `_relaunch_source_process()`, `sync_desktop_shortcuts()`, все 4 резервных `subprocess.Popen` в `guard.install_autostart()`, `run_as_admin()` (`ShellExecuteW`) и скрипт деинсталлятора в `uninstall.py`.
-  - *Примечание при обновлении с `v1.0.3`–`v1.0.5` кнопкой «Обновить»:* скрипт перезапуска запускается ещё из старого `.exe`, поэтому диалог может показаться один последний раз (сам файл на диске обновится успешно); начиная с `v1.0.6` и при установке через `quick_install_*.ps1/sh` перезапуск проходит без ошибки.
-- **Устранена обрезка кнопок в нижней панели GUI (`gui/app.py`):** футер переведён на 2 компактные строки — строка статуса занимает всю ширину окна (с автопереносом `wraplength`), а правые ссылки (`Вернуть мой DNS`, `Проверить сеть`, `Очистить следы`, `Проверить обновления`, `Удалить DePatch`, `GitHub`) больше не сдвигаются и не обрезаются длинным текстом статуса даже при минимальной ширине окна `700 px`.
-- **Фильтрация фонового шума WebChannel (`diagnostics.py`):** в `_is_benign_ls_noise()` добавлено исключение для `[remote-control-...] WebChannel error callback triggered`, чтобы штатный фоновый реконнект при работающем чате не вызывал ложный авто-отчёт.
-- **Тесты:** добавлен `test_clean_pyinstaller_env_and_relaunch_sanitization` (включая проверку сгенерированного PowerShell-скрипта через AST PowerShell 5.1), проверки `WebChannel` и геометрическая проверка футера GUI (всего **122** теста).
-
-## [1.0.5] - 2026-12-06
-
-### Fixed
-- **Дедупликация регистрозависимых env-переменных прокси (`inspect_proxy_configuration`):** исключены дубли одинаковых записей (`ALL_PROXY` / `all_proxy`, `HTTP_PROXY` / `http_proxy`, `HTTPS_PROXY` / `https_proxy`) в отчёте на Windows (где `os.environ` регистронезависим) и при одинаковом экспорте на Linux/macOS; различные значения в верхнем и нижнем регистре на POSIX по-прежнему сохраняются оба.
-- **Точная граница userinfo в URL (`sanitize_text`):** в `_URL_CREDENTIALS_RE` исключены `?` и `#` по RFC 3986 — URL вида `https://example.com?email=alice@corp.com` теперь сохраняют путь/параметр и корректно маскируют только e-mail (`https://example.com?email=<EMAIL>`).
-
-## [1.0.4] - 2026-12-06
-
-### Fixed & Improved
-- **Диагностика мёртвого локального прокси и сбоев DNS (`diagnostics.py`):**
-  - Добавлен read-only анализатор `inspect_proxy_configuration()` (проверяет `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` и системный прокси Windows `ProxyEnable`/`ProxyServer`/PAC в реестре, пингует только loopback-порты и выводит статус в отчёт без раскрытия внешних хостов и логинов/паролей).
+### Added & Improved
+- **Диагностика прокси и сбоев DNS (`diagnostics.py`):**
+  - Добавлен read-only анализатор `inspect_proxy_configuration()`: проверяет `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (с дедупликацией регистронезависимых дублей на Windows и одинаковых пар на POSIX, сохраняя различающиеся значения) и системный прокси Windows (`ProxyEnable`/`ProxyServer`/PAC в реестре), пингует только loopback-порты и выводит статус в отчёт без раскрытия внешних хостов и учётных данных.
   - Добавлен код проблемы **`PROXY_CONNECTION_FAILED`**: распознаёт `proxyconnect`, `connectex`, `err_proxy_connection_failed`, `err_tunnel_connection_failed` и `HTTP 407`, разделяя недоступный системный/env-прокси и устаревший порт в зависшем `language_server` без дублирования `LOG_NETWORK_ERROR`.
-  - В живом мониторе (`classify_live_log_line`), `_parse_ag2_stages` и `_parse_ide_stages` (`auth.log`, `cloudcode.log`, `[hub stderr]`) точно выделяются сбои локального прокси (`127.x`/`localhost`/`[::1]`), DNS (`no such host`, `err_name_not_resolved`) и обновления OAuth-токена (`oauth2.googleapis.com/token`), а `I`-строки `loadCodeAssist` с сетевыми ошибками больше не засчитываются как успешный этап.
-- **Умный монитор логов без шума плагинов и старых событий:**
-  - В `_is_benign_ls_noise` отфильтрованы падения sidecar-процессов сторонних плагинов (`Sidecar <plugin>/<name> exited with error`, например `android-cli-plugin`), из-за которых авто-отчёт срабатывал раньше времени и пропускал реальную ошибку сети/входа.
-  - При подхвате уже существовавшего старого лог-файла (`mtime < started - 5.0`) чтение стартует с `st_size`, а лимит строки ошибки в журнале расширен со 160 до 220 символов.
-- **Усиление приватности отчётов (`sanitize_text`):**
-  - Расширена маскировка учётных данных в URL (`http://`, `https://`, `socks4/4a/5/5h://`, `ftp://`, `ssh/sftp/scp://`) до запуска email-фильтра и исправлена редакция заголовков `Authorization: Bearer ...` / `Proxy-Authorization: Basic ...`.
-- **Тесты:** добавлено 5 герметичных тестов диагностики, прокси-конфигурации и приватности (всего **121** юнит- и бенчмарк-тест).
+  - В `classify_live_log_line()`, `_parse_ag2_stages()` и `_parse_ide_stages()` (`auth.log`, `cloudcode.log`, `[hub stderr]`) точно выделяются сбои локального прокси (`127.x`/`localhost`/`[::1]`), DNS (`no such host`, `err_name_not_resolved`) и обновления OAuth-токена (`oauth2.googleapis.com/token`), а `I`-строки `loadCodeAssist` с сетевыми ошибками больше не засчитываются как успешный этап.
+- **Версионированные имена файлов в GitHub Releases (`build-python.yml`, `utils/update.py`):** релизные бинарники и архивы теперь включают версию (`DePatch_v1.1.0_Windows_x64.exe`, `DePatch_v1.1.0_macOS`, `DePatch_v1.1.0_Linux_x64` и т.д.); бинарные алиасы без версии сохранены с теми же SHA-256 для совместимости автообновления с `v1.0.x` и 1-click установщиков, а `select_release_asset()` поддерживает оба формата (приоритет у версионированного).
+- **Тесты:** добавлено 6 новых герметичных тестов диагностики, приватности, геометрии футера и очистки окружения PyInstaller с проверкой AST PowerShell 5.1 (всего **122** теста).
+
+### Fixed
+- **Надёжный автоперезапуск PyInstaller 6.9+ / 6.22+ (`PYINSTALLER_RESET_ENVIRONMENT=1` + `clean_pyinstaller_env()`):**
+  - В `utils/admin.py` добавлен `clean_pyinstaller_env()`: очищает `_PYI_*`, `_MEIPASS`/`_MEIPASS2`, выставляет официальный `PYINSTALLER_RESET_ENVIRONMENT=1`, восстанавливает `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH` / `LIBPATH` из `*_ORIG` (или удаляет сегмент `sys._MEIPASS`) и убирает `TCL_LIBRARY` / `TK_LIBRARY` / `PYTHONHOME`, указывающие внутрь `_MEI<hex>`.
+  - Подключено во всех точках перезапуска и фонового запуска: `_spawn_windows_self_replace()` (плюс дублирующая очистка `Env:_PYI_*` / `_MEIPASS*` и `$env:PYINSTALLER_RESET_ENVIRONMENT = '1'` в PowerShell перед `Start-Process`), POSIX-перезапуск `perform_self_update()`, `_relaunch_source_process()`, `sync_desktop_shortcuts()`, все 4 резервных `subprocess.Popen` в `guard.install_autostart()`, `run_as_admin()` (`ShellExecuteW`) и скрипт деинсталлятора в `uninstall.py`.
+  - *Переход с уже установленного `v1.0.3`:* сам бинарник и ярлыки обновляются корректно; при автоперезапуске из старого `v1.0.3` кнопкой «Обновить» диалог PyInstaller может появиться один последний раз (достаточно нажать OK и открыть ярлык `DePatch`, либо обновиться через `quick_install_*.ps1/sh`). Начиная с `v1.1.0` автоперезапуск работает без ошибки.
+- **Устранена обрезка кнопок в нижней панели GUI (`gui/app.py`):** футер переведён на 2 компактные строки — строка статуса занимает всю ширину окна (с автопереносом `wraplength`), а все правые ссылки (`Вернуть мой DNS`, `Проверить сеть`, `Очистить следы`, `Проверить обновления`, `Удалить DePatch`, `GitHub`) не обрезаются даже при минимальной ширине `700 px`.
+- **Чистый живой монитор логов (`diagnostics.py`):** отфильтрованы падения sidecar-процессов сторонних плагинов (`Sidecar <plugin>/<name> exited with error`, например `android-cli-plugin`) и фоновый реконнект `[remote-control-...] WebChannel error callback triggered`; при подхвате старого лог-файла (`mtime < started - 5.0`) чтение стартует с `st_size`; лимит строки ошибки в журнале расширен со 160 до 220 символов.
+- **Усиление приватности отчётов (`sanitize_text`):** маскировка учётных данных в URL (`http/https/socks4/4a/5/5h/ftp/ssh/sftp/scp`) с соблюдением границ `?`/`#` по RFC 3986 до запуска email-фильтра (`https://example.com?email=alice@corp.com` → `https://example.com?email=<EMAIL>`), а также исправленная редакция `Authorization: Bearer ...` и `Proxy-Authorization: Basic ...`.
 
 ## [1.0.3] - 2026-12-05
 
@@ -247,10 +235,8 @@
 ### Added
 - Кроссплатформенные лаунчеры (`run_windows.bat`, `run_ubuntu.sh`, `run_linux.sh`, `run_macos.command`), набор юнит-тестов и GitHub Actions CI/CD для Windows, Linux и macOS.
 
-[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.6...HEAD
-[1.0.6]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.5...v1.0.6
-[1.0.5]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.4...v1.0.5
-[1.0.4]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.3...v1.0.4
+[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.3...v1.1.0
 [1.0.3]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.0...v1.0.1

@@ -237,22 +237,39 @@ def get_expected_asset_name(sys_platform=None, machine=None):
     return f"DePatch_Linux_{arch}"
 
 
-def _candidate_asset_names(sys_platform=None, machine=None):
+def _candidate_asset_names(sys_platform=None, machine=None, tag=None):
     plat, arch = _normalize_platform_arch(sys_platform=sys_platform, machine=machine)
     if plat.startswith("win"):
-        return [f"DePatch_Windows_{arch}.exe"]
-    if plat == "darwin":
+        base = [f"DePatch_Windows_{arch}.exe"]
+    elif plat == "darwin":
         alt_arch = "arm64" if arch == "arm64" else "x64"
-        cands = [
+        base = [
             "DePatch_macOS",
             "DePatch_macOS_universal2",
             f"DePatch_macOS_{alt_arch}",
         ]
         if alt_arch == "x64":
-            cands.append("DePatch_macOS_amd64")
-        return cands
-    alt = "aarch64" if arch == "arm64" else "amd64"
-    return [f"DePatch_Linux_{arch}", f"DePatch_Linux_{alt}"]
+            base.append("DePatch_macOS_amd64")
+    else:
+        alt = "aarch64" if arch == "arm64" else "amd64"
+        base = [f"DePatch_Linux_{arch}", f"DePatch_Linux_{alt}"]
+
+    tag_s = (tag or "").strip()
+    if not tag_s:
+        return base
+    ver_bare = tag_s.lstrip("vV")
+    prefixes = []
+    for pref in (tag_s, f"v{ver_bare}" if ver_bare else "", ver_bare):
+        if pref and pref not in prefixes:
+            prefixes.append(pref)
+    versioned = []
+    for name in base:
+        suffix = name[len("DePatch_"):] if name.startswith("DePatch_") else name
+        for pref in prefixes:
+            cand = f"DePatch_{pref}_{suffix}"
+            if cand not in versioned:
+                versioned.append(cand)
+    return versioned + base
 
 
 def select_release_asset(release_info, expected_name=None, sys_platform=None, machine=None):
@@ -260,8 +277,15 @@ def select_release_asset(release_info, expected_name=None, sys_platform=None, ma
     if not isinstance(release_info, dict):
         return None, None
     tag = (release_info.get("tag") or "").strip()
-    candidates = [expected_name] if expected_name else _candidate_asset_names(sys_platform=sys_platform, machine=machine)
-    target_name = candidates[0]
+    if expected_name:
+        candidates = [expected_name]
+        if tag and expected_name.startswith("DePatch_") and f"_{tag}_" not in expected_name:
+            suffix = expected_name[len("DePatch_"):]
+            candidates = [f"DePatch_{tag}_{suffix}", expected_name]
+        redirect_target = expected_name
+    else:
+        candidates = _candidate_asset_names(sys_platform=sys_platform, machine=machine, tag=tag)
+        redirect_target = get_expected_asset_name(sys_platform=sys_platform, machine=machine)
     assets = release_info.get("assets") or []
 
     by_lower = {}
@@ -293,8 +317,8 @@ def select_release_asset(release_info, expected_name=None, sys_platform=None, ma
 
     if matched is None and tag and (not assets or release_info.get("from_redirect")):
         matched = {
-            "name": target_name,
-            "url": f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/{target_name}",
+            "name": redirect_target,
+            "url": f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/{redirect_target}",
             "size": 0,
         }
     return matched, sums_url
@@ -891,6 +915,7 @@ def _spawn_windows_self_replace(src_path, dst_path):
         "    Write-UpdLog 'Desktop shortcuts refreshed.'\n"
         "  } catch { Write-UpdLog \"Shortcut update warning: $_\" }\n"
         "  Get-ChildItem Env: | Where-Object { $_.Name -like '_PYI_*' -or $_.Name -eq '_MEIPASS' -or $_.Name -eq '_MEIPASS2' } | Remove-Item -ErrorAction SilentlyContinue\n"
+        "  $env:PYINSTALLER_RESET_ENVIRONMENT = '1'\n"
         "  $env:DEPATCH_RELAUNCH = '1'\n"
         "  try {\n"
         "    Start-Process -FilePath $dst -WorkingDirectory $wd -ErrorAction Stop\n"

@@ -233,6 +233,7 @@ class TestAdminAndUpdaterSecurity(unittest.TestCase):
         self.assertEqual(cleaned["LD_LIBRARY_PATH"], "/usr/local/lib")
         self.assertEqual(cleaned["DYLD_LIBRARY_PATH"], "/opt/lib")
         self.assertEqual(cleaned["HTTPS_PROXY"], "http://127.0.0.1:7890")
+        self.assertEqual(cleaned["PYINSTALLER_RESET_ENVIRONMENT"], "1")
 
         # Empty *_ORIG removes the loader variable instead of leaving empty string
         cleaned_empty = admin.clean_pyinstaller_env({"LD_LIBRARY_PATH": fake_mei, "LD_LIBRARY_PATH_ORIG": ""})
@@ -265,9 +266,11 @@ class TestAdminAndUpdaterSecurity(unittest.TestCase):
         for k in captured["env"]:
             self.assertFalse(k.upper().startswith("_PYI_"), f"Leaked {k} into self-replace Popen env")
             self.assertNotIn(k.upper(), ("_MEIPASS", "_MEIPASS2"))
+        self.assertEqual(captured["env"].get("PYINSTALLER_RESET_ENVIRONMENT"), "1")
         enc_idx = captured["cmd"].index("-EncodedCommand") + 1
         ps_decoded = base64.b64decode(captured["cmd"][enc_idx]).decode("utf-16-le")
         self.assertIn("_PYI_*", ps_decoded)
+        self.assertIn("PYINSTALLER_RESET_ENVIRONMENT", ps_decoded)
         self.assertIn("Remove-Item", ps_decoded)
         if os.name == "nt":
             # Verify generated self-replace script parses cleanly in Windows PowerShell 5.1
@@ -293,6 +296,7 @@ class TestAdminAndUpdaterSecurity(unittest.TestCase):
 
             def _fake_shellexec(*_args):
                 seen_inside["pyi"] = [k for k in os.environ if k.upper().startswith("_PYI_")]
+                seen_inside["reset"] = os.environ.get("PYINSTALLER_RESET_ENVIRONMENT")
                 return 0x00007FF780001000
 
             fake_shell32 = mock.MagicMock()
@@ -304,6 +308,7 @@ class TestAdminAndUpdaterSecurity(unittest.TestCase):
             ):
                 self.assertTrue(admin.run_as_admin(gui_mode=True))
                 self.assertEqual(seen_inside["pyi"], [])
+                self.assertEqual(seen_inside["reset"], "1")
                 self.assertEqual(os.environ.get("_PYI_PARENT_PROCESS_LEVEL"), "1")
 
         # POSIX guard fallback Popen receives env without _PYI_*
@@ -340,6 +345,28 @@ class TestAdminAndUpdaterSecurity(unittest.TestCase):
         ]
         for (plat, mach), expected in matrix:
             self.assertEqual(update_utils.get_expected_asset_name(plat, mach), expected)
+
+        # select_release_asset prefers versioned release assets (DePatch_v1.1.0_*) and falls back cleanly to unversioned
+        ver_rel = {
+            "tag": "v1.1.0",
+            "from_redirect": False,
+            "assets": [
+                {"name": "DePatch_Windows_x64.exe", "url": "https://example.com/unver.exe", "size": 1000},
+                {"name": "DePatch_v1.1.0_Windows_x64.exe", "url": "https://example.com/ver.exe", "size": 1000},
+                {"name": "DePatch_v1.1.0_Linux_arm64", "url": "https://example.com/ver_lin", "size": 1000},
+                {"name": "DePatch_v1.1.0_macOS", "url": "https://example.com/ver_mac", "size": 1000},
+                {"name": "SHA256SUMS.txt", "url": "https://example.com/SHA256SUMS.txt", "size": 64},
+            ],
+        }
+        a_win, s_win = update_utils.select_release_asset(ver_rel, sys_platform="win32", machine="AMD64")
+        self.assertEqual(a_win["name"], "DePatch_v1.1.0_Windows_x64.exe")
+        self.assertEqual(s_win, "https://example.com/SHA256SUMS.txt")
+        a_lin, _ = update_utils.select_release_asset(ver_rel, sys_platform="linux", machine="aarch64")
+        self.assertEqual(a_lin["name"], "DePatch_v1.1.0_Linux_arm64")
+        a_mac, _ = update_utils.select_release_asset(ver_rel, sys_platform="darwin", machine="arm64")
+        self.assertEqual(a_mac["name"], "DePatch_v1.1.0_macOS")
+        redir_a, _ = update_utils.select_release_asset({"tag": "v1.1.0", "from_redirect": True, "assets": []}, sys_platform="win32", machine="AMD64")
+        self.assertEqual(redir_a["name"], "DePatch_Windows_x64.exe")
 
         # Frozen self-update MUST abort and delete downloaded file if SHA-256 mismatches!
         with tempfile.TemporaryDirectory() as tmp:

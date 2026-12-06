@@ -462,22 +462,33 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Package cross-platform launcher bundles
+      - name: Package cross-platform launcher bundles & versioned release assets
         run: |
+          TAG="${GITHUB_REF_NAME}"
           mkdir -p release-assets pkg_win pkg_linux pkg_macos
+
+          # Versioned copies for manual downloads (e.g. DePatch_v1.1.0_Windows_x64.exe)
+          # while keeping unversioned binaries for backward compatibility with v1.0.x auto-updater and 1-click installers.
+          for base in DePatch_Windows_x64.exe DePatch_Windows_arm64.exe DePatch_Linux_x64 DePatch_Linux_arm64 DePatch_macOS; do
+            if [ -f "release-assets/${base}" ]; then
+              suffix="${base#DePatch_}"
+              cp -p "release-assets/${base}" "release-assets/DePatch_${TAG}_${suffix}"
+            fi
+          done
+
           cp -r source run_windows.bat scripts LICENSE NOTICE README.md README.en.md CHANGELOG.md pyproject.toml pkg_win/
           find pkg_win -name "__pycache__" -type d -exec rm -rf {} +
-          (cd pkg_win && zip -rq ../release-assets/DePatch_Windows.zip .)
+          (cd pkg_win && zip -rq "../release-assets/DePatch_${TAG}_Windows.zip" .)
 
           cp -r source run_ubuntu.sh run_linux.sh scripts LICENSE NOTICE README.md README.en.md CHANGELOG.md pyproject.toml pkg_linux/
           find pkg_linux -name "__pycache__" -type d -exec rm -rf {} +
           chmod +x pkg_linux/run_ubuntu.sh pkg_linux/run_linux.sh pkg_linux/scripts/*.sh
-          tar -czf release-assets/DePatch_Ubuntu_Linux.tar.gz -C pkg_linux .
+          tar -czf "release-assets/DePatch_${TAG}_Ubuntu_Linux.tar.gz" -C pkg_linux .
 
           cp -r source run_macos.command scripts LICENSE NOTICE README.md README.en.md CHANGELOG.md pyproject.toml pkg_macos/
           find pkg_macos -name "__pycache__" -type d -exec rm -rf {} +
           chmod +x pkg_macos/run_macos.command pkg_macos/scripts/*.sh
-          tar -czf release-assets/DePatch_macOS.tar.gz -C pkg_macos .
+          tar -czf "release-assets/DePatch_${TAG}_macOS.tar.gz" -C pkg_macos .
 
       - name: Generate SHA256SUMS.txt
         working-directory: release-assets
@@ -500,9 +511,13 @@ jobs:
             > **Про VPN / DNS:** DePatch убирает локальную проверку аккаунта/региона в приложении (которая мешает войти даже с VPN). Для запросов моделей к серверам Google API из неподдерживаемых регионов всё равно нужен VPN или рабочий DNS-прокси.
 
             ### Что нового в `${{ github.ref_name }}`
-            - **Исправлен сбой автоперезапуска PyInstaller 6.22+ (`Security validation failure: invalid originating onefile parent process`):** добавлен `clean_pyinstaller_env()` (очистка `_PYI_*` / `_MEIPASS*`, восстановление `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH` из `*_ORIG`, очистка `_MEI`-путей `TCL_LIBRARY`/`TK_LIBRARY`) для самообновления Windows/Linux/macOS, фонового `Update Guard`, `ShellExecuteW` UAC и деинсталлятора. *(При обновлении со старых `v1.0.3`–`v1.0.5` кнопкой «Обновить» ошибка может появиться один последний раз — бинарник при этом заменяется успешно; начиная с `v1.0.6` и через 1-click установщик всё перезапускается чисто.)*
-            - **Чистый 2-строчный футер GUI без обрезки:** длинные статусы теперь отображаются на всю ширину окна и больше не обрезают правые кнопки (`Проверить обновления`, `Удалить DePatch`, `GitHub`, `Вернуть мой DNS`) даже при минимальной ширине `700 px`.
-            - **Меньше ложных авто-отчётов в «Умных логах»:** отфильтрован фоновый шум `[remote-control-...] WebChannel error callback triggered` при работающем Antigravity (**122** автотеста).
+            - **Надёжный автоперезапуск PyInstaller 6.9+ / 6.22+:** добавлен `clean_pyinstaller_env()` с официальным флагом `PYINSTALLER_RESET_ENVIRONMENT=1`, очисткой `_PYI_*` / `_MEIPASS*`, восстановлением `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH` из `*_ORIG` и очисткой `_MEI`-путей `TCL_LIBRARY`/`TK_LIBRARY` для самообновления (Windows/Linux/macOS), `Update Guard`, UAC `ShellExecuteW` и деинсталлятора.
+            - **Диагностика прокси и DNS (`PROXY_CONNECTION_FAILED`):** read-only проверка системного прокси Windows (`ProxyEnable`/`ProxyServer`/PAC) и env (`HTTP(S)_PROXY`/`ALL_PROXY` без дублей регистра), распознавание `proxyconnect` / `connectex` / `no such host` на этапах авторизации и `loadCodeAssist`, различение мёртвого прокси и зависшего `language_server`.
+            - **Чистый живой монитор без шума:** отфильтрованы циклические падения sidecar-процессов плагинов (`Sidecar <plugin>/<name> exited with error`) и фоновый реконнект `[remote-control-...] WebChannel error callback triggered`; не перечитывает старые логи при первом подхвате; лимит строки ошибки увеличен до 220 символов.
+            - **Усиленный санитайзер отчётов (`sanitize_text`):** маскирует учётные данные в URL (`http/https/socks/ftp/ssh`, с учётом `?`/`#` по RFC 3986) и заголовки `Authorization: Bearer` / `Proxy-Authorization: Basic`.
+            - **Чистый 2-строчный футер GUI без обрезки:** длинные статусы выводятся на всю ширину окна и больше не обрезают правые кнопки (`Проверить обновления`, `Удалить DePatch`, `GitHub`, `Вернуть мой DNS`) даже при минимальной ширине `700 px` (**122** автотеста).
+
+            > **Обновление с `v1.0.3`:** файл обновляется корректно. Если при автоперезапуске из старого `v1.0.3` один раз появится окно *`Security validation failure: invalid originating onefile parent process`*, просто нажмите **OK** и откройте ярлык `DePatch` (или обновитесь одной командой ниже — без окна). Начиная с `v1.1.0` автоперезапуск работает без ошибок.
 
             ### Основные возможности
             - **Двойная защита входа Antigravity 2.0 (`hasValidAuth` + `onboardUser`):** снимает и локальную проверку `Sorry, this account is ineligible`, и сбой первичной активации *«There was an unexpected issue setting up your account / Gemini Code Assist for individuals»* (`PERMISSION_DENIED · UNSUPPORTED_LOCATION`) — OAuth-токен больше не сбрасывается.
@@ -512,12 +527,14 @@ jobs:
             - **Укреплённый Update Guard 24/7, 64-битный GUI и приватная диагностика:** защита от переиспользованных PID на Windows, атомарный `config.json` с `.bak`, стабильный 64-битный Win32/Tkinter GUI и `--noconsole`, умные логи без утечек `ssh-remote+`/`wsl+` IP и ложных `.400`/`.500` ошибок, 1-клик ремонт DNS/`hosts` и очистка следов прошлых патчеров (`--cleanup`).
             - **Самообновление и 1-click установщики с проверкой SHA-256:** HTTPS-only обновление со строгой проверкой `SHA256SUMS.txt` и rename-aside синхронизацией занятых копий на Рабочем столе, чистый ASCII PowerShell 5.1 установщик (`irm | iex`), поддержка Rosetta 2 на macOS и полный деинсталлятор с подтверждением (`--uninstall`).
 
-            ### Быстрый запуск
-            - **Windows:** скачайте `DePatch_Windows_x64.exe` ниже или в PowerShell:
+            ### Скачать `${{ github.ref_name }}`
+            - **Windows:** [DePatch_${{ github.ref_name }}_Windows_x64.exe](https://github.com/Ivan0967pro/DePatch/releases/download/${{ github.ref_name }}/DePatch_${{ github.ref_name }}_Windows_x64.exe) · [DePatch_${{ github.ref_name }}_Windows_arm64.exe](https://github.com/Ivan0967pro/DePatch/releases/download/${{ github.ref_name }}/DePatch_${{ github.ref_name }}_Windows_arm64.exe) · или в PowerShell:
               ```powershell
               irm https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/quick_install_windows.ps1 | iex
               ```
-            - **Linux:** `curl -fsSL https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/quick_install_linux.sh | bash`
-            - **macOS:** `curl -fsSL https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/quick_install_macos.sh | bash`
+            - **Linux:** [DePatch_${{ github.ref_name }}_Linux_x64](https://github.com/Ivan0967pro/DePatch/releases/download/${{ github.ref_name }}/DePatch_${{ github.ref_name }}_Linux_x64) · [DePatch_${{ github.ref_name }}_Linux_arm64](https://github.com/Ivan0967pro/DePatch/releases/download/${{ github.ref_name }}/DePatch_${{ github.ref_name }}_Linux_arm64) · `curl -fsSL https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/quick_install_linux.sh | bash`
+            - **macOS (`universal2`):** [DePatch_${{ github.ref_name }}_macOS](https://github.com/Ivan0967pro/DePatch/releases/download/${{ github.ref_name }}/DePatch_${{ github.ref_name }}_macOS) · `curl -fsSL https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/quick_install_macos.sh | bash`
+
+            *(Файлы без версии в имени сохранены в Assets для обратной совместимости автообновления с `v1.0.x` и 1-click установщиков; их SHA-256 идентичны версионированным файлам и указаны в `SHA256SUMS.txt`.)*
 
             ---
