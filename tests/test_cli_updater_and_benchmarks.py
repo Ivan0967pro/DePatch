@@ -196,6 +196,136 @@ class TestAdminAndUpdaterSecurity(unittest.TestCase):
             self.assertTrue(any(x == "DEPATCH_USER_HOME=/home/alice" for x in elev))
             self.assertTrue(any(x == "WAYLAND_DISPLAY=wayland-1" for x in elev))
 
+    def test_clean_pyinstaller_env_and_relaunch_sanitization(self):
+        import base64
+
+        fake_mei = r"C:\Temp\_MEI000017f0" if os.name == "nt" else "/tmp/_MEI000017f0"
+        dirty = {
+            "PATH": "/usr/bin",
+            "_PYI_PARENT_PROCESS_LEVEL": "1",
+            "_PYI_APPLICATION_HOME_DIR": fake_mei,
+            "_PYI_ARCHIVE_FILE": os.path.join(fake_mei, "DePatch.exe"),
+            "_PYI_SPLASH_IPC": "1234",
+            "_MEIPASS": fake_mei,
+            "_MEIPASS2": fake_mei,
+            "TCL_LIBRARY": os.path.join(fake_mei, "_tcl_data"),
+            "TK_LIBRARY": r"C:\Users\alice\_meilin\custom_tk" if os.name == "nt" else "/home/alice/_meilin/custom_tk",
+            "LD_LIBRARY_PATH": f"{fake_mei}{os.pathsep}/usr/lib",
+            "LD_LIBRARY_PATH_ORIG": "/usr/local/lib",
+            "DYLD_LIBRARY_PATH": f"{fake_mei}{os.pathsep}/opt/lib",
+            "HTTPS_PROXY": "http://127.0.0.1:7890",
+        }
+        with mock.patch.object(admin.sys, "_MEIPASS", fake_mei, create=True):
+            cleaned = admin.clean_pyinstaller_env(dirty)
+
+        for forbidden in (
+            "_PYI_PARENT_PROCESS_LEVEL",
+            "_PYI_APPLICATION_HOME_DIR",
+            "_PYI_ARCHIVE_FILE",
+            "_PYI_SPLASH_IPC",
+            "_MEIPASS",
+            "_MEIPASS2",
+            "TCL_LIBRARY",
+            "LD_LIBRARY_PATH_ORIG",
+        ):
+            self.assertNotIn(forbidden, cleaned, f"Expected {forbidden} stripped")
+        self.assertEqual(cleaned["TK_LIBRARY"], dirty["TK_LIBRARY"])
+        self.assertEqual(cleaned["LD_LIBRARY_PATH"], "/usr/local/lib")
+        self.assertEqual(cleaned["DYLD_LIBRARY_PATH"], "/opt/lib")
+        self.assertEqual(cleaned["HTTPS_PROXY"], "http://127.0.0.1:7890")
+
+        # Empty *_ORIG removes the loader variable instead of leaving empty string
+        cleaned_empty = admin.clean_pyinstaller_env({"LD_LIBRARY_PATH": fake_mei, "LD_LIBRARY_PATH_ORIG": ""})
+        self.assertNotIn("LD_LIBRARY_PATH", cleaned_empty)
+        self.assertNotIn("LD_LIBRARY_PATH_ORIG", cleaned_empty)
+
+        # _spawn_windows_self_replace strips _PYI_* both from Popen env and inside the PS script
+        captured = {}
+
+        def _fake_popen(cmd, **kw):
+            captured["cmd"] = cmd
+            captured["env"] = kw.get("env", {})
+            return mock.MagicMock()
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "_PYI_PARENT_PROCESS_LEVEL": "1",
+                    "_PYI_APPLICATION_HOME_DIR": fake_mei,
+                    "_MEIPASS": fake_mei,
+                },
+                clear=False,
+            ),
+            mock.patch.object(update_utils, "_known_windows_install_copies", return_value=[]),
+            mock.patch.object(update_utils.subprocess, "Popen", side_effect=_fake_popen),
+        ):
+            update_utils._spawn_windows_self_replace("a.new", "a.exe")
+
+        for k in captured["env"]:
+            self.assertFalse(k.upper().startswith("_PYI_"), f"Leaked {k} into self-replace Popen env")
+            self.assertNotIn(k.upper(), ("_MEIPASS", "_MEIPASS2"))
+        enc_idx = captured["cmd"].index("-EncodedCommand") + 1
+        ps_decoded = base64.b64decode(captured["cmd"][enc_idx]).decode("utf-16-le")
+        self.assertIn("_PYI_*", ps_decoded)
+        self.assertIn("Remove-Item", ps_decoded)
+        if os.name == "nt":
+            # Verify generated self-replace script parses cleanly in Windows PowerShell 5.1
+            with tempfile.NamedTemporaryFile("w", suffix=".ps1", encoding="utf-8", delete=False) as tf:
+                tf.write(ps_decoded)
+                tf_path = tf.name
+            try:
+                chk = (
+                    f"$errs = $null; $null = [System.Management.Automation.Language.Parser]::ParseFile('{tf_path}', [ref]$null, [ref]$errs); "
+                    "if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_.ToString() }; exit 1 }"
+                )
+                r_ps = subprocess.run(["powershell", "-NoProfile", "-Command", chk], capture_output=True, text=True, timeout=15)
+                self.assertEqual(r_ps.returncode, 0, r_ps.stderr)
+            finally:
+                try:
+                    os.remove(tf_path)
+                except OSError:
+                    pass
+
+        # run_as_admin hides _PYI_* during ShellExecuteW and restores them afterward
+        if os.name == "nt":
+            seen_inside = {}
+
+            def _fake_shellexec(*_args):
+                seen_inside["pyi"] = [k for k in os.environ if k.upper().startswith("_PYI_")]
+                return 0x00007FF780001000
+
+            fake_shell32 = mock.MagicMock()
+            fake_shell32.ShellExecuteW.side_effect = _fake_shellexec
+            with (
+                mock.patch.dict(os.environ, {"_PYI_PARENT_PROCESS_LEVEL": "1", "_PYI_APPLICATION_HOME_DIR": fake_mei}, clear=False),
+                mock.patch.object(admin, "is_admin", return_value=False),
+                mock.patch.object(admin.ctypes.windll, "shell32", fake_shell32),
+            ):
+                self.assertTrue(admin.run_as_admin(gui_mode=True))
+                self.assertEqual(seen_inside["pyi"], [])
+                self.assertEqual(os.environ.get("_PYI_PARENT_PROCESS_LEVEL"), "1")
+
+        # POSIX guard fallback Popen receives env without _PYI_*
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                mock.patch.dict(os.environ, {"_PYI_PARENT_PROCESS_LEVEL": "1", "_PYI_APPLICATION_HOME_DIR": fake_mei}, clear=False),
+                mock.patch.object(guard.os, "name", "posix"),
+                mock.patch.object(os, "getuid", return_value=1000, create=True),
+                mock.patch.object(guard.sys, "platform", "linux"),
+                mock.patch.object(guard, "get_state_dir", return_value=tmp),
+                mock.patch.object(engine, "get_state_dir", return_value=tmp),
+                mock.patch.object(guard, "_real_home", return_value=tmp),
+                mock.patch.object(guard, "_guard_launch_command", return_value=["/opt/DePatch", "--guard"]),
+                mock.patch.object(guard, "_stop_running_guard", return_value=True),
+                mock.patch.object(guard, "fix_posix_permissions"),
+                mock.patch.object(guard.subprocess, "run", return_value=mock.MagicMock(returncode=1)),
+                mock.patch.object(guard.subprocess, "Popen") as mock_g_popen,
+            ):
+                guard.install_autostart()
+            g_env = mock_g_popen.call_args.kwargs.get("env") or {}
+            self.assertFalse(any(k.upper().startswith("_PYI_") for k in g_env))
+
     def test_updater_asset_matrix_and_sha256_mismatch_rejection(self):
         matrix = [
             (("win32", "AMD64"), "DePatch_Windows_x64.exe"),

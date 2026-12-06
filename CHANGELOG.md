@@ -5,6 +5,17 @@
 
 ## [Unreleased]
 
+## [1.0.6] - 2026-12-06
+
+### Fixed
+- **Исправлен сбой автоперезапуска PyInstaller 6.22+ (`Security validation failure: invalid originating onefile parent process (PID not found)!`):**
+  - В `utils/admin.py` добавлен `clean_pyinstaller_env()` — очищает `_PYI_*`, `_MEIPASS`/`_MEIPASS2`, восстанавливает `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH` / `LIBPATH` из `*_ORIG` (или удаляет сегмент `sys._MEIPASS`) и убирает `TCL_LIBRARY` / `TK_LIBRARY` / `PYTHONHOME`, указывающие внутрь временного каталога `_MEI<hex>`.
+  - Очистка окружения подключена во всех точках перезапуска и фонового запуска: `_spawn_windows_self_replace()` (плюс дублирующая очистка `Env:_PYI_*` / `_MEIPASS*` в PowerShell перед `Start-Process`), POSIX-перезапуск `perform_self_update()`, `_relaunch_source_process()`, `sync_desktop_shortcuts()`, все 4 резервных `subprocess.Popen` в `guard.install_autostart()`, `run_as_admin()` (`ShellExecuteW`) и скрипт деинсталлятора в `uninstall.py`.
+  - *Примечание при обновлении с `v1.0.3`–`v1.0.5` кнопкой «Обновить»:* скрипт перезапуска запускается ещё из старого `.exe`, поэтому диалог может показаться один последний раз (сам файл на диске обновится успешно); начиная с `v1.0.6` и при установке через `quick_install_*.ps1/sh` перезапуск проходит без ошибки.
+- **Устранена обрезка кнопок в нижней панели GUI (`gui/app.py`):** футер переведён на 2 компактные строки — строка статуса занимает всю ширину окна (с автопереносом `wraplength`), а правые ссылки (`Вернуть мой DNS`, `Проверить сеть`, `Очистить следы`, `Проверить обновления`, `Удалить DePatch`, `GitHub`) больше не сдвигаются и не обрезаются длинным текстом статуса даже при минимальной ширине окна `700 px`.
+- **Фильтрация фонового шума WebChannel (`diagnostics.py`):** в `_is_benign_ls_noise()` добавлено исключение для `[remote-control-...] WebChannel error callback triggered`, чтобы штатный фоновый реконнект при работающем чате не вызывал ложный авто-отчёт.
+- **Тесты:** добавлен `test_clean_pyinstaller_env_and_relaunch_sanitization` (включая проверку сгенерированного PowerShell-скрипта через AST PowerShell 5.1), проверки `WebChannel` и геометрическая проверка футера GUI (всего **122** теста).
+
 ## [1.0.5] - 2026-12-06
 
 ### Fixed
@@ -236,7 +247,8 @@
 ### Added
 - Кроссплатформенные лаунчеры (`run_windows.bat`, `run_ubuntu.sh`, `run_linux.sh`, `run_macos.command`), набор юнит-тестов и GitHub Actions CI/CD для Windows, Linux и macOS.
 
-[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.5...HEAD
+[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.6...HEAD
+[1.0.6]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.5...v1.0.6
 [1.0.5]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.2...v1.0.3

@@ -738,19 +738,39 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._net_fix_btn.pack(side="right")
             self._all_buttons.append(self._net_fix_btn)
 
-            # ── Нижняя строка состояния (упакована заранее с side="bottom", чтобы не обрезалась) ─
-            footer = tk.Frame(self.root, bg=THEME["bg"], padx=20, pady=8)
+            # ── Нижняя строка состояния (2 компактные строки: статус на всю ширину + ссылки без обрезки) ─
+            footer = tk.Frame(self.root, bg=THEME["bg"], padx=20, pady=6)
             footer.pack(side="bottom", fill="x")
+            self._footer = footer
             self._footer_divider = tk.Frame(self.root, bg=THEME["divider"], height=1)
             self._footer_divider.pack(side="bottom", fill="x")
 
             self._status_lbl = tk.Label(
-                footer, text="Загрузка...", bg=THEME["bg"], fg=THEME["text_sec"], font=fonts["small"]
+                footer,
+                text="Загрузка...",
+                bg=THEME["bg"],
+                fg=THEME["text_sec"],
+                font=fonts["small"],
+                anchor="w",
+                justify="left",
             )
-            self._status_lbl.pack(side="left")
+            self._status_lbl.pack(side="top", fill="x", pady=(0, 3))
 
-            f_links = tk.Frame(footer, bg=THEME["bg"])
+            f_links_row = tk.Frame(footer, bg=THEME["bg"])
+            f_links_row.pack(side="top", fill="x")
+            f_links = tk.Frame(f_links_row, bg=THEME["bg"])
             f_links.pack(side="right")
+            self._footer_links = f_links
+
+            def _sync_footer_wrap(event):
+                avail = max(240, int(event.width) - 40)
+                try:
+                    if int(self._status_lbl.cget("wraplength") or 0) != avail:
+                        self._status_lbl.configure(wraplength=avail)
+                except (tk.TclError, ValueError):
+                    pass
+
+            footer.bind("<Configure>", _sync_footer_wrap)
 
             self._link_restore_dns = tk.Label(
                 f_links, text="Вернуть мой DNS", bg=THEME["bg"], fg=THEME["warn"], font=fonts["small"], cursor="hand2"
@@ -762,7 +782,7 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._link_net = tk.Label(
                 f_links, text="Проверить сеть", bg=THEME["bg"], fg=THEME["text_sec"], font=fonts["small"], cursor="hand2"
             )
-            self._link_net.pack(side="left", padx=(0, 14))
+            self._link_net.pack(side="left", padx=(0, 12))
             self._link_net.bind("<Button-1>", lambda _e: self._on_check_network())
             self._link_net.bind("<Enter>", lambda _e: self._link_net.configure(fg=THEME["text"]))
             self._link_net.bind("<Leave>", lambda _e: self._link_net.configure(fg=THEME["text_sec"]))
@@ -770,7 +790,7 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._link_cleanup = tk.Label(
                 f_links, text="Очистить следы", bg=THEME["bg"], fg=THEME["text_sec"], font=fonts["small"], cursor="hand2"
             )
-            self._link_cleanup.pack(side="left", padx=(0, 14))
+            self._link_cleanup.pack(side="left", padx=(0, 12))
             self._link_cleanup.bind("<Button-1>", lambda _e: self._on_cleanup_legacy())
             self._link_cleanup.bind("<Enter>", lambda _e: self._link_cleanup.configure(fg=THEME["text"]))
             self._link_cleanup.bind("<Leave>", lambda _e: self._link_cleanup.configure(fg=THEME["text_sec"]))
@@ -778,7 +798,7 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._link_update = tk.Label(
                 f_links, text="Проверить обновления", bg=THEME["bg"], fg=THEME["text_sec"], font=fonts["small"], cursor="hand2"
             )
-            self._link_update.pack(side="left", padx=(0, 14))
+            self._link_update.pack(side="left", padx=(0, 12))
             self._link_update.bind("<Button-1>", lambda _e: self._on_check_updates())
             self._link_update.bind("<Enter>", lambda _e: self._link_update.configure(fg=THEME["text"]))
             self._link_update.bind("<Leave>", lambda _e: self._link_update.configure(fg=THEME["text_sec"]))
@@ -786,7 +806,7 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._link_uninstall = tk.Label(
                 f_links, text="Удалить DePatch", bg=THEME["bg"], fg=THEME["danger_text"], font=fonts["small"], cursor="hand2"
             )
-            self._link_uninstall.pack(side="left", padx=(0, 14))
+            self._link_uninstall.pack(side="left", padx=(0, 12))
             self._link_uninstall.bind("<Button-1>", lambda _e: self._on_uninstall_depatch())
             self._link_uninstall.bind("<Enter>", lambda _e: self._link_uninstall.configure(fg=THEME["err"]))
             self._link_uninstall.bind("<Leave>", lambda _e: self._link_uninstall.configure(fg=THEME["danger_text"]))
@@ -795,6 +815,7 @@ def run_gui(skip_update_check=False, _test_hook=None):
                 f_links, text="GitHub", bg=THEME["bg"], fg=THEME["text_sec"], font=fonts["small"], cursor="hand2"
             )
             link_gh.pack(side="left")
+            self._link_gh = link_gh
             link_gh.bind("<Button-1>", lambda _e: webbrowser.open(REPO_URL))
             link_gh.bind("<Enter>", lambda _e: link_gh.configure(fg=THEME["text"]))
             link_gh.bind("<Leave>", lambda _e: link_gh.configure(fg=THEME["text_sec"]))
@@ -1231,7 +1252,7 @@ def run_gui(skip_update_check=False, _test_hook=None):
                 return
             if has_backup:
                 if not self._link_restore_dns.winfo_manager():
-                    self._link_restore_dns.pack(side="left", padx=(0, 14), before=self._link_net)
+                    self._link_restore_dns.pack(side="left", padx=(0, 12), before=self._link_net)
             else:
                 if self._link_restore_dns.winfo_manager():
                     self._link_restore_dns.pack_forget()

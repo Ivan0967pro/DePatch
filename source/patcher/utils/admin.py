@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import ctypes
 import shutil
@@ -27,6 +28,60 @@ _PRESERVED_POSIX_ENV_KEYS = (
     "http_proxy",
     "all_proxy",
 )
+
+
+_MEI_SEGMENT_RE = re.compile(r"(?i)(?:^|[\\/])_mei[0-9a-f]{4,}(?:[\\/]|$)")
+
+
+def clean_pyinstaller_env(base_env=None):
+    """Возвращает копию окружения без внутренних переменных PyInstaller `--onefile`.
+
+    PyInstaller 6.22+ проверяет `_PYI_PARENT_PROCESS_LEVEL` / `_PYI_APPLICATION_HOME_DIR`
+    при запуске дочернего `--onefile` бинарника: если исходный родительский процесс уже
+    завершился (самообновление, фоновый `--guard`, повышение прав), загрузчик падает с
+    `Security validation failure: invalid originating onefile parent process (PID not found)!`.
+    """
+    env = dict(os.environ if base_env is None else base_env)
+    for key in list(env.keys()):
+        ku = key.upper()
+        if ku.startswith("_PYI_") or ku in ("_MEIPASS", "_MEIPASS2"):
+            env.pop(key, None)
+
+    mei_dir = getattr(sys, "_MEIPASS", "") or ""
+    mei_norm = os.path.normcase(os.path.abspath(mei_dir)) if mei_dir else ""
+
+    # Восстанавливаем пути динамических библиотек на Linux/macOS (или убираем сегмент _MEIPASS)
+    for lib_var in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "LIBPATH"):
+        orig_key = f"{lib_var}_ORIG"
+        if orig_key in env:
+            orig_val = env.pop(orig_key)
+            if orig_val:
+                env[lib_var] = orig_val
+            else:
+                env.pop(lib_var, None)
+        elif mei_norm and lib_var in env:
+            kept = [
+                part for part in env[lib_var].split(os.pathsep)
+                if part and os.path.normcase(os.path.abspath(part)) != mei_norm
+            ]
+            if kept:
+                env[lib_var] = os.pathsep.join(kept)
+            else:
+                env.pop(lib_var, None)
+
+    # Убираем TCL_LIBRARY / TK_LIBRARY / PYTHONHOME, если они указывают внутрь временного _MEI
+    for tk_key in list(env.keys()):
+        if tk_key.upper() not in ("TCL_LIBRARY", "TK_LIBRARY", "PYTHONHOME"):
+            continue
+        raw_val = (env.get(tk_key) or "").strip()
+        if not raw_val:
+            continue
+        val_norm = os.path.normcase(os.path.abspath(raw_val))
+        in_current_mei = bool(mei_norm and (val_norm == mei_norm or val_norm.startswith(mei_norm + os.sep)))
+        if in_current_mei or _MEI_SEGMENT_RE.search(raw_val):
+            env.pop(tk_key, None)
+
+    return env
 
 
 def get_real_user_home():
@@ -130,6 +185,11 @@ def run_as_admin(gui_mode=False):
         return True
 
     executable, args_str, cwd = build_windows_admin_command(gui_mode=gui_mode)
+    saved_pyi = {}
+    for key in list(os.environ.keys()):
+        ku = key.upper()
+        if ku.startswith("_PYI_") or ku in ("_MEIPASS", "_MEIPASS2"):
+            saved_pyi[key] = os.environ.pop(key)
     try:
         shell32 = ctypes.windll.shell32
         shell32.ShellExecuteW.argtypes = [
@@ -145,6 +205,9 @@ def run_as_admin(gui_mode=False):
         return int(ret or 0) > 32
     except Exception:
         return False
+    finally:
+        for key, val in saved_pyi.items():
+            os.environ[key] = val
 
 
 def build_posix_elevation_cmd(argv=None, gui_mode=False):

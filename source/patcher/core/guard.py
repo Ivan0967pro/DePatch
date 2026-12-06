@@ -29,6 +29,7 @@ from patcher.core.engine import (
 )
 from patcher.utils.admin import (
     acquire_single_instance_lock,
+    clean_pyinstaller_env,
     is_admin,
     release_single_instance_lock,
     _posix_protected_pids,
@@ -1361,6 +1362,7 @@ def install_autostart():
                     if run_r.returncode != 0:
                         subprocess.Popen(
                             cmd,
+                            env=clean_pyinstaller_env(),
                             creationflags=no_win,
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
@@ -1392,6 +1394,7 @@ def install_autostart():
                 return {"ok": False, "message": "Не удалось записать автозапуск в HKCU\\...\\Run."}
             subprocess.Popen(
                 cmd,
+                env=clean_pyinstaller_env(),
                 creationflags=no_win,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -1420,7 +1423,13 @@ def install_autostart():
             _run_posix_user_cmd(["launchctl", "unload", plist], timeout=8)
             load_r = _run_posix_user_cmd(["launchctl", "load", plist], timeout=8)
             if load_r.returncode != 0:
-                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                subprocess.Popen(
+                    cmd,
+                    env=clean_pyinstaller_env(),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
             append_guard_log("Установлена авто-защита от обновлений (macOS LaunchAgent).")
             return {"ok": True, "message": "Авто-защита включена (macOS LaunchAgent) и запущена."}
         except Exception as e:
@@ -1476,7 +1485,13 @@ def install_autostart():
                 "X-GNOME-Autostart-enabled=true\n"
             )
             _atomic_write_small_text(desktop_path, desktop_body)
-            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            subprocess.Popen(
+                cmd,
+                env=clean_pyinstaller_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
 
         append_guard_log("Установлена авто-защита от обновлений (Ubuntu/Linux).")
         return {"ok": True, "message": "Авто-защита включена (Ubuntu/Linux) и запущена в фоне."}

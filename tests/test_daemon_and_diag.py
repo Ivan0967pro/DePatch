@@ -620,8 +620,13 @@ class TestDiagnosticsPrivacyAndEdgeCases(unittest.TestCase):
     def test_plugin_sidecar_noise_ignored_and_does_not_suppress_proxy_autoreport(self):
         sidecar_1 = "E1206 22:49:13.100 1 sidecar.go:42] Sidecar android-cli-plugin/compose-preview exited with error: sidecar process failed: exit status 1"
         sidecar_2 = "E1206 22:49:14.100 1 sidecar.go:42] Sidecar android-cli-plugin/device-hub exited with error: sidecar process failed: exit status 1"
+        webchannel_noise = (
+            "E1206 22:11:43.100 1 webchannel.go:88] "
+            "[remote-control-11223344-5566-7788-99aa-bbccddeeff00-v2] WebChannel error callback triggered: 1"
+        )
         self.assertIsNone(diagnostics.classify_live_log_line("LS", sidecar_1))
         self.assertIsNone(diagnostics.classify_live_log_line("LS", sidecar_2))
+        self.assertIsNone(diagnostics.classify_live_log_line("LS", webchannel_noise))
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

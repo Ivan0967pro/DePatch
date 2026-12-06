@@ -1065,6 +1065,8 @@ def _is_benign_ls_noise(src_file, body):
         return True
     if _PLUGIN_SIDECAR_EXIT_RE.search(low_body):
         return True
+    if "remote-control-" in low_body and "webchannel error callback triggered" in low_body:
+        return True
     if any(
         k in low_body
         for k in (

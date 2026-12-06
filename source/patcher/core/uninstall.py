@@ -17,6 +17,7 @@ from patcher.core.engine import (
     restore_target,
 )
 from patcher.core.guard import uninstall_autostart
+from patcher.utils.admin import clean_pyinstaller_env
 from patcher.utils.file import get_posix_invoking_user_home
 
 
@@ -211,7 +212,7 @@ def _spawn_windows_self_delete(plan):
         "} catch {}\n"
     )
     encoded = base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
-    env = os.environ.copy()
+    env = clean_pyinstaller_env()
     env["DEPATCH_UNINST_PIDS"] = ",".join(pids)
     env["DEPATCH_UNINST_FILES"] = "|".join(plan["binaries"] + plan["shortcuts"])
     env["DEPATCH_UNINST_DIRS"] = "|".join(plan["dirs"])

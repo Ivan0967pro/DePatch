@@ -33,7 +33,7 @@ class DummyGate:
 class TestConstantsAndAtomic(unittest.TestCase):
     def test_versions(self):
         self.assertEqual(constants.APP_NAME, "DePatch")
-        self.assertEqual(constants.VERSION, "1.0.5")
+        self.assertEqual(constants.VERSION, "1.0.6")
         self.assertEqual(constants.MIN_AG_VERSION, "2.5.5")
         self.assertEqual(constants.MIN_ANTIGRAVITY_VERSION, "2.15.0")
 
@@ -938,10 +938,20 @@ class TestV250Features(unittest.TestCase):
                 "hosts_overrides": [],
             })
             win._sync_dns_restore_link(True)
+            win._set_status(
+                "Поймана проблема (LS) — отчёт автоматически скопирован в буфер (Ctrl+V)!",
+                gui_app.THEME["err"],
+            )
             win.root.update_idletasks()
             checked["net_btn_text"] = win._net_fix_btn._label.cget("text")
             checked["net_banner_shown"] = bool(win._net_wrap.winfo_manager())
             checked["restore_dns_shown"] = bool(win._link_restore_dns.winfo_manager())
+            footer_inner_w = max(1, win._footer.winfo_width() - 40)
+            checked["footer_links_fit"] = win._footer_links.winfo_reqwidth() <= footer_inner_w
+            checked["footer_no_overlap"] = (
+                win._status_lbl.winfo_y() + win._status_lbl.winfo_height()
+                <= win._footer_links.master.winfo_y() + 1
+            )
             win._set_busy(False)
             win.root.update_idletasks()
 
@@ -957,6 +967,8 @@ class TestV250Features(unittest.TestCase):
         self.assertEqual(checked["net_btn_text"], "Починить DNS")
         self.assertTrue(checked["net_banner_shown"])
         self.assertTrue(checked["restore_dns_shown"])
+        self.assertTrue(checked["footer_links_fit"])
+        self.assertTrue(checked["footer_no_overlap"])
 
     def test_v252_diagnostics_dns_vs_403_noise_filters_and_hotswap(self):
         # 1. net_error=dns valid=false must classify as DNS/network, NOT region eligibility!

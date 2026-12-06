@@ -15,7 +15,7 @@ import urllib.error
 import webbrowser
 
 from patcher.constants import VERSION, COLOR_CYAN, COLOR_GREEN, COLOR_YELLOW, COLOR_RED, COLOR_BOLD, COLOR_UNDERLINE
-from patcher.utils.admin import get_real_user_home
+from patcher.utils.admin import clean_pyinstaller_env, get_real_user_home
 from patcher.utils.console import color, link, safe_print, info, ok, warn, err, hint, _frame_border, _frame_row
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -719,7 +719,7 @@ def sync_desktop_shortcuts(exe_path=None, create_if_missing=False, sync_copies=F
                 "Write-Output $cnt\n"
             )
             encoded = base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
-            env = os.environ.copy()
+            env = clean_pyinstaller_env()
             env["DEPATCH_LNK_EXE"] = exe_path
             env["DEPATCH_LNK_CREATE"] = "1" if create_if_missing else "0"
             try:
@@ -890,6 +890,7 @@ def _spawn_windows_self_replace(src_path, dst_path):
         "    }\n"
         "    Write-UpdLog 'Desktop shortcuts refreshed.'\n"
         "  } catch { Write-UpdLog \"Shortcut update warning: $_\" }\n"
+        "  Get-ChildItem Env: | Where-Object { $_.Name -like '_PYI_*' -or $_.Name -eq '_MEIPASS' -or $_.Name -eq '_MEIPASS2' } | Remove-Item -ErrorAction SilentlyContinue\n"
         "  $env:DEPATCH_RELAUNCH = '1'\n"
         "  try {\n"
         "    Start-Process -FilePath $dst -WorkingDirectory $wd -ErrorAction Stop\n"
@@ -908,7 +909,7 @@ def _spawn_windows_self_replace(src_path, dst_path):
         "}\n"
     )
     encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
-    env = os.environ.copy()
+    env = clean_pyinstaller_env()
     env["DEPATCH_UPD_SRC"] = src_path
     env["DEPATCH_UPD_DST"] = dst_path
     env["DEPATCH_UPD_MAIN_PID"] = str(main_pid)
@@ -1008,7 +1009,7 @@ def _relaunch_source_process():
         if os.path.isfile(pyw) and "--cli" not in sys.argv:
             py = pyw
     cmd = [py] + list(sys.argv)
-    env = os.environ.copy()
+    env = clean_pyinstaller_env()
     env["DEPATCH_RELAUNCH"] = "1"
     if os.name == "nt":
         flags = (
@@ -1156,7 +1157,7 @@ def perform_self_update(release_info=None, on_progress=None, on_status=None):
                     xattr_bin = shutil.which("xattr") or "/usr/bin/xattr"
                     subprocess.run([xattr_bin, "-d", "com.apple.quarantine", target_exe], capture_output=True, timeout=5)
                 sync_desktop_shortcuts(target_exe, create_if_missing=False, sync_copies=False)
-                env = os.environ.copy()
+                env = clean_pyinstaller_env()
                 env["DEPATCH_RELAUNCH"] = "1"
                 relaunch_cwd = os.path.dirname(target_exe) or None
                 subprocess.Popen(
