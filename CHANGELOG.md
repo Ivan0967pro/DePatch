@@ -5,6 +5,20 @@
 
 ## [Unreleased]
 
+## [1.0.4] - 2026-12-06
+
+### Fixed & Improved
+- **Диагностика мёртвого локального прокси и сбоев DNS (`diagnostics.py`):**
+  - Добавлен read-only анализатор `inspect_proxy_configuration()` (проверяет `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` и системный прокси Windows `ProxyEnable`/`ProxyServer`/PAC в реестре, пингует только loopback-порты и выводит статус в отчёт без раскрытия внешних хостов и логинов/паролей).
+  - Добавлен код проблемы **`PROXY_CONNECTION_FAILED`**: распознаёт `proxyconnect`, `connectex`, `err_proxy_connection_failed`, `err_tunnel_connection_failed` и `HTTP 407`, разделяя недоступный системный/env-прокси и устаревший порт в зависшем `language_server` без дублирования `LOG_NETWORK_ERROR`.
+  - В живом мониторе (`classify_live_log_line`), `_parse_ag2_stages` и `_parse_ide_stages` (`auth.log`, `cloudcode.log`, `[hub stderr]`) точно выделяются сбои локального прокси (`127.x`/`localhost`/`[::1]`), DNS (`no such host`, `err_name_not_resolved`) и обновления OAuth-токена (`oauth2.googleapis.com/token`), а `I`-строки `loadCodeAssist` с сетевыми ошибками больше не засчитываются как успешный этап.
+- **Умный монитор логов без шума плагинов и старых событий:**
+  - В `_is_benign_ls_noise` отфильтрованы падения sidecar-процессов сторонних плагинов (`Sidecar <plugin>/<name> exited with error`, например `android-cli-plugin`), из-за которых авто-отчёт срабатывал раньше времени и пропускал реальную ошибку сети/входа.
+  - При подхвате уже существовавшего старого лог-файла (`mtime < started - 5.0`) чтение стартует с `st_size`, а лимит строки ошибки в журнале расширен со 160 до 220 символов.
+- **Усиление приватности отчётов (`sanitize_text`):**
+  - Расширена маскировка учётных данных в URL (`http://`, `https://`, `socks4/4a/5/5h://`, `ftp://`, `ssh/sftp/scp://`) до запуска email-фильтра и исправлена редакция заголовков `Authorization: Bearer ...` / `Proxy-Authorization: Basic ...`.
+- **Тесты:** добавлено 5 герметичных тестов диагностики, прокси-конфигурации и приватности (всего **121** юнит- и бенчмарк-тест).
+
 ## [1.0.3] - 2026-12-05
 
 ### Added
@@ -216,7 +230,8 @@
 ### Added
 - Кроссплатформенные лаунчеры (`run_windows.bat`, `run_ubuntu.sh`, `run_linux.sh`, `run_macos.command`), набор юнит-тестов и GitHub Actions CI/CD для Windows, Linux и macOS.
 
-[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.3...HEAD
+[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.4...HEAD
+[1.0.4]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.0...v1.0.1
