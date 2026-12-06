@@ -3,7 +3,6 @@ import re
 import sys
 import json
 import time
-import base64
 import shutil
 import hashlib
 import zipfile
@@ -673,6 +672,24 @@ def _windows_existing_shortcut_paths(home):
     return [p for p in cands if p and os.path.isfile(p)]
 
 
+def _windows_shortcut_needs_update(lnk_path, exe_path):
+    """Быстро проверяет по бинарному .lnk, указывает ли он уже на exe_path (без запуска PowerShell)."""
+    try:
+        with open(lnk_path, "rb") as f:
+            raw = f.read(32768)
+    except OSError:
+        return True
+    if not raw:
+        return True
+    needle = os.path.abspath(exe_path).lower()
+    if needle in raw.decode("latin1").lower():
+        return False
+    for offset in (0, 1):
+        if needle in raw[offset:].decode("utf-16-le", errors="ignore").lower():
+            return False
+    return True
+
+
 def sync_desktop_shortcuts(exe_path=None, create_if_missing=False, sync_copies=False):
     """Обновляет ярлыки (Рабочий стол / меню Пуск / .desktop) и синхронизирует старые копии DePatch."""
     if exe_path is None:
@@ -709,46 +726,47 @@ def sync_desktop_shortcuts(exe_path=None, create_if_missing=False, sync_copies=F
                 except OSError:
                     pass
 
-        # Проверяем, нужно ли вообще дёргать PowerShell для ярлыков (быстрая проверка наличия .lnk)
+        # Проверяем, нужно ли вообще запускать PowerShell для ярлыков
         home = get_real_user_home()
-        has_any_lnk = bool(_windows_existing_shortcut_paths(home))
+        existing_lnks = _windows_existing_shortcut_paths(home)
+        lnks_need_update = any(_windows_shortcut_needs_update(lnk, exe_path) for lnk in existing_lnks)
 
-        if create_if_missing or has_any_lnk or synced_copies > 0:
+        if create_if_missing or lnks_need_update or (synced_copies > 0 and existing_lnks):
             ps = (
-                "$ErrorActionPreference = 'SilentlyContinue'\n"
-                "$exe = $env:DEPATCH_LNK_EXE\n"
-                "$createMissing = ($env:DEPATCH_LNK_CREATE -eq '1')\n"
-                "$wd = [System.IO.Path]::GetDirectoryName($exe)\n"
-                "$wsh = New-Object -ComObject WScript.Shell\n"
-                "$desktop = [Environment]::GetFolderPath('Desktop')\n"
-                "$startMenu = Join-Path ([Environment]::GetFolderPath('Programs')) 'DePatch.lnk'\n"
-                "$deskLnk = Join-Path $desktop 'DePatch.lnk'\n"
-                "$targets = @()\n"
-                "if ($createMissing -or (Test-Path -LiteralPath $deskLnk)) { $targets += $deskLnk }\n"
-                "if (Test-Path -LiteralPath $startMenu) { $targets += $startMenu }\n"
-                "$cnt = 0\n"
-                "foreach ($lnk in $targets) {\n"
-                "  try {\n"
-                "    $sc = $wsh.CreateShortcut($lnk)\n"
-                "    if ($sc.TargetPath -ne $exe -or $sc.IconLocation -ne \"$exe,0\" -or $sc.WorkingDirectory -ne $wd) {\n"
-                "      $sc.TargetPath = $exe\n"
-                "      $sc.WorkingDirectory = $wd\n"
-                "      $sc.IconLocation = \"$exe,0\"\n"
-                "      $sc.Description = 'DePatch — Google Antigravity'\n"
-                "      $sc.Save()\n"
-                "      $cnt++\n"
-                "    }\n"
-                "  } catch {}\n"
-                "}\n"
-                "Write-Output $cnt\n"
+                "$ErrorActionPreference = 'SilentlyContinue'; "
+                "$exe = $env:DEPATCH_LNK_EXE; "
+                "$createMissing = ($env:DEPATCH_LNK_CREATE -eq '1'); "
+                "$wd = [System.IO.Path]::GetDirectoryName($exe); "
+                "$wsh = New-Object -ComObject WScript.Shell; "
+                "$desktop = [Environment]::GetFolderPath('Desktop'); "
+                "$startMenu = Join-Path ([Environment]::GetFolderPath('Programs')) 'DePatch.lnk'; "
+                "$deskLnk = Join-Path $desktop 'DePatch.lnk'; "
+                "$targets = @(); "
+                "if ($createMissing -or (Test-Path -LiteralPath $deskLnk)) { $targets += $deskLnk }; "
+                "if (Test-Path -LiteralPath $startMenu) { $targets += $startMenu }; "
+                "$cnt = 0; "
+                "$desc = 'DePatch ' + [char]0x2014 + ' Google Antigravity'; "
+                "foreach ($lnk in $targets) { "
+                "try { "
+                "$sc = $wsh.CreateShortcut($lnk); "
+                "if ($sc.TargetPath -ne $exe -or $sc.IconLocation -ne \"$exe,0\" -or $sc.WorkingDirectory -ne $wd) { "
+                "$sc.TargetPath = $exe; "
+                "$sc.WorkingDirectory = $wd; "
+                "$sc.IconLocation = \"$exe,0\"; "
+                "$sc.Description = $desc; "
+                "$sc.Save(); "
+                "$cnt++; "
+                "} "
+                "} catch {} "
+                "}; "
+                "Write-Output $cnt"
             )
-            encoded = base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
             env = clean_pyinstaller_env()
             env["DEPATCH_LNK_EXE"] = exe_path
             env["DEPATCH_LNK_CREATE"] = "1" if create_if_missing else "0"
             try:
                 r = subprocess.run(
-                    ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
+                    ["powershell", "-NoProfile", "-Command", ps],
                     env=env,
                     capture_output=True,
                     text=True,
@@ -812,8 +830,84 @@ def sync_desktop_shortcuts(exe_path=None, create_if_missing=False, sync_copies=F
     return {"ok": True, "updated_shortcuts": updated_shortcuts, "synced_copies": synced_copies}
 
 
+def _windows_update_log_path():
+    try:
+        from patcher.core.engine import get_state_dir
+        return os.path.join(get_state_dir(), "update_apply.log")
+    except Exception:
+        return os.path.join(tempfile.gettempdir(), "depatch_update_apply.log")
+
+
+def _append_windows_update_log(msg):
+    log_path = _windows_update_log_path()
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(f"[{ts}] {msg}\n")
+    except OSError:
+        pass
+
+
+def _windows_self_replace_inplace(src_path, dst_path):
+    """Заменяет работающий .exe через атомарное NTFS-переименование прямо из Python (без PowerShell)."""
+    if not os.path.isfile(src_path) or not os.path.isfile(dst_path):
+        return False
+
+    old_path = f"{dst_path}.update_old.{os.getpid()}"
+    try:
+        if os.path.exists(old_path):
+            os.remove(old_path)
+    except OSError:
+        old_path = f"{dst_path}.update_old.{os.getpid()}.{int(time.time() * 1000)}"
+
+    _append_windows_update_log(f"In-place self-replace: {src_path} -> {dst_path}")
+    try:
+        os.replace(dst_path, old_path)
+    except OSError as e:
+        _append_windows_update_log(f"In-place rename fallback needed: {e}")
+        return False
+
+    try:
+        os.replace(src_path, dst_path)
+    except OSError as e:
+        # Откатываем исходный бинарник на место, чтобы приложение не осталось без exe
+        try:
+            if os.path.exists(old_path) and not os.path.exists(dst_path):
+                os.replace(old_path, dst_path)
+        except OSError:
+            pass
+        _append_windows_update_log(f"In-place move failed (rolled back): {e}")
+        return False
+
+    _append_windows_update_log("Binary replaced successfully (native NTFS rename).")
+    try:
+        sync_desktop_shortcuts(dst_path, create_if_missing=False, sync_copies=True)
+    except Exception:
+        pass
+
+    env = clean_pyinstaller_env()
+    env["DEPATCH_RELAUNCH"] = "1"
+    relaunch_cwd = os.path.dirname(dst_path) or None
+    flags = (
+        getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    )
+    subprocess.Popen(
+        [dst_path],
+        cwd=relaunch_cwd if (relaunch_cwd and os.path.isdir(relaunch_cwd)) else None,
+        env=env,
+        creationflags=flags,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    _append_windows_update_log(f"Relaunched (native): {dst_path}")
+    return True
+
+
 def _spawn_windows_self_replace(src_path, dst_path):
-    """Запускает скрытый PowerShell-процесс для замены .exe, синхронизации копий/ярлыков и гарантированного перезапуска."""
+    """Запасной PowerShell-сценарий замены .exe (только если NTFS rename-aside заблокирован)."""
     main_pid = os.getpid()
     pids = [str(main_pid)]
     ppid = os.getppid()
@@ -822,13 +916,7 @@ def _spawn_windows_self_replace(src_path, dst_path):
 
     asset_name = os.path.basename(dst_path)
     sync_copies = _known_windows_install_copies(asset_name, exclude_path=dst_path)
-
-    log_path = ""
-    try:
-        from patcher.core.engine import get_state_dir
-        log_path = os.path.join(get_state_dir(), "update_apply.log")
-    except Exception:
-        log_path = os.path.join(tempfile.gettempdir(), "depatch_update_apply.log")
+    log_path = _windows_update_log_path()
 
     ps_script = (
         "$ErrorActionPreference = 'SilentlyContinue'\n"
@@ -839,7 +927,7 @@ def _spawn_windows_self_replace(src_path, dst_path):
         "$syncList = @($env:DEPATCH_UPD_SYNC -split '\\|' | Where-Object { $_.Trim() })\n"
         "$pids = @($env:DEPATCH_UPD_PIDS -split ',' | Where-Object { $_ -match '^\\d+$' } | ForEach-Object { [int]$_ })\n"
         "function Write-UpdLog($m) { if ($log) { try { Add-Content -LiteralPath $log -Value \"[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $m\" -Encoding UTF8 } catch {} } }\n"
-        "Write-UpdLog \"Start self-replace: $src -> $dst (wait pids: $($pids -join ','))\"\n"
+        "Write-UpdLog \"Start fallback self-replace: $src -> $dst (wait pids: $($pids -join ','))\"\n"
         "$deadline = (Get-Date).AddSeconds(20)\n"
         "while ((Get-Date) -lt $deadline) {\n"
         "  $alive = $false\n"
@@ -878,7 +966,7 @@ def _spawn_windows_self_replace(src_path, dst_path):
         "  }\n"
         "}\n"
         "if ($moved) {\n"
-        "  Write-UpdLog 'Binary replaced successfully.'\n"
+        "  Write-UpdLog 'Binary replaced successfully (fallback).'\n"
         "  Unblock-File -LiteralPath $dst -ErrorAction SilentlyContinue\n"
         "  foreach ($cp in $syncList) {\n"
         "    try {\n"
@@ -897,6 +985,7 @@ def _spawn_windows_self_replace(src_path, dst_path):
         "    }\n"
         "  }\n"
         "  $wd = [System.IO.Path]::GetDirectoryName($dst)\n"
+        "  $desc = 'DePatch ' + [char]0x2014 + ' Google Antigravity'\n"
         "  try {\n"
         "    $wsh = New-Object -ComObject WScript.Shell\n"
         "    $deskLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'DePatch.lnk'\n"
@@ -909,7 +998,7 @@ def _spawn_windows_self_replace(src_path, dst_path):
         "      $sc.TargetPath = $dst\n"
         "      $sc.WorkingDirectory = $wd\n"
         "      $sc.IconLocation = \"$dst,0\"\n"
-        "      $sc.Description = 'DePatch — Google Antigravity'\n"
+        "      $sc.Description = $desc\n"
         "      $sc.Save()\n"
         "    }\n"
         "    Write-UpdLog 'Desktop shortcuts refreshed.'\n"
@@ -932,8 +1021,12 @@ def _spawn_windows_self_replace(src_path, dst_path):
         "} else {\n"
         "  Write-UpdLog 'ERROR: failed to replace binary after retries.'\n"
         "}\n"
+        "if ($PSCommandPath) { Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue }\n"
     )
-    encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+    fd, ps_path = tempfile.mkstemp(prefix="depatch_upd_", suffix=".ps1")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(ps_script)
+
     env = clean_pyinstaller_env()
     env["DEPATCH_UPD_SRC"] = src_path
     env["DEPATCH_UPD_DST"] = dst_path
@@ -948,7 +1041,7 @@ def _spawn_windows_self_replace(src_path, dst_path):
         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
     )
     subprocess.Popen(
-        ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps_path],
         env=env,
         creationflags=flags,
         stdin=subprocess.DEVNULL,
@@ -1170,7 +1263,8 @@ def perform_self_update(release_info=None, on_progress=None, on_status=None):
 
         try:
             if os.name == "nt":
-                _spawn_windows_self_replace(tmp_path, target_exe)
+                if not _windows_self_replace_inplace(tmp_path, target_exe):
+                    _spawn_windows_self_replace(tmp_path, target_exe)
             else:
                 from patcher.utils.file import fix_posix_permissions
 

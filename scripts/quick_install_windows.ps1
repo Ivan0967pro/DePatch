@@ -170,6 +170,7 @@ try {
         Write-Host ((_Tr '[+] DePatch \u0443\u0436\u0435 \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u043b\u0435\u043d') + "${verHint}: $ExePath") -ForegroundColor Green
         Ensure-DesktopEntry -TargetExe $ExePath -WorkDir $InstallDir
         Write-Host (_Tr '[*] \u041e\u0442\u043a\u0440\u044b\u0432\u0430\u044e \u043c\u0435\u043d\u044e DePatch...') -ForegroundColor Cyan
+        $env:PYINSTALLER_RESET_ENVIRONMENT = "1"
         Start-Process -FilePath $ExePath -WorkingDirectory $InstallDir
         return
     }
@@ -233,6 +234,7 @@ try {
 
     Write-Host ((_Tr '[+] \u0423\u0441\u0442\u0430\u043d\u043e\u0432\u043b\u0435\u043d\u043e: ') + $ExePath) -ForegroundColor Green
     Write-Host (_Tr '[*] \u041e\u0442\u043a\u0440\u044b\u0432\u0430\u044e \u043c\u0435\u043d\u044e DePatch...') -ForegroundColor Cyan
+    $env:PYINSTALLER_RESET_ENVIRONMENT = "1"
     Start-Process -FilePath $ExePath -WorkingDirectory $InstallDir
 } catch {
     if (Test-Path -LiteralPath $TmpPath) {

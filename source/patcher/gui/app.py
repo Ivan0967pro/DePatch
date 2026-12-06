@@ -1181,7 +1181,10 @@ def run_gui(skip_update_check=False, _test_hook=None):
                 try:
                     if os.environ.get("DEPATCH_RELAUNCH") == "1":
                         notify_windows_shell_icon_refresh()
-                    cleanup_stale_update_files()
+                    if cleanup_stale_update_files() == 0 and os.environ.get("DEPATCH_RELAUNCH") == "1":
+                        import time as _time
+                        _time.sleep(0.5)
+                        cleanup_stale_update_files()
                 except Exception:
                     pass
                 if changed_any and not self._closed:

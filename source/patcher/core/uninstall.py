@@ -4,8 +4,8 @@ import os
 import re
 import sys
 import glob
-import base64
 import shutil
+import tempfile
 import subprocess
 
 from patcher.core.engine import (
@@ -206,12 +206,16 @@ def _spawn_windows_self_delete(plan):
         "  if ($left -eq 0) { break }\n"
         "  Start-Sleep -Milliseconds 300\n"
         "}\n"
-        "try {\n"
-        "  Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class ShDelNotify { [DllImport(\"shell32.dll\")] public static extern void SHChangeNotify(int e, uint f, IntPtr a, IntPtr b); }' -ErrorAction SilentlyContinue\n"
-        "  [ShDelNotify]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)\n"
-        "} catch {}\n"
+        "if ($PSCommandPath) { Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue }\n"
     )
-    encoded = base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
+    try:
+        from patcher.utils.update import notify_windows_shell_icon_refresh
+        notify_windows_shell_icon_refresh()
+    except Exception:
+        pass
+    fd, ps_path = tempfile.mkstemp(prefix="depatch_uninst_", suffix=".ps1")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(ps)
     env = clean_pyinstaller_env()
     env["DEPATCH_UNINST_PIDS"] = ",".join(pids)
     env["DEPATCH_UNINST_FILES"] = "|".join(plan["binaries"] + plan["shortcuts"])
@@ -222,7 +226,7 @@ def _spawn_windows_self_delete(plan):
         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
     )
     subprocess.Popen(
-        ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps_path],
         env=env,
         creationflags=flags,
         stdin=subprocess.DEVNULL,

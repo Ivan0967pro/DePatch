@@ -1232,6 +1232,7 @@ class TestV250Features(unittest.TestCase):
             captured = {}
 
             def _fake_popen(cmd, **kw):
+                captured["cmd"] = cmd
                 captured["flags"] = kw.get("creationflags", 0)
                 captured["env"] = kw.get("env", {})
                 return mock.MagicMock()
@@ -1245,10 +1246,20 @@ class TestV250Features(unittest.TestCase):
             }
             with mock.patch.object(uninstall.subprocess, "Popen", side_effect=_fake_popen):
                 uninstall._spawn_windows_self_delete(fake_plan)
-            self.assertEqual(captured["flags"] & 0x00000008, 0)
-            self.assertNotEqual(captured["flags"] & 0x08000000, 0)
-            self.assertIn(str(fake_bin), captured["env"]["DEPATCH_UNINST_FILES"])
-            self.assertIn(str(state_dir), captured["env"]["DEPATCH_UNINST_DIRS"])
+            try:
+                self.assertEqual(captured["flags"] & 0x00000008, 0)
+                self.assertNotEqual(captured["flags"] & 0x08000000, 0)
+                self.assertNotIn("-EncodedCommand", captured["cmd"])
+                self.assertIn("-File", captured["cmd"])
+                ps_text = Path(captured["cmd"][captured["cmd"].index("-File") + 1]).read_text(encoding="utf-8")
+                self.assertNotIn("Add-Type", ps_text)
+                self.assertIn(str(fake_bin), captured["env"]["DEPATCH_UNINST_FILES"])
+                self.assertIn(str(state_dir), captured["env"]["DEPATCH_UNINST_DIRS"])
+            finally:
+                try:
+                    Path(captured["cmd"][captured["cmd"].index("-File") + 1]).unlink()
+                except OSError:
+                    pass
 
             # Verify full uninstall non-frozen flow removes shortcuts, state dir, and calls rollbacks when requested
             fake_targets = [{"id": "manager", "name": "Antigravity 2.0", "found": True, "has_backup": True}]
@@ -1603,9 +1614,17 @@ class TestV250Features(unittest.TestCase):
                 mock.patch.object(update_utils.subprocess, "Popen", side_effect=_fake_popen),
             ):
                 update_utils._spawn_windows_self_replace(str(src), str(dst))
-            ps_decoded = base64.b64decode(captured["cmd"][-1]).decode("utf-16-le")
-            self.assertNotIn("Add-Type", ps_decoded)
-            self.assertIn("DEPATCH_RELAUNCH", ps_decoded)
+            self.assertNotIn("-EncodedCommand", captured["cmd"])
+            ps_file = Path(captured["cmd"][captured["cmd"].index("-File") + 1])
+            try:
+                ps_decoded = ps_file.read_text(encoding="utf-8")
+                self.assertNotIn("Add-Type", ps_decoded)
+                self.assertIn("DEPATCH_RELAUNCH", ps_decoded)
+            finally:
+                try:
+                    ps_file.unlink()
+                except OSError:
+                    pass
 
         # 3. Single-instance lock blocks duplicates cleanly
         lock_name = f"DePatch_UnitTest_{os.getpid()}"

@@ -197,8 +197,6 @@ class TestAdminAndUpdaterSecurity(unittest.TestCase):
             self.assertTrue(any(x == "WAYLAND_DISPLAY=wayland-1" for x in elev))
 
     def test_clean_pyinstaller_env_and_relaunch_sanitization(self):
-        import base64
-
         fake_mei = r"C:\Temp\_MEI000017f0" if os.name == "nt" else "/tmp/_MEI000017f0"
         dirty = {
             "PATH": "/usr/bin",
@@ -267,28 +265,66 @@ class TestAdminAndUpdaterSecurity(unittest.TestCase):
             self.assertFalse(k.upper().startswith("_PYI_"), f"Leaked {k} into self-replace Popen env")
             self.assertNotIn(k.upper(), ("_MEIPASS", "_MEIPASS2"))
         self.assertEqual(captured["env"].get("PYINSTALLER_RESET_ENVIRONMENT"), "1")
-        enc_idx = captured["cmd"].index("-EncodedCommand") + 1
-        ps_decoded = base64.b64decode(captured["cmd"][enc_idx]).decode("utf-16-le")
-        self.assertIn("_PYI_*", ps_decoded)
-        self.assertIn("PYINSTALLER_RESET_ENVIRONMENT", ps_decoded)
-        self.assertIn("Remove-Item", ps_decoded)
-        if os.name == "nt":
-            # Verify generated self-replace script parses cleanly in Windows PowerShell 5.1
-            with tempfile.NamedTemporaryFile("w", suffix=".ps1", encoding="utf-8", delete=False) as tf:
-                tf.write(ps_decoded)
-                tf_path = tf.name
-            try:
+        self.assertNotIn("-EncodedCommand", captured["cmd"])
+        self.assertNotIn("-WindowStyle", captured["cmd"])
+        ps_file = Path(captured["cmd"][captured["cmd"].index("-File") + 1])
+        try:
+            ps_decoded = ps_file.read_text(encoding="utf-8")
+            self.assertIn("_PYI_*", ps_decoded)
+            self.assertIn("PYINSTALLER_RESET_ENVIRONMENT", ps_decoded)
+            self.assertIn("Remove-Item", ps_decoded)
+            if os.name == "nt":
+                # Verify generated self-replace script parses cleanly in Windows PowerShell 5.1
                 chk = (
-                    f"$errs = $null; $null = [System.Management.Automation.Language.Parser]::ParseFile('{tf_path}', [ref]$null, [ref]$errs); "
+                    f"$errs = $null; $null = [System.Management.Automation.Language.Parser]::ParseFile('{ps_file}', [ref]$null, [ref]$errs); "
                     "if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_.ToString() }; exit 1 }"
                 )
                 r_ps = subprocess.run(["powershell", "-NoProfile", "-Command", chk], capture_output=True, text=True, timeout=15)
                 self.assertEqual(r_ps.returncode, 0, r_ps.stderr)
-            finally:
-                try:
-                    os.remove(tf_path)
-                except OSError:
-                    pass
+        finally:
+            try:
+                ps_file.unlink()
+            except OSError:
+                pass
+
+        # _windows_self_replace_inplace performs atomic rename-aside + Python relaunch with zero PowerShell!
+        with tempfile.TemporaryDirectory() as tmp:
+            dst_exe = Path(tmp) / "DePatch_Windows_x64.exe"
+            src_exe = Path(tmp) / "DePatch_Windows_x64.exe.update_new"
+            dst_exe.write_bytes(b"OLD_BIN_DATA")
+            src_exe.write_bytes(b"NEW_BIN_DATA")
+            popen_calls = []
+
+            def _fake_inplace_popen(cmd, **kw):
+                popen_calls.append((cmd, kw))
+                return mock.MagicMock()
+
+            with (
+                mock.patch.dict(os.environ, {"_PYI_PARENT_PROCESS_LEVEL": "1", "_MEIPASS": fake_mei}, clear=False),
+                mock.patch.object(update_utils, "sync_desktop_shortcuts") as mock_sync,
+                mock.patch.object(update_utils.subprocess, "Popen", side_effect=_fake_inplace_popen),
+            ):
+                ok_in = update_utils._windows_self_replace_inplace(str(src_exe), str(dst_exe))
+
+            self.assertTrue(ok_in)
+            self.assertEqual(dst_exe.read_bytes(), b"NEW_BIN_DATA")
+            self.assertFalse(src_exe.exists())
+            old_backups = list(Path(tmp).glob("DePatch_Windows_x64.exe.update_old.*"))
+            self.assertEqual(len(old_backups), 1)
+            self.assertEqual(old_backups[0].read_bytes(), b"OLD_BIN_DATA")
+            mock_sync.assert_called_once()
+            self.assertEqual(len(popen_calls), 1)
+            self.assertEqual(popen_calls[0][0], [str(dst_exe)])
+            in_env = popen_calls[0][1]["env"]
+            self.assertEqual(in_env.get("DEPATCH_RELAUNCH"), "1")
+            self.assertEqual(in_env.get("PYINSTALLER_RESET_ENVIRONMENT"), "1")
+            self.assertFalse(any(k.upper().startswith("_PYI_") for k in in_env))
+
+            # Verify binary .lnk quick check skips PowerShell when path already matches
+            lnk_ok = Path(tmp) / "DePatch.lnk"
+            lnk_ok.write_bytes(b"\x4c\x00\x00\x00" + str(dst_exe).encode("utf-16-le") + b"\x00\x00")
+            self.assertFalse(update_utils._windows_shortcut_needs_update(str(lnk_ok), str(dst_exe)))
+            self.assertTrue(update_utils._windows_shortcut_needs_update(str(lnk_ok), str(Path(tmp) / "Other.exe")))
 
         # run_as_admin hides _PYI_* during ShellExecuteW and restores them afterward
         if os.name == "nt":
@@ -401,6 +437,7 @@ class TestAdminAndUpdaterSecurity(unittest.TestCase):
                 mock.patch.object(update_utils, "cleanup_stale_update_files"),
                 mock.patch.object(update_utils, "_download_file", side_effect=_fake_download),
                 mock.patch.object(update_utils, "_fetch_expected_sha256", return_value=wrong_sha),
+                mock.patch.object(update_utils, "_windows_self_replace_inplace") as mock_inplace,
                 mock.patch.object(update_utils, "_spawn_windows_self_replace") as mock_replace,
             ):
                 res = update_utils.perform_self_update(release_info=rel)
@@ -410,6 +447,7 @@ class TestAdminAndUpdaterSecurity(unittest.TestCase):
             self.assertIn("SHA-256", res["message"])
             self.assertFalse(tmp_new.exists(), "Tampered download must be deleted immediately")
             self.assertEqual(fake_exe.read_bytes(), b"OLD_EXE")
+            mock_inplace.assert_not_called()
             mock_replace.assert_not_called()
 
     def test_updater_rejects_truncated_small_binary_and_content_length_short_read(self):
