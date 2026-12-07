@@ -36,7 +36,7 @@ def _win_candidate_roots():
     scoop = os.environ.get("SCOOP", "")
     if scoop:
         out.append(os.path.join(scoop, "apps"))
-    
+
     # Реестр
     try:
         import winreg
@@ -72,7 +72,7 @@ def _win_candidate_roots():
                     pass
     except ImportError:
         pass
-    
+
     return [p for p in out if p and os.path.isdir(p)]
 
 
@@ -105,14 +105,14 @@ def _posix_candidate_roots():
 def find_manager_binary():
     """Ищет бинарный файл language_server (language_server.exe на Windows)."""
     rel = os.path.join("resources", "bin", "language_server" + (".exe" if os.name == "nt" else ""))
-    
+
     # 1. Поиск в PATH через which
     w = shutil.which("language_server")
     if w:
         return w
-        
+
     cands = []
-    
+
     # 2. Поиск в стандартных директориях
     if os.name == "nt":
         for root in _win_candidate_roots():
@@ -131,7 +131,7 @@ def find_manager_binary():
             direct = os.path.join(root, rel)
             if os.path.isfile(direct):
                 cands.append(direct)
-                
+
     deduped = _dedup_newest(cands)
     return deduped[0] if deduped else ""
 
@@ -143,13 +143,13 @@ def resolve_manager_path(raw_path):
     if not cleaned:
         return ""
     resolved = os.path.abspath(os.path.expandvars(os.path.expanduser(cleaned)))
-    
+
     if os.path.isfile(resolved):
         name = os.path.basename(resolved).lower()
         if name in ("language_server", "language_server.exe"):
             return resolved
         return resolved
-        
+
     if os.path.isdir(resolved):
         rel = os.path.join("resources", "bin", "language_server" + (".exe" if os.name == "nt" else ""))
         path1 = os.path.join(resolved, rel)
@@ -164,7 +164,7 @@ def resolve_manager_path(raw_path):
         path3 = os.path.join(resolved, "language_server" + (".exe" if os.name == "nt" else ""))
         if os.path.isfile(path3):
             return path3
-            
+
     return ""
 
 

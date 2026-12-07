@@ -2,7 +2,6 @@ import os
 import sys
 import csv
 import io
-import json
 import time
 import re
 import ctypes
@@ -16,6 +15,11 @@ from xml.sax.saxutils import escape as _xml_escape, unescape as _xml_unescape
 
 import patcher.core.engine as _engine_mod
 from patcher.constants import VERSION
+from patcher.core.config import (
+    atomic_write_small_text as _atomic_write_small_text,
+    load_config_from_dir as _load_config_from_dir,
+    save_config_to_dir as _save_config_to_dir,
+)
 from patcher.core.engine import (
     cleanup_stale_swap_files,
     get_state_dir,
@@ -45,7 +49,6 @@ _ORIG_GET_STATE_DIR = get_state_dir
 _ORIG_ENGINE_LOAD_CONFIG = _engine_load_config
 _ORIG_ENGINE_SAVE_CONFIG = _engine_save_config
 _ORIG_SUBPROCESS_RUN = subprocess.run
-_CONFIG_IO_LOCK = threading.Lock()
 
 
 def _active_state_dir():
@@ -95,121 +98,18 @@ def _decode_subprocess_out(raw):
     return raw.decode("utf-8", errors="replace")
 
 
-def _atomic_write_small_text(path, content):
-    """Атомарно записывает небольшой служебный файл (PID / IPC-сигнал / конфиг) без окна пустого файла."""
-    parent = os.path.dirname(os.path.abspath(path))
-    os.makedirs(parent, exist_ok=True)
-    stamp = f"{os.getpid()}.{threading.get_ident()}"
-    tmp = f"{path}.{stamp}.tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            f.write(content)
-            f.flush()
-            try:
-                os.fsync(f.fileno())
-            except OSError:
-                pass
-        for attempt in range(4):
-            try:
-                os.replace(tmp, path)
-                tmp = ""
-                break
-            except PermissionError:
-                if attempt == 3:
-                    raise
-                time.sleep(0.015 * (attempt + 1))
-        fix_posix_permissions(path)
-        return True
-    except OSError:
-        return False
-    finally:
-        if tmp and os.path.isfile(tmp):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
-
-
-def _default_config_dict():
-    return {
-        "paths": {},
-        "guard_interval_sec": 3,
-        "guard_opt_out": False,
-        "monitor_opt_out": False,
-        "auto_launch_after_patch": True,
-    }
-
-
-def _normalize_config_dict(data):
-    base = _default_config_dict()
-    if not isinstance(data, dict):
-        return base
-    out = dict(data)
-    if not isinstance(out.get("paths"), dict):
-        out["paths"] = {}
-    out.setdefault("guard_interval_sec", 3)
-    out.setdefault("guard_opt_out", False)
-    out.setdefault("monitor_opt_out", False)
-    out.setdefault("auto_launch_after_patch", True)
-    return out
-
-
 def load_config():
-    """Читает ~/.depatch/config.json с защитой от гонок записи и авто-восстановлением из .bak при сбое."""
+    """Читает ~/.depatch/config.json через единый модуль config.py (с уважением monkey-patch engine.load_config)."""
     if _engine_mod.load_config is not _ORIG_ENGINE_LOAD_CONFIG:
         return _engine_mod.load_config()
-    p = os.path.join(_active_state_dir(), "config.json")
-    bak = p + ".bak"
-    with _CONFIG_IO_LOCK:
-        for attempt in range(3):
-            if not os.path.isfile(p):
-                break
-            try:
-                with open(p, "r", encoding="utf-8") as f:
-                    raw = f.read()
-                if not raw.strip():
-                    raise ValueError("empty config.json")
-                data = json.loads(raw)
-                if isinstance(data, dict):
-                    return _normalize_config_dict(data)
-                raise ValueError("config root is not a JSON object")
-            except PermissionError:
-                if attempt < 2:
-                    time.sleep(0.015 * (attempt + 1))
-                    continue
-            except Exception:
-                if attempt == 0:
-                    time.sleep(0.01)
-                    continue
-                break
-
-        if os.path.isfile(bak):
-            try:
-                with open(bak, "r", encoding="utf-8") as f:
-                    bak_data = json.load(f)
-                if isinstance(bak_data, dict):
-                    norm = _normalize_config_dict(bak_data)
-                    _atomic_write_small_text(p, json.dumps(norm, indent=2, ensure_ascii=False) + "\n")
-                    return norm
-            except Exception:
-                pass
-    return _default_config_dict()
+    return _load_config_from_dir(_active_state_dir())
 
 
 def save_config(cfg):
-    """Атомарно сохраняет ~/.depatch/config.json (через временный файл + os.replace и резервную копию .bak)."""
+    """Атомарно сохраняет ~/.depatch/config.json через единый модуль config.py."""
     if _engine_mod.save_config is not _ORIG_ENGINE_SAVE_CONFIG:
         return _engine_mod.save_config(cfg)
-    if not isinstance(cfg, dict):
-        return False
-    p = os.path.join(_active_state_dir(), "config.json")
-    bak = p + ".bak"
-    payload = json.dumps(cfg, indent=2, ensure_ascii=False) + "\n"
-    with _CONFIG_IO_LOCK:
-        ok_main = _atomic_write_small_text(p, payload)
-        if ok_main:
-            _atomic_write_small_text(bak, payload)
-        return ok_main
+    return _save_config_to_dir(_active_state_dir(), cfg)
 
 
 def _log_path():

@@ -20,7 +20,6 @@ from patcher.ide import patcher as ide_patcher
 from patcher.manager import discovery as mgr_discovery
 from patcher.manager import patcher as mgr_patcher
 from patcher.utils import atomic, binary as bin_utils, file as file_utils, version as ver_utils
-from patcher.vscode import discovery as vs_discovery
 from patcher.vscode import patcher as vs_patcher
 
 

@@ -1,5 +1,5 @@
 APP_NAME = "DePatch"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 MIN_AG_VERSION = "2.5.5"
 MIN_ANTIGRAVITY_VERSION = "2.15.0"
 DOWNLOAD_URL = "https://antigravity.google/download"
@@ -20,4 +20,3 @@ COLOR_GRAY = CSI + "90m"
 COLOR_WHITE = CSI + "97m"
 COLOR_MAGENTA = CSI + "35m"
 COLOR_UNDERLINE = CSI + "4m"
-

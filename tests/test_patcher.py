@@ -33,7 +33,7 @@ class DummyGate:
 class TestConstantsAndAtomic(unittest.TestCase):
     def test_versions(self):
         self.assertEqual(constants.APP_NAME, "DePatch")
-        self.assertEqual(constants.VERSION, "1.1.0")
+        self.assertEqual(constants.VERSION, "1.2.0")
         self.assertEqual(constants.MIN_AG_VERSION, "2.5.5")
         self.assertEqual(constants.MIN_ANTIGRAVITY_VERSION, "2.15.0")
 
@@ -1574,7 +1574,6 @@ class TestV250Features(unittest.TestCase):
             self.assertIn("# [DePatch] 127.65.71.1 cloudcode-pa.googleapis.com", hosts_f.read_text(encoding="utf-8"))
 
     def test_update_redirect_fallback_and_single_instance_lock(self):
-        import base64
         from patcher.utils.admin import acquire_single_instance_lock, release_single_instance_lock
 
         # 1. GitHub API 403 rate-limit fallback via /releases/latest redirect
@@ -2407,7 +2406,6 @@ class TestIdeV28AndUnifiedAgyV103(unittest.TestCase):
             self.assertEqual(Path(srcs["ide_renderer"]).resolve(), w2_ren.resolve())
 
         # Direct test of _probe_google_api_geo (aistudio.google.com 302 Location) without mocking it away
-        import io
         import urllib.error
         import urllib.request
         from email.message import Message
@@ -3255,6 +3253,341 @@ class TestIdeAutoRestartAndIsolation(unittest.TestCase):
                 restarted = gui_app._post_guard_once_launches(g_res, auto_launch=True)
                 self.assertEqual(restarted, ["Antigravity IDE"])
                 mock_guard_relaunch.assert_called_once_with("ide", target_path=str(guard_js), skip_if_running=False)
+
+
+class TestAuditAndMacOSFixes(unittest.TestCase):
+    def test_tls_handshake_timeout_detected_and_classified(self):
+        class _FakeSock:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        with (
+            mock.patch.object(engine.socket, "getaddrinfo", return_value=[(0, 0, 0, "", ("172.217.119.4", 443))]),
+            mock.patch.object(engine.socket, "create_connection", return_value=_FakeSock()),
+            mock.patch.object(engine, "_probe_tls_handshake", side_effect=TimeoutError("timed out")),
+            mock.patch.object(engine, "_inspect_hosts_file_overrides", return_value=[]),
+            mock.patch.object(engine, "_get_system_dns_servers", return_value=["1.1.1.1"]),
+        ):
+            net = engine.check_network_diagnostics(timeout=1.0)
+        self.assertFalse(net["ok"])
+        self.assertEqual(
+            net["tls_failed"],
+            ["cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com", "generativelanguage.googleapis.com"],
+        )
+        self.assertIn("TLS handshake", net["message"])
+
+        probs = diagnostics.classify_problems(
+            targets=[], network_res=net, ag2_stages=[], ide_stages=[], recent_errors=[]
+        )
+        self.assertIn("TLS_HANDSHAKE_FAILED", {p["code"] for p in probs})
+
+    def test_macos_library_logs_antigravity_discovery_and_loadcodeassist_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mac_logs = root / "Library" / "Logs" / "Antigravity"
+            mac_logs.mkdir(parents=True)
+            (mac_logs / "main.log").write_text("2026-12-07 09:36:44 [info] starting app\n", encoding="utf-8")
+            (mac_logs / "language_server.log").write_text(
+                'E1207 09:37:01.000000 123 auth.go:99] failed to get load code assist response: '
+                'Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": net/http: TLS handshake timeout\n',
+                encoding="utf-8",
+            )
+            roots = {
+                "ag2": str(root / "Library" / "Application Support" / "Antigravity"),
+                "ag2_logs": str(mac_logs),
+                "ide": str(root / "Library" / "Application Support" / "Antigravity IDE"),
+                "ide_logs": str(root / "Library" / "Logs" / "Antigravity IDE"),
+                "gemini": str(root / ".gemini" / "antigravity"),
+            }
+            sources = diagnostics.discover_antigravity_log_sources(roots=roots)
+            self.assertEqual(Path(sources["ag2_main"]).resolve(), (mac_logs / "main.log").resolve())
+            self.assertEqual(Path(sources["ag2_ls"]).resolve(), (mac_logs / "language_server.log").resolve())
+
+            probs = diagnostics.classify_problems(
+                targets=[],
+                network_res={"ok": True},
+                ag2_stages=[],
+                ide_stages=[],
+                recent_errors=[
+                    'Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": net/http: TLS handshake timeout'
+                ],
+            )
+            self.assertIn("LOG_NETWORK_ERROR", {p["code"] for p in probs})
+
+    def test_elf64_prefers_real_text_section_over_init(self):
+        import struct
+        from patcher.utils.binary import inspect_binary_layout
+
+        shstr = b"\x00.init\x00.text\x00.shstrtab\x00"
+        init_off, init_va, init_sz = 0x200, 0x1000, 0x20
+        text_off, text_va, text_sz = 0x300, 0x2000, 0x40
+        str_off = 0x340
+        shoff = 0x400
+
+        buf = bytearray(shoff + 4 * 64)
+        buf[0:16] = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+        struct.pack_into("<HHIQQQIHHHHHH", buf, 16, 2, 62, 1, text_va, 0, shoff, 0, 64, 56, 0, 64, 4, 3)
+        buf[str_off : str_off + len(shstr)] = shstr
+
+        struct.pack_into("<IIQQQQIIQQ", buf, shoff + 1 * 64, 1, 1, 0x6, init_va, init_off, init_sz, 0, 0, 16, 0)
+        struct.pack_into("<IIQQQQIIQQ", buf, shoff + 2 * 64, 7, 1, 0x6, text_va, text_off, text_sz, 0, 0, 16, 0)
+        struct.pack_into("<IIQQQQIIQQ", buf, shoff + 3 * 64, 13, 3, 0, 0, str_off, len(shstr), 0, 0, 1, 0)
+
+        layout = inspect_binary_layout(bytes(buf))
+        self.assertEqual(layout["format"], "elf")
+        self.assertEqual(layout["text_raw_offset"], text_off)
+        self.assertEqual(layout["text_va"], text_va)
+        self.assertEqual(layout["text_vsize"], text_sz)
+
+    def test_win_mutex_access_denied_blocks_duplicate_instance(self):
+        if os.name != "nt":
+            self.skipTest("Windows mutex test runs on Windows")
+        from patcher.utils import admin
+
+        fake_k32 = mock.MagicMock()
+        fake_k32.CreateMutexW.return_value = 0
+        fake_k32.GetLastError.return_value = 5
+        with mock.patch.object(admin.ctypes.windll, "kernel32", fake_k32):
+            self.assertFalse(admin.acquire_single_instance_lock("DePatch_Test_AccessDenied", wait_sec=0.0))
+
+    def test_updater_blocks_redirect_without_sha256_and_compares_versions(self):
+        import hashlib
+
+        self.assertFalse(update_utils._is_newer_version("v1.2.0", "1.2"))
+        self.assertTrue(update_utils._is_newer_version("v1.2.1", "1.2"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_exe = Path(tmp) / "DePatch_Windows_x64.exe"
+            fake_exe.write_bytes(b"OLD_EXE")
+            payload = b"X" * (600 * 1024)
+            sha = hashlib.sha256(payload).hexdigest()
+            rel = {
+                "tag": "v99.0.0",
+                "from_redirect": True,
+                "assets": [
+                    {"name": "DePatch_Windows_x64.exe", "url": "https://example.com/bin.exe", "size": len(payload)},
+                    {"name": "SHA256SUMS.txt", "url": "https://example.com/SHA256SUMS.txt", "size": 128},
+                ],
+            }
+
+            def _fake_dl(_u, d, **_kw):
+                Path(d).write_bytes(payload)
+                return len(payload), sha
+
+            with (
+                mock.patch.object(update_utils.sys, "frozen", True, create=True),
+                mock.patch.object(update_utils.sys, "executable", str(fake_exe)),
+                mock.patch.object(update_utils.sys, "platform", "win32"),
+                mock.patch.object(update_utils.platform, "machine", return_value="AMD64"),
+                mock.patch.object(update_utils, "get_expected_asset_name", return_value="DePatch_Windows_x64.exe"),
+                mock.patch.object(update_utils, "cleanup_stale_update_files"),
+                mock.patch.object(update_utils, "_download_file", side_effect=_fake_dl),
+                mock.patch.object(update_utils, "_fetch_expected_sha256", return_value=None),
+            ):
+                res = update_utils.perform_self_update(release_info=rel)
+            self.assertFalse(res["ok"])
+            self.assertFalse(res["updated"])
+            self.assertIn("SHA-256", res["message"])
+
+    def test_atomic_copy_rejects_symlink_source(self):
+        import stat
+        from patcher.utils import atomic
+
+        st_lnk = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 10, 0, 0, 0))
+        st_reg = os.stat_result((stat.S_IFREG | 0o644, 0, 0, 1, 0, 0, 10, 0, 0, 0))
+
+        def _fake_lstat(p):
+            return st_lnk if "bak" in p else st_reg
+
+        with mock.patch.object(atomic.os, "lstat", side_effect=_fake_lstat):
+            with self.assertRaises(ValueError):
+                atomic.atomic_copy_file_posix("/tmp/fake.agybak", "/tmp/target.bin")
+
+    def test_onboard_gate_arm64_and_macho_lrodata_gopcln(self):
+        import struct
+        from patcher.agy import patcher as agy_patcher
+        from patcher.manager import patcher as mgr_patcher
+        from patcher.utils.binary import inspect_binary_layout
+
+        text_off, text_sz = 0x200, 0x200
+        pcln_off, pcln_sz = 0x400, 0x100
+        buf = bytearray(0x600)
+        struct.pack_into("<IIIIIII", buf, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 1, 232, 0)
+        pos = 32
+        struct.pack_into("<II16sQQQQIIII", buf, pos, 0x19, 232, b"__TEXT", 0x100000000, 0x600, 0, 0x600, 5, 5, 2, 0)
+        spos = pos + 72
+        struct.pack_into("<16s16sQQIIIIIIII", buf, spos, b"__text", b"__TEXT", 0x100000200, text_sz, text_off, 2, 0, 0, 0x80000400, 0, 0, 0)
+        struct.pack_into("<16s16sQQIIIIIIII", buf, spos + 80, b"__lrodata_gopcln", b"__TEXT", 0x100000400, pcln_sz, pcln_off, 2, 0, 0, 0, 0, 0, 0)
+
+        mgr_stub = b"\x03\x20\x40\x39\x83\x01\x00\x36\x00\x00\x00\x00\x03\x10\x06\xa9"
+        onb_stub = b"\x24\x01\x80\xd2\xe5\x03\x1f\xaa\xe6\x03\x1f\xaa\xca\xd2\xf0\x97\xe1\x00\x00\xb5\xe0\x77\x40\xf9"
+        buf[0x220 : 0x220 + len(mgr_stub)] = mgr_stub
+        buf[0x260 : 0x260 + len(onb_stub)] = onb_stub
+
+        layout = inspect_binary_layout(bytes(buf))
+        self.assertEqual(layout["format"], "macho")
+        self.assertEqual(layout["arch"], "arm64")
+        self.assertIn((pcln_off, pcln_off + pcln_sz), layout["rodata_ranges"])
+
+        overall, p_kind, matches = mgr_patcher.resolve_manager_gates(bytes(buf))
+        self.assertEqual(overall, "unpatched")
+        self.assertEqual(p_kind, "unpatched")
+        descs = [g.desc for _k, _o, g in matches]
+        self.assertEqual(descs, ["hasValidAuth=true (arm64)", "onboardUser bypass (arm64)"])
+        self.assertIn("onboardUser bypass (arm64)", agy_patcher._ALL_AGY_CONCRETE_GATES)
+
+        for _k, off, g in matches:
+            buf[off : off + len(g.fix)] = g.fix
+        overall2, p_kind2, matches2 = mgr_patcher.resolve_manager_gates(bytes(buf))
+        self.assertEqual(overall2, "patched")
+        self.assertEqual(p_kind2, "patched")
+        self.assertEqual(len(matches2), 2)
+
+    def test_resign_macos_bundle_and_binary_invoke_and_verify_codesign(self):
+        import subprocess
+        from patcher.utils import file as file_utils
+
+        calls = []
+
+        def _fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            return mock.MagicMock(returncode=0, stderr="")
+
+        with (
+            mock.patch.object(file_utils.sys, "platform", "darwin"),
+            mock.patch.object(file_utils.subprocess, "run", side_effect=_fake_run),
+            mock.patch.object(file_utils, "remove_macos_quarantine"),
+            mock.patch("patcher.utils.console.info"),
+            mock.patch("patcher.utils.console.ok"),
+            mock.patch("patcher.utils.console.warn"),
+        ):
+            self.assertTrue(file_utils.resign_macos_bundle("/Applications/Antigravity.app/Contents/Resources/bin/ls"))
+            self.assertTrue(file_utils.resign_macos_binary("/Applications/Antigravity.app/Contents/Resources/bin/ls"))
+
+        self.assertTrue(any("--sign" in c and "--deep" in c for c in calls))
+        self.assertTrue(any("--verify" in c and "--deep" in c for c in calls))
+        self.assertTrue(any("--verify" in c and "--deep" not in c for c in calls))
+
+        with (
+            mock.patch.object(file_utils.sys, "platform", "darwin"),
+            mock.patch.object(file_utils.subprocess, "run", side_effect=subprocess.TimeoutExpired("codesign", 30)),
+        ):
+            self.assertFalse(file_utils.verify_macos_codesign("/Applications/Antigravity.app", deep=True))
+
+    def test_interprocess_config_lock_is_reentrant_without_self_deadlock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            open_calls = []
+            orig_open = open
+
+            def _counting_open(path, *a, **kw):
+                if str(path).endswith("config.lock"):
+                    open_calls.append(path)
+                return orig_open(path, *a, **kw)
+
+            with (
+                mock.patch.object(engine, "get_state_dir", return_value=tmp),
+                mock.patch("builtins.open", side_effect=_counting_open),
+            ):
+                engine.set_auto_launch_enabled(False)
+                self.assertEqual(len(open_calls), 1, "Nested lock must be re-entrant within same thread")
+                open_calls.clear()
+                engine.mark_target_protected("manager")
+                self.assertEqual(len(open_calls), 1, "mark_target_protected -> set_protected_targets must reuse lock")
+                self.assertFalse(engine.get_auto_launch_enabled())
+                self.assertEqual(engine.get_protected_targets(), ["manager"])
+
+    def test_macos_and_legacy_self_update_compat(self):
+        import hashlib
+
+        rel_v120 = {
+            "tag": "v1.2.0",
+            "from_redirect": False,
+            "assets": [
+                {"name": "DePatch_v1.2.0_macOS", "url": "https://example.com/v1.2.0/DePatch_v1.2.0_macOS", "size": 700000},
+                {"name": "DePatch_macOS", "url": "https://example.com/v1.2.0/DePatch_macOS", "size": 700000},
+                {"name": "DePatch_v1.2.0_Linux_x64", "url": "https://example.com/v1.2.0/DePatch_v1.2.0_Linux_x64", "size": 700000},
+                {"name": "DePatch_Linux_x64", "url": "https://example.com/v1.2.0/DePatch_Linux_x64", "size": 700000},
+                {"name": "DePatch_v1.2.0_Windows_x64.exe", "url": "https://example.com/v1.2.0/DePatch_v1.2.0_Windows_x64.exe", "size": 700000},
+                {"name": "DePatch_Windows_x64.exe", "url": "https://example.com/v1.2.0/DePatch_Windows_x64.exe", "size": 700000},
+                {"name": "SHA256SUMS.txt", "url": "https://example.com/v1.2.0/SHA256SUMS.txt", "size": 256},
+            ],
+        }
+        mac_a, mac_sums = update_utils.select_release_asset(rel_v120, sys_platform="darwin", machine="arm64")
+        self.assertEqual(mac_a["name"], "DePatch_v1.2.0_macOS")
+        self.assertEqual(mac_sums, "https://example.com/v1.2.0/SHA256SUMS.txt")
+
+        leg_mac, leg_sums = update_utils.select_release_asset(
+            {"tag": "v1.2.0", "from_redirect": False, "assets": [a for a in rel_v120["assets"] if "_v1.2.0_" not in a["name"]]},
+            expected_name="DePatch_macOS",
+        )
+        self.assertEqual(leg_mac["name"], "DePatch_macOS")
+        self.assertEqual(leg_sums, "https://example.com/v1.2.0/SHA256SUMS.txt")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "Downloads"
+            bin_dir.mkdir()
+            mac_bin = bin_dir / "DePatch_macOS"
+            mac_bin.write_bytes(b"OLD_MACHO")
+            new_payload = b"NEW_MACHO_UNIVERSAL2" + b"\x00" * (600 * 1024)
+            new_sha = hashlib.sha256(new_payload).hexdigest()
+
+            def _fake_dl(_u, dest, **_kw):
+                Path(dest).write_bytes(new_payload)
+                return len(new_payload), new_sha
+
+            calls = []
+            popen_calls = []
+
+            def _fake_run(cmd, **kw):
+                calls.append(list(cmd))
+                return mock.MagicMock(returncode=0)
+
+            def _fake_popen(cmd, **kw):
+                popen_calls.append((list(cmd), dict(kw)))
+                return mock.MagicMock(pid=12345)
+
+            rel_v99 = {
+                "tag": "v99.0.0",
+                "from_redirect": False,
+                "assets": [
+                    {"name": "DePatch_v99.0.0_macOS", "url": "https://example.com/v99.0.0/DePatch_v99.0.0_macOS", "size": len(new_payload)},
+                    {"name": "DePatch_macOS", "url": "https://example.com/v99.0.0/DePatch_macOS", "size": len(new_payload)},
+                    {"name": "SHA256SUMS.txt", "url": "https://example.com/v99.0.0/SHA256SUMS.txt", "size": 256},
+                ],
+            }
+            with (
+                mock.patch.object(update_utils.sys, "frozen", True, create=True),
+                mock.patch.object(update_utils.sys, "executable", str(mac_bin)),
+                mock.patch.object(update_utils.sys, "platform", "darwin"),
+                mock.patch.object(update_utils.os, "name", "posix"),
+                mock.patch.object(update_utils.platform, "machine", return_value="arm64"),
+                mock.patch.object(update_utils, "cleanup_stale_update_files"),
+                mock.patch.object(update_utils, "_download_file", side_effect=_fake_dl),
+                mock.patch.object(update_utils, "_fetch_expected_sha256", return_value=new_sha),
+                mock.patch.object(update_utils, "_write_installed_release_tag"),
+                mock.patch.object(update_utils, "sync_desktop_shortcuts") as mock_sync,
+                mock.patch("patcher.utils.file.fix_posix_permissions"),
+                mock.patch("patcher.core.guard.append_guard_log"),
+                mock.patch("patcher.core.guard._stop_running_guard"),
+                mock.patch.object(update_utils.os, "chmod"),
+                mock.patch.object(update_utils.subprocess, "run", side_effect=_fake_run),
+                mock.patch.object(update_utils.subprocess, "Popen", side_effect=_fake_popen),
+            ):
+                upd_res = update_utils.perform_self_update(release_info=rel_v99)
+
+            self.assertTrue(upd_res["ok"], upd_res)
+            self.assertTrue(upd_res["updated"])
+            self.assertTrue(upd_res["restart_required"])
+            self.assertEqual(mac_bin.read_bytes(), new_payload)
+            self.assertTrue(any("com.apple.quarantine" in c for c in calls))
+            mock_sync.assert_called_once()
+            self.assertEqual(len(popen_calls), 1)
+            self.assertEqual(popen_calls[0][0], [str(mac_bin)])
+            self.assertEqual(popen_calls[0][1]["env"].get("DEPATCH_RELAUNCH"), "1")
+            self.assertEqual(popen_calls[0][1]["env"].get("PYINSTALLER_RESET_ENVIRONMENT"), "1")
 
 
 if __name__ == "__main__":

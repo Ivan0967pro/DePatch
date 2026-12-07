@@ -32,7 +32,6 @@ from patcher.utils.admin import terminate_processes
 from patcher.utils.atomic import (
     atomic_patch_file_posix,
     atomic_replace_posix,
-    apply_patches_to_data,
 )
 from patcher.utils.binary import (
     extract_fixed_prefix_anchor,
@@ -45,6 +44,7 @@ from patcher.manager.patcher import (
     MANAGER_GATE_ARM64,
     MANAGER_GATE_ARM64_WIDE,
     ONBOARD_GATE_X64,
+    ONBOARD_GATE_ARM64,
     resolve_manager_gates,
 )
 
@@ -214,6 +214,7 @@ _ALL_AGY_CONCRETE_GATES = {
         MANAGER_GATE_ARM64,
         MANAGER_GATE_ARM64_WIDE,
         ONBOARD_GATE_X64,
+        ONBOARD_GATE_ARM64,
     )
 }
 

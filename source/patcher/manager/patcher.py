@@ -34,7 +34,6 @@ from patcher.utils.admin import terminate_processes
 from patcher.utils.atomic import (
     atomic_patch_file_posix,
     atomic_replace_posix,
-    apply_patches_to_data,
 )
 from patcher.utils.binary import (
     extract_fixed_prefix_anchor,
@@ -202,6 +201,23 @@ ONBOARD_GATE_X64 = Gate(
     desc="onboardUser bypass (x64)",
 )
 
+# Gate 2 (arm64): ValidateAndOnboardAccount — skips OnboardUser("free-tier") error on Apple Silicon / ARM64:
+#   mov x4,#9 ; mov x5,xzr ; mov x6,xzr ; bl OnboardUser ; cbnz x1,err ; ldr x0,[sp,#...]
+#   -> replace 4-byte `cbnz x1,err` with `nop` (1f 20 03 d5).
+ONBOARD_GATE_ARM64 = Gate(
+    rb"\x24\x01\x80\xd2\xe5\x03\x1f\xaa\xe6\x03\x1f\xaa...[\x94-\x97][\x01\x21\x41\x61\x81\xa1\xc1\xe1].[\x00-\x07]\xb5\xe0.[\x40-\x7f]\xf9",
+    rb"\x24\x01\x80\xd2\xe5\x03\x1f\xaa\xe6\x03\x1f\xaa...[\x94-\x97]\x1f\x20\x03\xd5\xe0.[\x40-\x7f]\xf9",
+    b"\x1f\x20\x03\xd5",
+    offset=16,
+    desc="onboardUser bypass (arm64)",
+)
+
+ONBOARD_GATE = MultiGate(
+    ONBOARD_GATE_X64,
+    ONBOARD_GATE_ARM64,
+    desc="onboardUser bypass",
+)
+
 
 _ALL_MANAGER_CONCRETE_GATES = {
     g.desc: g
@@ -211,6 +227,7 @@ _ALL_MANAGER_CONCRETE_GATES = {
         MANAGER_GATE_ARM64,
         MANAGER_GATE_ARM64_WIDE,
         ONBOARD_GATE_X64,
+        ONBOARD_GATE_ARM64,
     )
 }
 
@@ -250,16 +267,16 @@ def resolve_manager_gates(data):
 
     matches = [(p_kind, p_off, p_gate)]
 
-    if not arches or "x64" in arches:
+    if not arches or "x64" in arches or "arm64" in arches:
         try:
-            o_kind, o_off, o_gate = ONBOARD_GATE_X64.resolve(data, ranges=code_ranges)
+            o_kind, o_off, o_gate = ONBOARD_GATE.resolve(data, layout=layout, ranges=code_ranges)
             matches.append((o_kind, o_off, o_gate))
         except LookupError as o_err:
             if "не уникальна" in str(o_err):
                 fn_ranges = _get_go_ranges(_ONBOARD_FUNC_SUFFIX)
                 if fn_ranges:
                     try:
-                        o_kind, o_off, o_gate = ONBOARD_GATE_X64.resolve(data, ranges=fn_ranges)
+                        o_kind, o_off, o_gate = ONBOARD_GATE.resolve(data, layout=layout, ranges=fn_ranges)
                         matches.append((o_kind, o_off, o_gate))
                     except LookupError:
                         pass

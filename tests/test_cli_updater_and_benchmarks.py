@@ -8,7 +8,6 @@ import sys
 import tempfile
 import time
 import unittest
-import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -664,8 +663,6 @@ class TestPerformanceBenchmarks(unittest.TestCase):
         gate_pos = text_off + target_fn_idx * 0x200 + 0x40
         buf[gate_pos : gate_pos + len(sample_unpatched)] = sample_unpatched
 
-        mv = memoryview(buf)
-
         t0 = time.perf_counter()
         layout = bin_utils.inspect_binary_layout(buf)
         layout_ms = (time.perf_counter() - t0) * 1000.0
@@ -680,7 +677,6 @@ class TestPerformanceBenchmarks(unittest.TestCase):
         )
         pcln_ms = (time.perf_counter() - t2) * 1000.0
 
-        del mv
         self.assertEqual(overall, "unpatched")
         self.assertEqual(matches[0][1], gate_pos)
         self.assertEqual(

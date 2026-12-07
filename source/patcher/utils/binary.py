@@ -505,10 +505,9 @@ def _parse_elf_layout(data):
             if sh_flags & 0x4:  # SHF_EXECINSTR
                 if sec_name == b".text":
                     code_ranges.insert(0, (sh_offset, end))
-                    if text_raw_offset is None:
-                        text_raw_offset = sh_offset
-                        text_va = sh_addr
-                        text_vsize = sh_size
+                    text_raw_offset = sh_offset
+                    text_va = sh_addr
+                    text_vsize = sh_size
                 else:
                     code_ranges.append((sh_offset, end))
                     if text_raw_offset is None:
@@ -621,7 +620,7 @@ def _parse_macho64_slice(data, slice_off, slice_end):
                         text_vsize = size
                 elif sflags & 0x80000400:  # S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
                     code_ranges.append((abs_start, abs_end))
-                elif sectname == b"__gopclntab":
+                elif sectname == b"__gopclntab" or b"gopcln" in sectname:
                     rodata_ranges.insert(0, (abs_start, abs_end))
                 elif sectname in (b"__rodata", b"__const"):
                     rodata_ranges.append((abs_start, abs_end))

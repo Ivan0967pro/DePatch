@@ -19,8 +19,7 @@ from patcher.core.engine import (
     _is_loopback_or_bogon_ip,
     get_state_dir,
 )
-from patcher.utils.admin import _posix_protected_pids
-from patcher.utils.file import get_posix_invoking_user_home
+from patcher.utils.admin import _posix_protected_pids, get_real_user_home
 
 # Автозапуск прошлых патчеров и старых реализаций (Windows Task Scheduler / Startup / systemd / LaunchAgent)
 LEGACY_WINDOWS_TASKS = (
@@ -100,11 +99,7 @@ LEGACY_TARGET_TMP_PATTERNS = (
 
 
 def _real_home():
-    if os.name == "posix":
-        h = get_posix_invoking_user_home()
-        if h:
-            return h
-    return os.path.expanduser("~")
+    return get_real_user_home()
 
 
 def _windows_startup_dir():

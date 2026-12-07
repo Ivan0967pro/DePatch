@@ -33,7 +33,7 @@ from patcher.utils.console import (
     cancel,
     step,
 )
-from patcher.utils.file import file_hash, file_size, format_bytes
+from patcher.utils.file import file_hash
 from patcher.utils.update import (
     REPO_URL,
     check_for_updates,

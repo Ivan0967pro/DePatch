@@ -13,7 +13,7 @@ on:
       - main
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   test:
@@ -33,8 +33,13 @@ jobs:
         with:
           python-version: '3.13'
 
-      - name: Install runtime dependencies
-        run: pip install -r source/requirements.txt
+      - name: Install runtime & lint dependencies
+        run: |
+          pip install -r source/requirements.txt
+          pip install "ruff>=0.4.0"
+
+      - name: Lint with ruff
+        run: ruff check source tests
 
       - name: Compile check
         run: python -m compileall -q source
@@ -442,6 +447,8 @@ jobs:
 
   release:
     name: Publish GitHub Release
+    permissions:
+      contents: write
     needs:
       - test
       - build-windows
@@ -449,7 +456,7 @@ jobs:
       - build-linux-x64
       - build-linux-arm64
       - build-macos
-    if: always() && startsWith(github.ref, 'refs/tags/') && needs.test.result == 'success'
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
 
     steps:
@@ -499,11 +506,10 @@ jobs:
             > **Про VPN / DNS:** DePatch убирает локальную проверку аккаунта/региона в приложении (которая мешает войти даже с VPN). Для запросов моделей к серверам Google API из неподдерживаемых регионов всё равно нужен VPN или рабочий DNS-прокси.
 
             ### Что нового в `${{ github.ref_name }}`
-            - **Нативное самообновление Windows и чистый автоперезапуск PyInstaller 6.9+ / 6.22+:** добавлена прямая замена работающего `.exe` через NTFS rename-aside прямо из Python (убраны `-WindowStyle Hidden -EncodedCommand` и C# `Add-Type` из апдейтера/деинсталлятора, а проверка ярлыков не дёргает PowerShell впустую) + `clean_pyinstaller_env()` с официальным флагом `PYINSTALLER_RESET_ENVIRONMENT=1` и очисткой `_PYI_*` / `_MEIPASS*` / `_MEI`-путей.
-            - **Диагностика прокси и DNS (`PROXY_CONNECTION_FAILED`):** read-only проверка системного прокси Windows (`ProxyEnable`/`ProxyServer`/PAC) и env (`HTTP(S)_PROXY`/`ALL_PROXY` без дублей регистра), распознавание `proxyconnect` / `connectex` / `no such host` на этапах авторизации и `loadCodeAssist`, различение мёртвого прокси и зависшего `language_server`.
-            - **Чистый живой монитор без шума:** отфильтрованы циклические падения sidecar-процессов плагинов (`Sidecar <plugin>/<name> exited with error`) и фоновый реконнект `[remote-control-...] WebChannel error callback triggered`; не перечитывает старые логи при первом подхвате; лимит строки ошибки увеличен до 220 символов.
-            - **Усиленный санитайзер отчётов (`sanitize_text`):** маскирует учётные данные в URL (`http/https/socks/ftp/ssh`, с учётом `?`/`#` по RFC 3986) и заголовки `Authorization: Bearer` / `Proxy-Authorization: Basic`.
-            - **Чистый 2-строчный футер GUI без обрезки:** длинные статусы выводятся на всю ширину окна и больше не обрезают правые кнопки (`Проверить обновления`, `Удалить DePatch`, `GitHub`, `Вернуть мой DNS`) даже при минимальной ширине `700 px` (**122** автотеста).
+            - **Полная поддержка Apple Silicon (`ONBOARD_GATE_ARM64` + `__lrodata_gopcln`):** добавлен второй гейт обхода `OnboardUser` (`ValidateAndOnboardAccount`) для `arm64` в Antigravity 2.0 и `agy --hub`, исправлен парсер Go `pclntab` для современных Mach-O сборок и добавлена проверка `codesign --verify` после переподписи.
+            - **Честная диагностика TLS handshake и логов macOS:** сетевой тест теперь проверяет реальный TLS handshake с SNI (выявляет `TLS handshake timeout` при DPI/SNI вместо ложного «Сеть в порядке»), а умная диагностика ищет логи Antigravity 2.0 в `~/Library/Logs/Antigravity/` на macOS.
+            - **Единый потоко- и межпроцессно-безопасный `config.json` + фиксы ядра:** конфигурация переведена в общий модуль `config.py` с реентерабельным `config.lock`, подсистема DNS/`hosts` вынесена в `network.py`, исправлен приоритет `.text` в ELF64, обработка `ERROR_ACCESS_DENIED` в single-instance mutex на Windows, строгая проверка SHA-256 при редиректе в апдейтере и симлинков в `atomic_copy_file_posix()`.
+            - **Нативное самообновление Windows и совместимость (`v1.0.x` / `v1.1.0` → `v1.2.0`):** в релизе сохранены как версионированные файлы (`DePatch_${{ github.ref_name }}_*`), так и совместимые имена без версии (`DePatch_macOS`, `DePatch_Windows_x64.exe`, `DePatch_Linux_x64`) с общим `SHA256SUMS.txt` (**132** автотеста + `ruff` в CI).
 
             > **Обновление с `v1.0.3`:** файл обновляется корректно. Если при автоперезапуске из старого `v1.0.3` один раз появится окно *`Security validation failure: invalid originating onefile parent process`*, просто нажмите **OK** и откройте ярлык `DePatch` (или обновитесь одной командой ниже — без окна). Начиная с `v1.1.0` автоперезапуск работает без ошибок.
 

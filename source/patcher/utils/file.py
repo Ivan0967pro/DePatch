@@ -272,6 +272,27 @@ def _clear_macos_detritus(path):
         pass
 
 
+def verify_macos_codesign(path, deep=False):
+    """Проверяет целостность подписи Mach-O бинаря или .app-бандла через `codesign --verify`."""
+    if sys.platform != "darwin" or not path:
+        return True
+    cmd = ["/usr/bin/codesign", "--verify"]
+    if deep:
+        cmd.append("--deep")
+    cmd.append(path)
+    try:
+        res = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=60 if deep else 30)
+        if res.returncode != 0:
+            stderr = (res.stderr or "").strip()
+            if stderr:
+                from patcher.utils.console import warn
+                warn(f"codesign --verify ({os.path.basename(path)}): {stderr}")
+            return False
+        return True
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def resign_macos_bundle(main_js_path):
     """Переподписывает .app ad-hoc подписью после изменения файлов внутри бандла.
 
@@ -300,6 +321,12 @@ def resign_macos_bundle(main_js_path):
                 text=True,
                 timeout=120,
             )
+            if not verify_macos_codesign(app_path, deep=True):
+                if attempt == 0:
+                    _clear_macos_detritus(app_path)
+                    continue
+                warn(f"Проверка подписи codesign --verify не пройдена для {os.path.basename(app_path)}")
+                return False
             ok("Ad-hoc подпись применена")
             remove_macos_quarantine(app_path)
             return True
@@ -347,6 +374,12 @@ def resign_macos_binary(path):
                 text=True,
                 timeout=60,
             )
+            if not verify_macos_codesign(real, deep=False):
+                if attempt == 0:
+                    _clear_macos_detritus(real)
+                    continue
+                warn(f"Проверка подписи codesign --verify не пройдена для {os.path.basename(real)}")
+                return False
             ok("Ad-hoc подпись применена")
             remove_macos_quarantine(real)
             return True

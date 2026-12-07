@@ -13,9 +13,10 @@ import urllib.request
 import urllib.error
 import webbrowser
 
-from patcher.constants import VERSION, COLOR_CYAN, COLOR_GREEN, COLOR_YELLOW, COLOR_RED, COLOR_BOLD, COLOR_UNDERLINE
+from patcher.constants import VERSION, COLOR_CYAN, COLOR_GREEN, COLOR_YELLOW, COLOR_BOLD, COLOR_UNDERLINE
 from patcher.utils.admin import clean_pyinstaller_env, get_real_user_home
-from patcher.utils.console import color, link, safe_print, info, ok, warn, err, hint, _frame_border, _frame_row
+from patcher.utils.console import color, link, safe_print, info, ok, warn, hint, _frame_border, _frame_row
+from patcher.utils.version import parse_version as _pkg_parse_version
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})(?:\s+\*?(.+))?$")
@@ -109,6 +110,16 @@ def _parse_version(v):
     return tuple(parts)
 
 
+def _is_newer_version(latest_tag, current_ver=VERSION):
+    """Сравнивает версии через packaging.version с фоллбэком на _parse_version."""
+    lat_s = (latest_tag or "").strip().lstrip("vV")
+    cur_s = (current_ver or "").strip().lstrip("vV")
+    try:
+        return _pkg_parse_version(lat_s) > _pkg_parse_version(cur_s)
+    except Exception:
+        return _parse_version(lat_s) > _parse_version(cur_s)
+
+
 def _fetch_latest_release_via_redirect(timeout=5):
     """Запасной канал получения последнего релиза без GitHub API rate-limit (через 302 редирект /releases/latest)."""
     url = f"{RELEASES_URL}/latest"
@@ -197,10 +208,7 @@ def check_for_updates(silent=True, timeout=5):
     tag = rel["tag"]
     url = rel["html_url"]
 
-    current = _parse_version(VERSION)
-    latest = _parse_version(tag)
-
-    if latest > current:
+    if _is_newer_version(tag, VERSION):
         LAST_UPDATE_RESULT = ("update_available", tag, url)
         if not silent:
             info(f"Доступна новая версия: {color(tag, COLOR_GREEN, COLOR_BOLD)} (текущая: {color(VERSION, COLOR_YELLOW)})")
@@ -893,16 +901,19 @@ def _windows_self_replace_inplace(src_path, dst_path):
         getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
     )
-    subprocess.Popen(
-        [dst_path],
-        cwd=relaunch_cwd if (relaunch_cwd and os.path.isdir(relaunch_cwd)) else None,
-        env=env,
-        creationflags=flags,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    _append_windows_update_log(f"Relaunched (native): {dst_path}")
+    try:
+        subprocess.Popen(
+            [dst_path],
+            cwd=relaunch_cwd if (relaunch_cwd and os.path.isdir(relaunch_cwd)) else None,
+            env=env,
+            creationflags=flags,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        _append_windows_update_log(f"Relaunched (native): {dst_path}")
+    except OSError as e:
+        _append_windows_update_log(f"Binary replaced, but auto-relaunch failed: {e}")
     return True
 
 
@@ -1159,7 +1170,7 @@ def perform_self_update(release_info=None, on_progress=None, on_status=None):
         }
 
     tag = rel["tag"]
-    if _parse_version(tag) <= _parse_version(VERSION):
+    if not _is_newer_version(tag, VERSION):
         return {
             "ok": True,
             "updated": False,
@@ -1179,7 +1190,7 @@ def perform_self_update(release_info=None, on_progress=None, on_status=None):
 
     # Режим 1: автономный бинарник (PyInstaller)
     if getattr(sys, "frozen", False):
-        target_exe = os.path.abspath(sys.executable)
+        target_exe = os.path.realpath(sys.executable) if os.path.islink(sys.executable) else os.path.abspath(sys.executable)
         asset, sums_url = select_release_asset(rel)
         if not asset or not asset.get("url"):
             return {
@@ -1228,7 +1239,7 @@ def perform_self_update(release_info=None, on_progress=None, on_status=None):
         if not expected_sha and asset.get("sha256") and _SHA256_HEX_RE.match(str(asset["sha256"]).lower()):
             expected_sha = str(asset["sha256"]).lower()
 
-        sums_explicit_in_release = bool(sums_url and not rel.get("from_redirect"))
+        sums_explicit_in_release = bool(sums_url)
         if sums_explicit_in_release and not expected_sha:
             try:
                 os.remove(tmp_path)

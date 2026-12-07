@@ -6,7 +6,7 @@ import base64
 import shutil
 import filecmp
 
-from patcher.constants import COLOR_CYAN, COLOR_GREEN, COLOR_YELLOW
+from patcher.constants import COLOR_CYAN
 from patcher.utils.console import (
     color,
     info,

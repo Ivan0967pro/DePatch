@@ -5,6 +5,25 @@
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-07
+
+### Added & Improved
+- **Второй гейт `ONBOARD_GATE_ARM64` для Apple Silicon / ARM64 (`manager/patcher.py`, `agy/patcher.py`):**
+  - По реальному бинарю `language_server` (`Mach-O arm64`) добавлена уникальная сигнатура обхода `OnboardUser` (`authclient.ValidateAndOnboardAccount`, `CBNZ x1 -> NOP`) для Antigravity 2.0 и `agy --hub` на Apple Silicon.
+- **Поддержка Mach-O `__lrodata_gopcln` и приоритет `.text` в ELF64 (`utils/binary.py`):**
+  - Резолвер Go `pclntab` теперь распознаёт секцию `__lrodata_gopcln` в современных macOS-сборках, а парсер ELF64 берёт смещения и виртуальный адрес строго из `.text` поверх `.init`/`.plt`.
+- **Реальная проверка TLS handshake и логи macOS (`core/engine.py`, `core/diagnostics.py`):**
+  - `_probe_single_host()` теперь выполняет реальный TLS handshake с SNI поверх `TCP:443` и выделяет сбои `TLS_HANDSHAKE_FAILED` вместо ложного «Сеть и DNS в порядке».
+  - `discover_antigravity_log_sources()` на macOS проверяет `~/Library/Logs/Antigravity/` (и ротированные логи `main*.log`, `language_server*.log`) с фоллбэком на `Application Support` и `.gemini/antigravity/logs`.
+- **Единое хранилище `config.json` и вынос подсистемы DNS (`core/config.py`, `core/network.py`):**
+  - Чтение и запись `config.json` между GUI и фоновым `Update Guard` объединены в `config.py` с реентерабельным межпроцессным локом `config.lock`, а ремонт/откат DNS и `hosts` вынесен из `engine.py` в `network.py`.
+
+### Fixed
+- **Надёжность macOS `codesign`, Windows mutex и самообновления (`utils/file.py`, `utils/admin.py`, `utils/update.py`, `utils/atomic.py`):**
+  - После переподписи `resign_macos_binary()` / `resign_macos_bundle()` выполняется проверка `codesign --verify` с автооткатом при сбое.
+  - `acquire_single_instance_lock()` обрабатывает `ERROR_ACCESS_DENIED (5)` на Windows при запущенной повышенной копии, а `focus_existing_window()` отсекает чужие окна Проводника и браузеров; `pgrep -f` экранирует имя процесса.
+  - Убран fail-open проверки SHA-256 при редирект-фоллбэке в `perform_self_update()`, сравнение версий переведено на `packaging.version`, `atomic_copy_file_posix()` отсекает симлинки и на источнике бэкапа, а `ruff check source tests` подключён в CI.
+
 ## [1.1.0] - 2026-12-06
 
 ### Added & Improved
@@ -236,7 +255,8 @@
 ### Added
 - Кроссплатформенные лаунчеры (`run_windows.bat`, `run_ubuntu.sh`, `run_linux.sh`, `run_macos.command`), набор юнит-тестов и GitHub Actions CI/CD для Windows, Linux и macOS.
 
-[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/Ivan0967pro/DePatch/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.3...v1.1.0
 [1.0.3]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.1...v1.0.2

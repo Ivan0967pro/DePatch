@@ -17,16 +17,11 @@ from patcher.core.engine import (
     restore_target,
 )
 from patcher.core.guard import uninstall_autostart
-from patcher.utils.admin import clean_pyinstaller_env
-from patcher.utils.file import get_posix_invoking_user_home
+from patcher.utils.admin import clean_pyinstaller_env, get_real_user_home
 
 
 def _real_home():
-    if os.name == "posix":
-        h = get_posix_invoking_user_home()
-        if h:
-            return h
-    return os.path.expanduser("~")
+    return get_real_user_home()
 
 
 def _windows_downloads_dir():

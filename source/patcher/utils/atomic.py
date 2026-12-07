@@ -154,8 +154,10 @@ def atomic_copy_file_posix(src_path, dst_path, meta_source=None):
     src_path = os.path.abspath(src_path)
     dst_path = os.path.abspath(dst_path)
     _check_regular_target(dst_path)
-    if not os.path.isfile(src_path):
-        raise ValueError("Backup source is not a regular file")
+    try:
+        _check_regular_target(src_path)
+    except ValueError as e:
+        raise ValueError(f"Backup source invalid: {e}") from e
 
     if meta_source is None:
         meta_source = src_path

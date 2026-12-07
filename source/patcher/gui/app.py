@@ -5,7 +5,7 @@ import platform
 import threading
 import webbrowser
 
-from patcher.constants import APP_NAME, VERSION, DOWNLOAD_URL
+from patcher.constants import APP_NAME, VERSION
 from patcher.utils.admin import get_real_user_home, is_admin, release_single_instance_lock
 from patcher.utils.console import ensure_std_streams
 from patcher.utils.file import fix_posix_permissions
@@ -18,7 +18,6 @@ from patcher.utils.update import (
     perform_self_update,
     cleanup_stale_update_files,
     notify_windows_shell_icon_refresh,
-    sync_desktop_shortcuts,
 )
 from patcher.core.engine import (
     discover_all,

@@ -1,5 +1,6 @@
 import os
 import sys
+import ssl
 import json
 import time
 import errno
@@ -12,12 +13,17 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
 from patcher.constants import VERSION
+from patcher.core.config import (
+    interprocess_config_lock,
+    load_config_from_dir,
+    save_config_to_dir,
+)
+from patcher.core import network as _network_mod
 from patcher.utils.file import (
     file_hash,
     file_size,
     format_bytes,
     fix_posix_permissions,
-    get_posix_invoking_user_home,
     ensure_macos_writable,
     resign_macos_bundle,
     resign_macos_binary,
@@ -27,10 +33,9 @@ from patcher.utils.atomic import (
     atomic_copy_file_posix,
     atomic_patch_file_posix,
     atomic_replace_posix,
-    apply_patches_to_data,
 )
 from patcher.utils.binary import inspect_binary_layout
-from patcher.utils.admin import is_admin, terminate_processes
+from patcher.utils.admin import get_real_user_home, is_admin, terminate_processes
 
 from patcher.manager.discovery import (
     find_manager_binary,
@@ -39,12 +44,10 @@ from patcher.manager.discovery import (
 )
 from patcher.manager.patcher import (
     BAK_EXT as MGR_BAK_EXT,
-    MANAGER_GATE,
     resolve_manager_gates,
     verify_manager_gate_hints,
     get_detailed_status as get_mgr_detailed_status,
     _mapped as _mgr_mapped,
-    get_status as get_mgr_status,
     is_locked as is_mgr_locked,
 )
 
@@ -68,12 +71,10 @@ from patcher.agy.discovery import (
 )
 from patcher.agy.patcher import (
     BAK_EXT as AGY_BAK_EXT,
-    ALL_GATES as AGY_ALL_GATES,
     resolve_agy_gates,
     verify_agy_gate_hints,
     get_detailed_status as get_agy_detailed_status,
     _mapped as _agy_mapped,
-    get_status as get_agy_status,
     is_locked as is_agy_locked,
     _copy_to_user_bin,
 )
@@ -105,7 +106,6 @@ _SCAN_CACHE = {}
 _SCAN_CACHE_LOCK = threading.Lock()
 _DISK_CACHE_SCHEMA = 2
 _DISK_SCAN_CACHE_MEM = {"sig": None, "entries": {}}
-_CONFIG_LOCK = threading.RLock()
 
 
 def _unique_tmp_path(base_path, tag="tmp"):
@@ -421,11 +421,7 @@ def _cached_target_scan(kind, path, scanner):
 
 
 def _real_user_home():
-    if os.name == "posix":
-        h = get_posix_invoking_user_home()
-        if h:
-            return h
-    return os.path.expanduser("~")
+    return get_real_user_home()
 
 
 def get_state_dir():
@@ -463,55 +459,8 @@ def _config_path():
     return os.path.join(get_state_dir(), "config.json")
 
 
-def _normalize_loaded_config(data):
-    default = {
-        "paths": {},
-        "guard_interval_sec": 3,
-        "guard_opt_out": False,
-        "monitor_opt_out": False,
-        "auto_launch_after_patch": True,
-    }
-    if not isinstance(data, dict):
-        return dict(default, paths={})
-    out = dict(data)
-    if not isinstance(out.get("paths"), dict):
-        out["paths"] = {}
-    else:
-        out["paths"] = dict(out["paths"])
-    out.setdefault("guard_interval_sec", 3)
-    out.setdefault("guard_opt_out", False)
-    out.setdefault("monitor_opt_out", False)
-    out.setdefault("auto_launch_after_patch", True)
-    return out
-
-
 def load_config():
-    with _CONFIG_LOCK:
-        p = _config_path()
-        bak = f"{p}.bak"
-        if not os.path.isfile(p) and not os.path.isfile(bak):
-            return _normalize_loaded_config(None)
-        for attempt in range(2):
-            if os.path.isfile(p):
-                try:
-                    with open(p, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                    if isinstance(data, dict):
-                        return _normalize_loaded_config(data)
-                except Exception:
-                    if attempt == 0:
-                        time.sleep(0.015)
-                        continue
-            break
-        if os.path.isfile(bak):
-            try:
-                with open(bak, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if isinstance(data, dict):
-                    return _normalize_loaded_config(data)
-            except Exception:
-                pass
-        return _normalize_loaded_config(None)
+    return load_config_from_dir(get_state_dir())
 
 
 def get_auto_launch_enabled():
@@ -520,7 +469,7 @@ def get_auto_launch_enabled():
 
 
 def set_auto_launch_enabled(enabled):
-    with _CONFIG_LOCK:
+    with interprocess_config_lock(get_state_dir()):
         cfg = load_config()
         cfg["auto_launch_after_patch"] = bool(enabled)
         save_config(cfg)
@@ -528,37 +477,7 @@ def set_auto_launch_enabled(enabled):
 
 
 def save_config(cfg):
-    with _CONFIG_LOCK:
-        p = _config_path()
-        tmp = _unique_tmp_path(p, "tmp")
-        bak = f"{p}.bak"
-        try:
-            payload = json.dumps(cfg, indent=2, ensure_ascii=False)
-            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-                f.write(payload)
-                f.flush()
-                try:
-                    os.fsync(f.fileno())
-                except OSError:
-                    pass
-            _replace_with_retry(tmp, p)
-            fix_posix_permissions(p)
-            try:
-                tmp_bak = _unique_tmp_path(bak, "tmp")
-                with open(tmp_bak, "w", encoding="utf-8", newline="\n") as fb:
-                    fb.write(payload)
-                _replace_with_retry(tmp_bak, bak)
-                fix_posix_permissions(bak)
-            except Exception:
-                pass
-            return True
-        except Exception:
-            try:
-                if os.path.isfile(tmp):
-                    os.remove(tmp)
-            except OSError:
-                pass
-            return False
+    return save_config_to_dir(get_state_dir(), cfg)
 
 
 def get_protected_targets():
@@ -572,7 +491,7 @@ def get_protected_targets():
 
 
 def set_protected_targets(target_ids):
-    with _CONFIG_LOCK:
+    with interprocess_config_lock(get_state_dir()):
         cfg = load_config()
         valid = set(TARGET_ORDER)
         ordered = [t for t in TARGET_ORDER if t in target_ids and t in valid]
@@ -585,7 +504,7 @@ def mark_target_protected(target_id):
     """Добавляет конкретную цель в список защиты Update Guard (не затрагивая остальные)."""
     if target_id not in TARGET_ORDER:
         return []
-    with _CONFIG_LOCK:
+    with interprocess_config_lock(get_state_dir()):
         cur = get_protected_targets()
         items = list(cur) if cur is not None else []
         if target_id not in items:
@@ -595,7 +514,7 @@ def mark_target_protected(target_id):
 
 def unmark_target_protected(target_id):
     """Убирает цель из защиты Update Guard (например, при откате), чтобы сторож не перепатчивал её."""
-    with _CONFIG_LOCK:
+    with interprocess_config_lock(get_state_dir()):
         cur = get_protected_targets()
         items = [t for t in (cur or []) if t != target_id]
         return set_protected_targets(items)
@@ -1231,7 +1150,7 @@ def discover_all(overrides=None):
 def set_custom_path(target_id, raw_path):
     """Validates and saves a custom target path into ~/.depatch/config.json."""
     if not raw_path or not raw_path.strip():
-        with _CONFIG_LOCK:
+        with interprocess_config_lock(get_state_dir()):
             cfg = load_config()
             cfg.get("paths", {}).pop(target_id, None)
             save_config(cfg)
@@ -1256,7 +1175,7 @@ def set_custom_path(target_id, raw_path):
     if not resolved or not os.path.isfile(resolved):
         return {"ok": False, "path": "", "message": "Не удалось найти целевой файл по указанному пути."}
 
-    with _CONFIG_LOCK:
+    with interprocess_config_lock(get_state_dir()):
         cfg = load_config()
         cfg.setdefault("paths", {})[target_id] = resolved
         save_config(cfg)
@@ -2730,8 +2649,21 @@ def _get_system_dns_servers():
     return servers[:6]
 
 
+def _probe_tls_handshake(sock, host, timeout=3.5):
+    """Выполняет реальный TLS handshake поверх уже открытого TCP-сокета (ловит DPI/SNI таймауты).
+
+    Пропускает обёртку только для mock-объектов в автотестах, не являющихся socket.socket.
+    """
+    if not isinstance(sock, socket.socket):
+        return
+    ctx = ssl.create_default_context()
+    sock.settimeout(timeout)
+    with ctx.wrap_socket(sock, server_hostname=host, do_handshake_on_connect=True):
+        return
+
+
 def _probe_single_host(host, timeout=3.5):
-    """Проверяет DNS-резолв и TCP:443 для одного хоста (выполняется параллельно в пуле)."""
+    """Проверяет DNS-резолв, TCP:443 и TLS handshake для одного хоста (выполняется параллельно в пуле)."""
     try:
         infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
         ip = infos[0][4][0] if infos else ""
@@ -2748,7 +2680,27 @@ def _probe_single_host(host, timeout=3.5):
     else:
         proxy_tag = ""
     try:
-        with socket.create_connection((host, 443), timeout=timeout):
+        with socket.create_connection((host, 443), timeout=timeout) as sock:
+            try:
+                _probe_tls_handshake(sock, host, timeout=timeout)
+            except (TimeoutError, socket.timeout) as te:
+                return {
+                    "host": host,
+                    "state": "tls_fail",
+                    "tls_timeout": True,
+                    "ip": ip,
+                    "loopback": is_loopback,
+                    "detail": f"{host} ({ip}){proxy_tag}: TLS handshake timeout ({te})",
+                }
+            except (ssl.SSLError, OSError) as se:
+                return {
+                    "host": host,
+                    "state": "tls_fail",
+                    "tls_timeout": "timed out" in str(se).lower(),
+                    "ip": ip,
+                    "loopback": is_loopback,
+                    "detail": f"{host} ({ip}){proxy_tag}: ошибка TLS handshake ({se})",
+                }
             return {"host": host, "state": "ok", "ip": ip, "loopback": is_loopback, "detail": f"{host} ({ip}){proxy_tag}: OK"}
     except Exception as e:
         return {
@@ -2819,6 +2771,7 @@ def check_network_diagnostics(timeout=3.5):
     ]
     dns_failed = []
     tcp_failed = []
+    tls_failed = []
     loopback_hijack = []
     details = []
     resolved = {}
@@ -2839,6 +2792,8 @@ def check_network_diagnostics(timeout=3.5):
                     loopback_hijack.append(f"{r['host']} -> {r['ip']}")
                 if r["state"] == "tcp_fail":
                     tcp_failed.append(r["host"])
+                elif r["state"] == "tls_fail":
+                    tls_failed.append(r["host"])
 
         hosts_overrides = hosts_ov_fut.result()
         dns_servers = dns_srv_fut.result()
@@ -2872,6 +2827,7 @@ def check_network_diagnostics(timeout=3.5):
             "resolved": resolved,
             "dns_failed": dns_failed,
             "tcp_failed": tcp_failed,
+            "tls_failed": tls_failed,
             "loopback_hijack": loopback_hijack,
             "dns_servers": dns_servers,
             "hosts_overrides": hosts_overrides,
@@ -2885,6 +2841,7 @@ def check_network_diagnostics(timeout=3.5):
             "resolved": resolved,
             "dns_failed": dns_failed,
             "tcp_failed": tcp_failed,
+            "tls_failed": tls_failed,
             "loopback_hijack": loopback_hijack,
             "dns_servers": dns_servers,
             "hosts_overrides": hosts_overrides,
@@ -2902,6 +2859,7 @@ def check_network_diagnostics(timeout=3.5):
             "resolved": resolved,
             "dns_failed": dns_failed,
             "tcp_failed": tcp_failed,
+            "tls_failed": tls_failed,
             "loopback_hijack": loopback_hijack,
             "dns_servers": dns_servers,
             "hosts_overrides": hosts_overrides,
@@ -2909,6 +2867,24 @@ def check_network_diagnostics(timeout=3.5):
             "message": (
                 f"Нет TCP-соединения с {', '.join(tcp_failed)} (порт 443). "
                 "Проверьте VPN / прокси или перезапустите Antigravity."
+            ),
+        }
+    if tls_failed:
+        return {
+            "ok": False,
+            "details": details,
+            "resolved": resolved,
+            "dns_failed": [],
+            "tcp_failed": [],
+            "tls_failed": tls_failed,
+            "loopback_hijack": loopback_hijack,
+            "dns_servers": dns_servers,
+            "hosts_overrides": hosts_overrides,
+            "suspected_proxy_dns": False,
+            "message": (
+                f"TCP:443 доступен, но зависает или рвётся TLS handshake до {', '.join(tls_failed)} "
+                "(возможна блокировка SNI/DPI провайдером, проблема VPN или MTU). "
+                "Включите/переподключите VPN для *.googleapis.com или смените протокол VPN."
             ),
         }
     geo_state = _probe_google_api_geo(timeout=min(timeout, 2.5))
@@ -2920,6 +2896,7 @@ def check_network_diagnostics(timeout=3.5):
             "resolved": resolved,
             "dns_failed": [],
             "tcp_failed": [],
+            "tls_failed": [],
             "loopback_hijack": [],
             "dns_servers": dns_servers,
             "hosts_overrides": hosts_overrides,
@@ -2932,6 +2909,8 @@ def check_network_diagnostics(timeout=3.5):
         }
     if geo_state == "ok":
         details.append("Регион IP для Google AI API: OK (поддерживаемый регион / VPN активен)")
+    else:
+        details.append("Регион IP для Google AI API: не удалось определить (таймаут или нестандартный ответ)")
 
     return {
         "ok": True,
@@ -2939,6 +2918,7 @@ def check_network_diagnostics(timeout=3.5):
         "resolved": resolved,
         "dns_failed": [],
         "tcp_failed": [],
+        "tls_failed": [],
         "loopback_hijack": [],
         "dns_servers": dns_servers,
         "hosts_overrides": hosts_overrides,
@@ -2949,86 +2929,32 @@ def check_network_diagnostics(timeout=3.5):
 
 
 def _dns_backup_path():
-    return os.path.join(get_state_dir(), "dns_backup.json")
+    return _network_mod.dns_backup_path(get_state_dir())
 
 
 def _hosts_backup_path():
-    return os.path.join(get_state_dir(), "hosts.depatch.bak")
+    return _network_mod.hosts_backup_path(get_state_dir())
 
 
 def has_dns_fix_backup():
     """Возвращает True, если сохранена резервная копия DNS или hosts для отката."""
-    return os.path.isfile(_dns_backup_path()) or os.path.isfile(_hosts_backup_path())
+    return _network_mod.has_dns_fix_backup(get_state_dir())
 
 
 def _default_hosts_path():
-    if os.name == "nt":
-        sysroot = os.environ.get("SystemRoot") or r"C:\Windows"
-        return os.path.join(sysroot, "System32", "drivers", "etc", "hosts")
-    return "/etc/hosts"
+    return _network_mod.default_hosts_path()
 
 
 def _flush_dns_cache():
-    """Безопасно очищает системный DNS-кэш."""
-    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
-    if os.name == "nt":
-        try:
-            r = subprocess.run(["ipconfig", "/flushdns"], capture_output=True, timeout=8, creationflags=no_win)
-            return r.returncode == 0
-        except Exception:
-            return False
-    if sys.platform == "darwin":
-        ok_any = False
-        for cmd in (["dscacheutil", "-flushcache"], ["killall", "-HUP", "mDNSResponder"]):
-            try:
-                r = subprocess.run(cmd, capture_output=True, timeout=6)
-                if r.returncode == 0:
-                    ok_any = True
-            except Exception:
-                pass
-        return ok_any
-    for cmd in (["resolvectl", "flush-caches"], ["systemd-resolve", "--flush-caches"]):
-        try:
-            r = subprocess.run(cmd, capture_output=True, timeout=6)
-            if r.returncode == 0:
-                return True
-        except Exception:
-            pass
-    return False
+    return _network_mod.flush_dns_cache()
 
 
 def _comment_hosts_google_overrides(hosts_path=None, backup_path=None):
-    """Комментирует только конфликтующие строки googleapis.com/antigravity в файле hosts (с бэкапом)."""
-    hp = hosts_path or _default_hosts_path()
-    bp = backup_path or _hosts_backup_path()
-    if not hp or not os.path.isfile(hp):
-        return []
-
-    needles = ("cloudcode-pa.googleapis.com", "generativelanguage.googleapis.com", "antigravity.google")
-    with open(hp, "r", encoding="utf-8", errors="replace") as f:
-        orig_text = f.read()
-
-    new_lines = []
-    commented = []
-    for raw in orig_text.splitlines(keepends=True):
-        code_part = raw.split("#", 1)[0].strip()
-        if code_part and any(n in code_part.lower() for n in needles):
-            commented.append(" ".join(code_part.split()))
-            new_lines.append("# [DePatch] " + raw)
-        else:
-            new_lines.append(raw)
-
-    if not commented:
-        return []
-
-    if not os.path.isfile(bp):
-        os.makedirs(os.path.dirname(bp), exist_ok=True)
-        shutil.copy2(hp, bp)
-        fix_posix_permissions(bp)
-
-    with open(hp, "w", encoding="utf-8", newline="") as f:
-        f.write("".join(new_lines))
-    return commented
+    return _network_mod.comment_hosts_google_overrides(
+        hosts_path=hosts_path,
+        backup_path=backup_path,
+        state_dir=get_state_dir(),
+    )
 
 
 def _snapshot_windows_active_dns():
@@ -3139,230 +3065,34 @@ def _restore_windows_dns(adapters):
 
 
 def _save_dns_backup(payload):
-    bp = _dns_backup_path()
-    if os.path.isfile(bp):
-        # Не перезатираем исходный пользовательский бэкап при повторных вызовах
-        return bp
-    with open(bp, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2, ensure_ascii=False)
-    fix_posix_permissions(bp)
-    return bp
+    return _network_mod.save_dns_backup(get_state_dir(), payload)
 
 
 def repair_network_dns(prefer_dns=("1.1.1.1", "8.8.8.8"), restart_ls=True):
     """Безопасное поэтапное исправление сбоя DNS для Google Antigravity (с бэкапом и автооткатом при неудаче)."""
-    before = check_network_diagnostics(timeout=3.0)
-    if before.get("ok"):
-        return {
-            "ok": True,
-            "changed": False,
-            "rolled_back": False,
-            "actions": [],
-            "network": before,
-            "message": "Сеть и DNS уже в порядке — исправление не требуется.",
-        }
-
-    if not before.get("dns_failed") and not before.get("loopback_hijack"):
-        return {
-            "ok": False,
-            "changed": False,
-            "rolled_back": False,
-            "actions": [],
-            "network": before,
-            "message": "DNS резолвится, но нет TCP:443 до Google API (проверьте VPN / фаервол).",
-        }
-
-    actions = []
-    hosts_changed = False
-    dns_changed = False
-
-    # Шаг 1: Если в файле hosts есть переопределения googleapis.com — комментируем только их (с бэкапом)
-    if before.get("hosts_overrides"):
-        try:
-            commented = _comment_hosts_google_overrides()
-            if commented:
-                hosts_changed = True
-                actions.append(f"Закомментированы записи в hosts (бэкап создан): {len(commented)} шт.")
-                _flush_dns_cache()
-                actions.append("DNS-кэш системы очищен.")
-                after_hosts = check_network_diagnostics(timeout=3.0)
-                if after_hosts.get("ok"):
-                    if restart_ls and os.name == "nt" and is_target_app_running("manager"):
-                        mark_hotswap_restart()
-                        terminate_processes(["language_server"])
-                        actions.append("Перезапущен language_server для обновления списка моделей.")
-                    return {
-                        "ok": True,
-                        "changed": True,
-                        "rolled_back": False,
-                        "actions": actions,
-                        "network": after_hosts,
-                        "message": "DNS восстановлен после очистки конфликтующих записей в hosts (бэкап сохранён).",
-                    }
-        except PermissionError:
-            return {
-                "ok": False,
-                "changed": False,
-                "rolled_back": False,
-                "actions": actions,
-                "network": before,
-                "message": "Нет прав администратора для правки файла hosts.",
-            }
-        except Exception as e:
-            actions.append(f"Не удалось изменить hosts: {e}")
-
-    # Шаг 2: Безопасный сброс DNS-кэша (без смены настроек адаптера)
-    if _flush_dns_cache():
-        actions.append("DNS-кэш системы очищен (flushdns).")
-        after_flush = check_network_diagnostics(timeout=3.0)
-        if after_flush.get("ok"):
-            if restart_ls and os.name == "nt" and is_target_app_running("manager"):
-                mark_hotswap_restart()
-                terminate_processes(["language_server"])
-                actions.append("Перезапущен language_server для обновления списка моделей.")
-            return {
-                "ok": True,
-                "changed": True,
-                "rolled_back": False,
-                "actions": actions,
-                "network": after_flush,
-                "message": "DNS восстановлен после очистки системного DNS-кэша.",
-            }
-
-    # Шаг 3: Смена проблемного DNS на активном интернет-адаптере Windows (с сохранением бэкапа и автооткатом)
-    if os.name == "nt":
-        if not is_admin():
-            return {
-                "ok": False,
-                "changed": hosts_changed,
-                "rolled_back": False,
-                "actions": actions,
-                "network": before,
-                "message": "Для смены DNS адаптера нужны права администратора.",
-            }
-        adapters = _snapshot_windows_active_dns()
-        if not adapters:
-            return {
-                "ok": False,
-                "changed": hosts_changed,
-                "rolled_back": False,
-                "actions": actions,
-                "network": before,
-                "message": "Не удалось определить активный сетевой адаптер Windows.",
-            }
-
-        _save_dns_backup({
-            "platform": "windows",
-            "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "adapters": adapters,
-        })
-        if not _apply_windows_dns(adapters, dns_servers=prefer_dns):
-            return {
-                "ok": False,
-                "changed": hosts_changed,
-                "rolled_back": False,
-                "actions": actions,
-                "network": before,
-                "message": "Не удалось применить DNS-серверы на сетевой адаптер.",
-            }
-
-        dns_changed = True
-        _flush_dns_cache()
-        time.sleep(0.5)
-        after_dns = check_network_diagnostics(timeout=3.5)
-
-        if after_dns.get("dns_failed") or after_dns.get("loopback_hijack"):
-            # Безопасность прежде всего: если смена DNS не устранила сбой — откатываем назад!
-            _restore_windows_dns(adapters)
-            _flush_dns_cache()
-            try:
-                if os.path.isfile(_dns_backup_path()):
-                    os.remove(_dns_backup_path())
-            except OSError:
-                pass
-            actions.append("Смена DNS не устранила сбой — прежние настройки DNS автоматически возвращены.")
-            return {
-                "ok": False,
-                "changed": hosts_changed,
-                "rolled_back": True,
-                "actions": actions,
-                "network": after_dns,
-                "message": "Провайдер или VPN перехватывает DNS (автооткат выполнен). Включите другой VPN или проверьте роутер.",
-            }
-
-        adapter_names = ", ".join(a.get("alias", "?") for a in adapters)
-        actions.append(f"Установлен DNS {', '.join(prefer_dns)} на адаптер: {adapter_names} (бэкап сохранён).")
-        if restart_ls and is_target_app_running("manager"):
-            mark_hotswap_restart()
-            terminate_processes(["language_server"])
-            actions.append("Перезапущен language_server — модели в Antigravity подгрузятся автоматически.")
-        return {
-            "ok": bool(after_dns.get("ok")),
-            "changed": True,
-            "rolled_back": False,
-            "actions": actions,
-            "network": after_dns,
-            "message": (
-                f"DNS успешно исправлен ({', '.join(prefer_dns)}) — все серверы Google доступны! "
-                "Можно откатить кнопкой «Вернуть мой DNS»."
-                if after_dns.get("ok")
-                else "DNS заработал (домены резолвятся), но TCP:443 ограничен — проверьте VPN."
-            ),
-        }
-
-    return {
-        "ok": False,
-        "changed": hosts_changed or dns_changed,
-        "rolled_back": False,
-        "actions": actions,
-        "network": check_network_diagnostics(timeout=3.0),
-        "message": "Смените DNS системы на 1.1.1.1 / 8.8.8.8 вручную и перезапустите Antigravity.",
-    }
+    return _network_mod.repair_network_dns(
+        state_dir_fn=get_state_dir,
+        check_fn=check_network_diagnostics,
+        is_running_fn=is_target_app_running,
+        mark_hotswap_fn=mark_hotswap_restart,
+        comment_hosts_fn=_comment_hosts_google_overrides,
+        flush_fn=_flush_dns_cache,
+        snapshot_dns_fn=_snapshot_windows_active_dns,
+        apply_dns_fn=_apply_windows_dns,
+        restore_dns_fn=_restore_windows_dns,
+        terminate_fn=terminate_processes,
+        is_admin_fn=is_admin,
+        prefer_dns=prefer_dns,
+        restart_ls=restart_ls,
+    )
 
 
 def restore_network_dns():
     """Возвращает сохранённые настройки DNS и файла hosts из резервной копии DePatch."""
-    bp = _dns_backup_path()
-    hp_bak = _hosts_backup_path()
-    restored = []
-
-    if os.path.isfile(hp_bak):
-        try:
-            hosts_dst = _default_hosts_path()
-            if os.name == "nt":
-                shutil.copy2(hp_bak, hosts_dst)
-            else:
-                with open(hp_bak, "rb") as f:
-                    raw_hosts = f.read()
-                atomic_replace_posix(hosts_dst, raw_hosts, meta_source=hosts_dst if os.path.isfile(hosts_dst) else hp_bak)
-                try:
-                    os.chmod(hosts_dst, 0o644)
-                except OSError:
-                    pass
-            os.remove(hp_bak)
-            restored.append("файл hosts")
-        except Exception as e:
-            return {"ok": False, "message": f"Не удалось восстановить файл hosts: {e}"}
-
-    if os.path.isfile(bp):
-        try:
-            with open(bp, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if os.name == "nt" and data.get("platform") == "windows":
-                if not is_admin():
-                    return {"ok": False, "message": "Для возврата DNS адаптера нужны права администратора."}
-                if _restore_windows_dns(data.get("adapters") or []):
-                    restored.append("DNS адаптера")
-            os.remove(bp)
-        except Exception as e:
-            return {"ok": False, "message": f"Не удалось восстановить DNS: {e}"}
-
-    if not restored:
-        return {"ok": False, "message": "Резервная копия DNS/hosts не найдена."}
-
-    _flush_dns_cache()
-    return {
-        "ok": True,
-        "restored": restored,
-        "message": f"Прежние сетевые настройки восстановлены ({', '.join(restored)}).",
-    }
+    return _network_mod.restore_network_dns(
+        get_state_dir(),
+        restore_dns_fn=_restore_windows_dns,
+        flush_fn=_flush_dns_cache,
+        hosts_path_fn=_default_hosts_path,
+        is_admin_fn=is_admin,
+    )

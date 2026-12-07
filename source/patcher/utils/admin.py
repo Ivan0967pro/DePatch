@@ -297,7 +297,7 @@ def terminate_processes(names):
                 # Ищем точное имя процесса (pgrep -x) и только затем по команде,
                 # обязательно исключая собственный процесс патчера и его родителей.
                 pids = set()
-                for flags in (["-x", name], ["-f", f"/{name}(\\s|$)"]):
+                for flags in (["-x", name], ["-f", f"/{re.escape(name)}(\\s|$)"]):
                     res = subprocess.run(
                         ["pgrep", *flags],
                         capture_output=True, text=True, timeout=10,
@@ -336,6 +336,10 @@ def focus_existing_window(title_prefix="DePatch"):
         user32.GetWindowTextLengthW.restype = ctypes.c_int
         user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
         user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetClassNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
+        user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        user32.GetWindowThreadProcessId.restype = ctypes.c_uint32
         user32.EnumWindows.argtypes = [WNDENUMPROC, ctypes.c_void_p]
         user32.EnumWindows.restype = ctypes.c_int
         user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -345,19 +349,34 @@ def focus_existing_window(title_prefix="DePatch"):
 
         found_hwnd = ctypes.c_void_p(0)
         prefix_low = title_prefix.lower()
+        own_pid = os.getpid()
+        ignored_classes = {"cabinetwclass", "explorewclass", "chrome_widgetwin_1", "mozillawindowclass"}
 
         def _cb(hwnd, _lparam):
             if not hwnd or not user32.IsWindowVisible(hwnd):
+                return True
+            win_pid = ctypes.c_uint32(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
+            if win_pid.value == own_pid:
                 return True
             length = user32.GetWindowTextLengthW(hwnd)
             if length <= 0 or length > 256:
                 return True
             buf = ctypes.create_unicode_buffer(length + 1)
             user32.GetWindowTextW(hwnd, buf, length + 1)
-            if buf.value.lower().startswith(prefix_low):
-                found_hwnd.value = hwnd
-                return False
-            return True
+            title_low = buf.value.strip().lower()
+            if not (
+                title_low == prefix_low
+                or title_low.startswith(prefix_low + " ")
+                or title_low.startswith(prefix_low + " v")
+            ):
+                return True
+            cls_buf = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(hwnd, cls_buf, 64)
+            if cls_buf.value.strip().lower() in ignored_classes:
+                return True
+            found_hwnd.value = hwnd
+            return False
 
         cb_ref = WNDENUMPROC(_cb)
         user32.EnumWindows(cb_ref, None)
@@ -407,6 +426,11 @@ def acquire_single_instance_lock(name="DePatch_GUI", wait_sec=0.0):
                     return False
                 _INSTANCE_LOCKS[name] = ("nt", handle, k32)
                 return True
+            if last_err == 5:  # ERROR_ACCESS_DENIED: mutex уже создан повышенным (admin) процессом
+                if time.monotonic() < deadline:
+                    time.sleep(0.15)
+                    continue
+                return False
             return True
 
     import fcntl

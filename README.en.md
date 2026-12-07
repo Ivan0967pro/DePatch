@@ -1,4 +1,4 @@
-# DePatch (`v1.1.0`)
+# DePatch (`v1.2.0`)
 
 [Русский](README.md) | **English**
 
@@ -41,7 +41,7 @@ curl -fsSL https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/qu
 
 ## Highlights
 
-- **Full Google Antigravity lineup:** Antigravity 2.0, Antigravity IDE (including built-in `extensions/agy`, `--hub`, and InnoSetup `_/` in v2.8+/v2.9+), CLI (`agy`), and VS Code / remote `~/.antigravity-ide-server` extensions (x64, ARM64, and macOS `universal2`, including Rudex).
+- **Full Google Antigravity lineup:** Antigravity 2.0 (`hasValidAuth` + `onboardUser bypass` on both x64 and Apple Silicon ARM64), Antigravity IDE (including built-in `extensions/agy`, `--hub`, and InnoSetup `_/` in v2.8+/v2.9+), CLI (`agy`), and VS Code / remote `~/.antigravity-ide-server` extensions (x64, ARM64, and macOS `universal2`, including Rudex).
 - **SSH / WSL Remote without VPN on the VPS (reverse SSH tunnel):** On connect, the IDE automatically establishes a reverse SSH tunnel back to your PC, auto-patches the remote `agy` binary, and routes **only Google AI API requests** through your PC's VPN. No VPN is needed on the VPS itself, and all other server traffic flows normally.
 - **Survives updates & runs 24/7 in background (`Update Guard`):** Lightweight 3-second background watcher with Windows hot-swap for locked `language_server.exe`, automatic task migration, and 24/7 Smart Logs even when the GUI window is closed.
 - **Safe 1-click DNS / `hosts` repair:** Detects `no such host` / broken proxy DNS automatically, cleans conflicting entries with backup, auto-rollback on failure, and a 1-click restore button (`--fix-dns` / `--restore-dns`).
@@ -49,7 +49,7 @@ curl -fsSL https://raw.githubusercontent.com/Ivan0967pro/DePatch/main/scripts/qu
 - **Auto-launch & isolated Antigravity IDE restart:** Automatically opens the processed client and gracefully restarts only **Antigravity IDE** before clearing V8 `CachedData` without disturbing a running **Antigravity 2.0** instance (toggleable in the UI).
 - **Safe, reversible & cleanly uninstallable:** Local backups before every write, atomic POSIX replacement, 1-click restore, and a full confirmed self-uninstaller in GUI and `--uninstall`.
 - **Native desktop app + CLI:** No browser tabs, no local ports, no telemetry.
-- **Smart diagnostics & logs (on by default):** Tracks launch, sign-in, chat, Antigravity auto-updates/version changes, and errors locally (opt-out anytime via **Disable logs**), with 1-click copy/save/clear and automatic token, email, and username redaction.
+- **Smart diagnostics & logs (on by default):** Tracks launch, sign-in, chat (including `~/Library/Logs/Antigravity/` on macOS), Antigravity auto-updates/version changes, and errors locally, verifying DNS, TCP:443, and real TLS handshakes (catching DPI/SNI timeouts), with 1-click copy/save/clear and automatic token, email, and username redaction.
 
 ---
 

@@ -11,7 +11,6 @@ import re
 import socket
 import subprocess
 import sys
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
@@ -34,8 +33,8 @@ from patcher.core.guard import (
     read_guard_logs,
     save_config as _guard_save_config,
 )
-from patcher.utils.admin import is_admin
-from patcher.utils.file import fix_posix_permissions, get_posix_invoking_user_home
+from patcher.utils.admin import get_real_user_home, is_admin
+from patcher.utils.file import fix_posix_permissions
 
 
 def load_config():
@@ -236,11 +235,7 @@ def sanitize_text(text):
 
 
 def _real_home():
-    if os.name == "posix":
-        h = get_posix_invoking_user_home()
-        if h:
-            return h
-    return os.path.expanduser("~")
+    return get_real_user_home()
 
 
 def get_reports_dir():
@@ -847,9 +842,12 @@ def _antigravity_config_roots():
         }
     if sys.platform == "darwin":
         app_sup = os.path.join(home, "Library", "Application Support")
+        lib_logs = os.path.join(home, "Library", "Logs")
         return {
             "ag2": os.path.join(app_sup, "Antigravity"),
+            "ag2_logs": os.path.join(lib_logs, "Antigravity"),
             "ide": os.path.join(app_sup, "Antigravity IDE"),
+            "ide_logs": os.path.join(lib_logs, "Antigravity IDE"),
             "gemini": os.path.join(home, ".gemini", "antigravity"),
         }
     xdg_cfg = os.environ.get("XDG_CONFIG_HOME")
@@ -916,13 +914,52 @@ def discover_antigravity_log_sources(roots=None):
             except OSError:
                 pass
 
-    ag2_main = os.path.join(ag2_logs, "main.log")
-    if os.path.isfile(ag2_main):
-        sources["ag2_main"] = ag2_main
+    ag2_log_dirs = []
+    if r.get("ag2_logs"):
+        ag2_log_dirs.append(r["ag2_logs"])
+    if ag2_logs:
+        ag2_log_dirs.append(ag2_logs)
+    if r.get("gemini"):
+        ag2_log_dirs.append(os.path.join(r["gemini"], "logs"))
 
-    ag2_ls = os.path.join(ag2_logs, "language_server.log")
-    if os.path.isfile(ag2_ls):
-        sources["ag2_ls"] = ag2_ls
+    def _pick_ag2_log(filenames):
+        cands = []
+        seen = set()
+        for d in ag2_log_dirs:
+            if not d or not os.path.isdir(d):
+                continue
+            for name in filenames:
+                if "*" in name:
+                    for fp in glob.glob(os.path.join(glob.escape(d), name)):
+                        if os.path.isfile(fp) and fp not in seen:
+                            seen.add(fp)
+                            cands.append(fp)
+                else:
+                    fp = os.path.join(d, name)
+                    if os.path.isfile(fp) and fp not in seen:
+                        seen.add(fp)
+                        cands.append(fp)
+        if not cands:
+            return ""
+        non_empty = []
+        for p in cands:
+            try:
+                if os.path.getsize(p) > 0:
+                    non_empty.append(p)
+            except OSError:
+                pass
+        pool = non_empty or cands
+        try:
+            pool.sort(key=lambda p: (os.path.getmtime(p), p))
+        except OSError:
+            pass
+        return pool[-1]
+
+    sources["ag2_main"] = _pick_ag2_log(("main.log", "main*.log"))
+    sources["ag2_ls"] = _pick_ag2_log(("language_server.log", "language_server*.log"))
+
+    if not os.path.isdir(ide_logs_root) and r.get("ide_logs") and os.path.isdir(r["ide_logs"]):
+        ide_logs_root = r["ide_logs"]
 
     if os.path.isdir(ide_logs_root):
         try:
@@ -1907,6 +1944,16 @@ def classify_problems(
                 "severity": "error",
                 "title": f"Локальный перехват доменов Google API ({', '.join(network_res['loopback_hijack'])})",
                 "hint": "Остался конфликт со сторонним прокси-патчером или запись в файле hosts (127.x). Нажмите «Починить DNS» или выполните очистку следов (--cleanup).",
+            })
+        elif network_res.get("tls_failed"):
+            problems.append({
+                "code": "TLS_HANDSHAKE_FAILED",
+                "severity": "error",
+                "title": f"Сбой или таймаут TLS handshake до {', '.join(network_res['tls_failed'])}",
+                "hint": network_res.get(
+                    "message",
+                    "TCP:443 доступен, но TLS-рукопожатие обрывается или зависает (DPI/SNI, VPN или MTU).",
+                ),
             })
         else:
             problems.append({
