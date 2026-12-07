@@ -10,3 +10,15 @@ from patcher.vscode.patcher import (
     do_patch_vscode,
     do_restore_vscode,
 )
+
+__all__ = [
+    "find_extension_dir",
+    "find_extension_js",
+    "resolve_extension_path",
+    "find_gemini_antigravity_binary",
+    "describe_gemini_binary_path",
+    "is_already_patched",
+    "do_patch_vscode",
+    "do_restore_vscode",
+]
+
