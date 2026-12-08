@@ -276,11 +276,104 @@ def _posix_protected_pids():
     return protected
 
 
+_WIN32_K32 = None
+
+
+def _win32_kernel32():
+    """Returns a dedicated kernel32 WinDLL instance with explicit 64-bit HANDLE signatures."""
+    global _WIN32_K32
+    if _WIN32_K32 is None:
+        import ctypes.wintypes as wt
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+        k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+        k32.OpenProcess.restype = wt.HANDLE
+        k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        k32.TerminateProcess.restype = wt.BOOL
+        k32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+        k32.CloseHandle.restype = wt.BOOL
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+        _WIN32_K32 = k32
+    return _WIN32_K32
+
+
+def _win32_find_pids_by_name(target_exe_names):
+    """Returns matching Windows PIDs (excluding self) using Toolhelp32 without spawning taskkill."""
+    if os.name != "nt":
+        return []
+    import ctypes.wintypes as wt
+
+    TH32CS_SNAPPROCESS = 0x00000002
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wt.DWORD),
+            ("cntUsage", wt.DWORD),
+            ("th32ProcessID", wt.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wt.DWORD),
+            ("cntThreads", wt.DWORD),
+            ("th32ParentProcessID", wt.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wt.DWORD),
+            ("szExeFile", wt.WCHAR * 260),
+        ]
+
+    k32 = _win32_kernel32()
+    k32.Process32FirstW.restype = wt.BOOL
+    k32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    k32.Process32NextW.restype = wt.BOOL
+    k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+
+    want = {n.lower() for n in target_exe_names}
+    self_pid = os.getpid()
+    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == INVALID_HANDLE_VALUE:
+        return []
+    pids = []
+    try:
+        pe = PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if k32.Process32FirstW(snap, ctypes.byref(pe)):
+            while True:
+                pid = int(pe.th32ProcessID)
+                if pid > 4 and pid != self_pid and pe.szExeFile.lower() in want:
+                    pids.append(pid)
+                if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                    break
+    finally:
+        k32.CloseHandle(snap)
+    return pids
+
+
+def _win32_terminate_pid(pid):
+    PROCESS_TERMINATE = 0x0001
+    k32 = _win32_kernel32()
+    handle = k32.OpenProcess(PROCESS_TERMINATE, False, int(pid))
+    if not handle:
+        return False
+    try:
+        return bool(k32.TerminateProcess(handle, 1))
+    finally:
+        k32.CloseHandle(handle)
+
+
 def terminate_processes(names):
     """Пытается безопасно завершить целевые процессы по их именам."""
     success = False
-    protected = _posix_protected_pids() if os.name != "nt" else set()
+    if os.name == "nt":
+        exec_names = [n if n.lower().endswith(".exe") else f"{n}.exe" for n in names]
+        try:
+            for pid in _win32_find_pids_by_name(exec_names):
+                if _win32_terminate_pid(pid):
+                    success = True
+            return success
+        except Exception:
+            pass
 
+    protected = _posix_protected_pids() if os.name != "nt" else set()
     for name in names:
         try:
             if os.name == "nt":

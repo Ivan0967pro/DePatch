@@ -170,8 +170,8 @@ def _read_console_line(prompt="", print_prompt=True):
         raise EOFError("EOF on stdin")
     encodings = [
         getattr(sys.stdin, "encoding", None),
-        locale.getpreferredencoding(False),
         "utf-8",
+        locale.getpreferredencoding(False),
         "cp866",
         "cp1251",
         "latin-1",
@@ -577,7 +577,16 @@ def run_watch_launch():
         safe_print()
 
     try:
-        watch_antigravity_session(on_event=_on_event, on_error_report=_on_report)
+        wres = watch_antigravity_session(on_event=_on_event, on_error_report=_on_report)
+        if isinstance(wres, dict) and wres.get("already_running"):
+            info("Фоновый монитор DePatch уже активен — подключаюсь в режиме чтения без дублирования логов.")
+            watch_antigravity_session(
+                on_event=_on_event,
+                on_error_report=_on_report,
+                use_lock=False,
+                read_only=True,
+                auto_report_errors=False,
+            )
     except KeyboardInterrupt:
         safe_print()
         info("Мониторинг запуска остановлен.")
@@ -654,70 +663,116 @@ def run_cli(cli_args=None, skip_update_check=None):
         clear_screen()
         print_banner()
 
+        def _log_interactive(msg):
+            try:
+                from patcher.core.guard import append_guard_log
+                append_guard_log(msg)
+            except Exception:
+                pass
+
         if choice == "1":
             if manager_path and os.path.isfile(manager_path):
                 do_patch_manager(manager_path)
-                mark_target_protected("manager")
+                _engine_mod.invalidate_scan_cache(manager_path)
+                st_mgr, _ = _engine_mod._scan_manager_fast(manager_path)
+                if st_mgr == "patched":
+                    mark_target_protected("manager")
+                    _log_interactive("[CLI: Antigravity 2.0] Патч применён (status=patched).")
+                else:
+                    _log_interactive(f"[CLI: Antigravity 2.0] Патч не завершён/отменён (status={st_mgr}).")
             else:
                 new_p = offer_download_and_block("Antigravity 2.0", target_type="manager")
                 if new_p:
                     manager_path = new_p
                     searched = False
                     do_patch_manager(manager_path)
-                    mark_target_protected("manager")
+                    _engine_mod.invalidate_scan_cache(manager_path)
+                    st_mgr, _ = _engine_mod._scan_manager_fast(manager_path)
+                    if st_mgr == "patched":
+                        mark_target_protected("manager")
+                        _log_interactive("[CLI: Antigravity 2.0] Патч применён (status=patched).")
+                    else:
+                        _log_interactive(f"[CLI: Antigravity 2.0] Патч не завершён/отменён (status={st_mgr}).")
         elif choice == "2":
             if main_js_path and os.path.isfile(main_js_path):
                 _run_cli_ide_patch(main_js_path, show_search_line=searched)
+                _log_interactive("[CLI: Antigravity IDE] Выполнена обработка (пункт 2).")
             else:
                 new_p = offer_download_and_block("Antigravity IDE", target_type="ide")
                 if new_p:
                     main_js_path = new_p
                     searched = False
                     _run_cli_ide_patch(main_js_path, show_search_line=searched)
+                    _log_interactive("[CLI: Antigravity IDE] Выполнена обработка (пункт 2).")
         elif choice == "3":
             if agy_path and os.path.isfile(agy_path):
                 do_patch_agy(agy_path)
-                mark_target_protected("agy")
+                _engine_mod.invalidate_scan_cache(agy_path)
+                st_agy, _ = _engine_mod._scan_agy_fast(agy_path)
+                if st_agy == "patched":
+                    mark_target_protected("agy")
+                    _log_interactive("[CLI: Antigravity CLI] Патч применён (status=patched).")
+                else:
+                    _log_interactive(f"[CLI: Antigravity CLI] Патч не завершён/отменён (status={st_agy}).")
             else:
                 new_p = offer_download_and_block("Antigravity CLI", target_type="agy")
                 if new_p:
                     agy_path = new_p
                     searched = False
                     do_patch_agy(agy_path)
-                    mark_target_protected("agy")
+                    _engine_mod.invalidate_scan_cache(agy_path)
+                    st_agy, _ = _engine_mod._scan_agy_fast(agy_path)
+                    if st_agy == "patched":
+                        mark_target_protected("agy")
+                        _log_interactive("[CLI: Antigravity CLI] Патч применён (status=patched).")
+                    else:
+                        _log_interactive(f"[CLI: Antigravity CLI] Патч не завершён/отменён (status={st_agy}).")
         elif choice == "4":
             ok_vs, vscode_path, vscode_agy_path = do_patch_vscode_flow(vscode_path, vscode_agy_path)
             if ok_vs:
                 mark_target_protected("vscode")
+                _log_interactive("[CLI: VS Code] Патч применён.")
+            else:
+                _log_interactive("[CLI: VS Code] Патч отменён или завершился с ошибкой.")
         elif choice == "5":
             res = patch_all(auto_close=True)
             for r in res.get("results", []):
                 step(r["name"], r["ok"], r["message"])
+                _log_interactive(f"[CLI: {r['name']}] {r['message']}")
             _relaunch_closed_targets(res.get("results", []))
             safe_print()
+            _log_interactive(f"[CLI: Все компоненты] {res.get('message', '')}")
             (ok if res.get("ok") else warn)(res.get("message", ""))
         elif choice == "6":
             if manager_path:
                 unmark_target_protected("manager")
                 do_restore_manager(manager_path)
+                _engine_mod.invalidate_scan_cache(manager_path)
+                _log_interactive("[CLI: Откат Antigravity 2.0] Выполнен запрос восстановления.")
             else:
                 err("Путь к Antigravity 2.0 не задан (используйте пункт 12).")
         elif choice == "7":
             if main_js_path:
                 unmark_target_protected("ide")
                 do_restore(main_js_path, show_search_line=searched)
+                _engine_mod.invalidate_scan_cache(main_js_path)
+                _log_interactive("[CLI: Откат Antigravity IDE] Выполнен запрос восстановления.")
             else:
                 err("Путь к Antigravity IDE не задан (используйте пункт 12).")
         elif choice == "8":
             if agy_path:
                 unmark_target_protected("agy")
                 do_restore_agy(agy_path)
+                _engine_mod.invalidate_scan_cache(agy_path)
+                _log_interactive("[CLI: Откат Antigravity CLI] Выполнен запрос восстановления.")
             else:
                 err("Путь к Antigravity CLI не задан (используйте пункт 12).")
         elif choice == "9":
             if vscode_path:
                 unmark_target_protected("vscode")
                 do_restore_vscode(vscode_path)
+                _engine_mod.invalidate_scan_cache(vscode_path)
+                _log_interactive("[CLI: Откат VS Code] Выполнен запрос восстановления.")
             else:
                 err("Путь к VS Code расширению не задан (используйте пункт 12).")
         elif choice == "10":

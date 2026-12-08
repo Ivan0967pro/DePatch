@@ -146,6 +146,14 @@ def _post_patch_one_launch(tid, item_name, target_path, res, auto_close, auto_la
                 return " Приложение уже запущено."
         return ""
 
+    if tid == "manager" and (res.get("restart_required") or res.get("ssh_changed")) and is_target_app_running(tid):
+        append_guard_log(
+            f"[Автозапуск] {item_name} уже открыт — перезапустите Antigravity 2.0 для активации SSH-хоста."
+        )
+        if "Перезапустите" in str(res.get("message", "")):
+            return ""
+        return " Перезапустите Antigravity 2.0 для активации SSH-хоста."
+
     if auto_launch:
         if res.get("hot_swapped") and is_target_app_running(tid):
             append_guard_log(f"[Автозапуск] {item_name} уже открыт — language_server перезапущен автоматически.")
@@ -178,6 +186,11 @@ def _post_patch_all_launches(res, auto_launch):
                 append_guard_log(f"[Автозапуск] Перезапущен {item_res['name']} ({os.path.basename(lres.get('path', ''))}).")
             else:
                 append_guard_log(f"[Автозапуск] Не удалось перезапустить {item_res['name']}: {lres.get('message', '')}")
+            continue
+        if tid == "manager" and (item_res.get("restart_required") or item_res.get("ssh_changed")) and is_target_app_running(tid):
+            append_guard_log(
+                f"[Автозапуск] {item_res['name']} уже открыт — перезапустите Antigravity 2.0 для активации SSH-хоста."
+            )
             continue
         if item_res.get("hot_swapped") and is_target_app_running(tid):
             append_guard_log(f"[Автозапуск] {item_res['name']} уже открыт — language_server перезапущен автоматически.")
@@ -1125,6 +1138,8 @@ def run_gui(skip_update_check=False, _test_hook=None):
                     if not self._ui_alive():
                         return
                     if err_exc is not None:
+                        self._updating_self = False
+                        append_guard_log(f"[Ошибка GUI] {status_text}: {type(err_exc).__name__}: {err_exc}")
                         self._restore_controls_idle()
                         self._set_status(f"Ошибка: {err_exc}", THEME["err"])
                         return
@@ -1333,11 +1348,50 @@ def run_gui(skip_update_check=False, _test_hook=None):
                 for ln in logs:
                     tag = None
                     low = ln.lower()
-                    if any(w in low for w in ("ошибка", "не удалось", "нет доступа", "заблокирован", "сбой", "отказ по региону")):
+                    if any(
+                        w in low
+                        for w in (
+                            "ошибка",
+                            "не удалось",
+                            "нет доступа",
+                            "заблокирован",
+                            "сбой",
+                            "отказ по региону",
+                            "отказ google api",
+                            "недоступен локальный прокси",
+                            "обрыв соединения ssh remote",
+                            "сигнатура не найдена",
+                            "gate signature not matched",
+                            "нет python3",
+                        )
+                    ):
                         tag = "err"
-                    elif any(w in low for w in ("вход успешен", "доступ подтверждён", "чат загружен", "чат активен", "список моделей получен", "успешно", "восстановлен", "актуальны", "включена", "установлена", "в порядке", "очищен", "автозапуск", "самообновление")):
+                    elif any(
+                        w in low
+                        for w in (
+                            "критических проблем не обнаружено",
+                            "вход успешен",
+                            "доступ подтверждён",
+                            "чат загружен",
+                            "чат активен",
+                            "список моделей получен",
+                            "ssh-сервер antigravity 2.0 готов",
+                            "ssh-сервер antigravity 2.0 пропатчен",
+                            "патч depatch активен",
+                            "поднят локальный ssh vpn-релей",
+                            "успешно",
+                            "восстановлен",
+                            "актуальны",
+                            "включена",
+                            "установлена",
+                            "в порядке",
+                            "очищен",
+                            "автозапуск",
+                            "самообновление",
+                        )
+                    ):
                         tag = "ok"
-                    elif any(w in low for w in ("обновлени", "предупреждени", "монитор", "диагностик")):
+                    elif any(w in low for w in ("обновлени", "предупреждени", "монитор", "диагностик", "перезапустите")):
                         tag = "warn"
                     if tag:
                         self._log_text.insert("end", ln + "\n", (tag,))
@@ -1533,6 +1587,12 @@ def run_gui(skip_update_check=False, _test_hook=None):
             def _work():
                 res = patch_target(tid, force=force, auto_close=auto_close)
                 append_guard_log(f"[{item['name']}] {res.get('message', '')}")
+                details = res.get("details") or []
+                if details and (not res.get("ok") or res.get("changed")):
+                    detail_txt = "; ".join(str(d) for d in details[:6])
+                    if len(detail_txt) > 360:
+                        detail_txt = detail_txt[:357] + "..."
+                    append_guard_log(f"[{item['name']} · детали] {detail_txt}")
                 launch_note = _post_patch_one_launch(
                     tid,
                     item["name"],
@@ -1618,6 +1678,9 @@ def run_gui(skip_update_check=False, _test_hook=None):
 
             def _work():
                 res = patch_all(auto_close=auto_close)
+                for item_res in res.get("results") or []:
+                    if not item_res.get("ok") or item_res.get("changed"):
+                        append_guard_log(f"[{item_res.get('name', item_res.get('id', '?'))}] {item_res.get('message', '')}")
                 append_guard_log(f"[Все компоненты] {res.get('message', '')}")
                 launched_names, restarted_names = _post_patch_all_launches(res, auto_launch=auto_launch)
                 auto_rep = None
@@ -1702,6 +1765,7 @@ def run_gui(skip_update_check=False, _test_hook=None):
 
             def _work():
                 res = set_custom_path(tid, "")
+                append_guard_log(f"[Путь: {tid}] {res.get('message', 'Автопоиск восстановлен.')}")
                 return res, self._collect_state()
 
             def _done(payload):
@@ -2163,6 +2227,7 @@ def run_gui(skip_update_check=False, _test_hook=None):
                         poll_interval=0.5,
                         use_lock=True,
                         quiet_lifecycle=True,
+                        auto_copy_clipboard=False,
                     )
                 except Exception:
                     pass
@@ -2361,7 +2426,14 @@ def run_gui(skip_update_check=False, _test_hook=None):
             restore_targets = bool(choice.get("restore_targets"))
             restore_dns = bool(choice.get("restore_dns"))
 
+            watch_thread = self._watch_thread
+
             def _work():
+                if watch_thread is not None and watch_thread.is_alive():
+                    try:
+                        watch_thread.join(timeout=2.0)
+                    except Exception:
+                        pass
                 return perform_full_uninstall(
                     restore_targets=restore_targets,
                     restore_dns=restore_dns,

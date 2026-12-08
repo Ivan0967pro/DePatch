@@ -69,6 +69,7 @@ class TestCliAndNoConsoleSafety(unittest.TestCase):
             mock.patch.object(sys, "stdout", buf),
             mock.patch.object(pkg_main, "_attach_windows_console"),
             mock.patch.object(pkg_main, "setup_console"),
+            mock.patch.object(guard, "append_guard_log"),
         ):
             with mock.patch.object(guard, "run_guard_once", return_value={"ok": True}):
                 self.assertEqual(pkg_main.main(["--guard-once"]), 0)

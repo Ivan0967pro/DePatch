@@ -481,7 +481,9 @@ def do_patch_agy(path):
             return
 
         try:
-            _make_backup(path)
+            all_unpatched = all(kind == "unpatched" for kind, _, _ in matches)
+            if all_unpatched:
+                _make_backup(path)
         except (PermissionError, OSError) as e:
             err(f"Ошибка создания бэкапа: {e}")
             if sys.platform == "darwin":
@@ -549,9 +551,11 @@ def do_patch_agy(path):
         handle_patch_failure()
         return
 
+    sig_bin_ok = resign_macos_binary(path)
+    sig_app_ok = resign_macos_bundle(path)
+    if sys.platform == "darwin" and (not sig_bin_ok or not sig_app_ok):
+        warn("Переподпись codesign на macOS завершилась с ошибкой.")
     hash_after = file_hash(path)
-    resign_macos_bundle(path)
-    resign_macos_binary(path)
     if os.name == "posix":
         _copy_to_user_bin(path)
     print()
@@ -609,9 +613,11 @@ def do_restore_agy(path):
         err(f"Ошибка восстановления: {e}")
         return
 
+    sig_bin_ok = resign_macos_binary(path)
+    sig_app_ok = resign_macos_bundle(path)
+    if sys.platform == "darwin" and (not sig_bin_ok or not sig_app_ok):
+        warn("Переподпись codesign на macOS завершилась с ошибкой.")
     hash_after = file_hash(path)
-    resign_macos_bundle(path)
-    resign_macos_binary(path)
     if os.name == "posix":
         _copy_to_user_bin(path)
     print()

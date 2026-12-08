@@ -937,7 +937,7 @@ def _spawn_windows_self_replace(src_path, dst_path):
         "$mainPid = [int]$env:DEPATCH_UPD_MAIN_PID\n"
         "$syncList = @($env:DEPATCH_UPD_SYNC -split '\\|' | Where-Object { $_.Trim() })\n"
         "$pids = @($env:DEPATCH_UPD_PIDS -split ',' | Where-Object { $_ -match '^\\d+$' } | ForEach-Object { [int]$_ })\n"
-        "function Write-UpdLog($m) { if ($log) { try { Add-Content -LiteralPath $log -Value \"[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $m\" -Encoding UTF8 } catch {} } }\n"
+        "function Write-UpdLog($m) { if ($log) { try { [System.IO.File]::AppendAllText($log, \"[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $m`n\", (New-Object System.Text.UTF8Encoding($false))) } catch {} } }\n"
         "Write-UpdLog \"Start fallback self-replace: $src -> $dst (wait pids: $($pids -join ','))\"\n"
         "$deadline = (Get-Date).AddSeconds(20)\n"
         "while ((Get-Date) -lt $deadline) {\n"
@@ -967,7 +967,12 @@ def _spawn_windows_self_replace(src_path, dst_path):
         "    try {\n"
         "      $oldTmp = \"$dst.update_old.$i\"\n"
         "      Move-Item -LiteralPath $dst -Destination $oldTmp -Force -ErrorAction Stop\n"
-        "      Move-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop\n"
+        "      try {\n"
+        "        Move-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop\n"
+        "      } catch {\n"
+        "        try { Move-Item -LiteralPath $oldTmp -Destination $dst -Force -ErrorAction SilentlyContinue } catch {}\n"
+        "        throw\n"
+        "      }\n"
         "      Remove-Item -LiteralPath $oldTmp -Force -ErrorAction SilentlyContinue\n"
         "      $moved = $true\n"
         "      break\n"
@@ -978,18 +983,15 @@ def _spawn_windows_self_replace(src_path, dst_path):
         "}\n"
         "if ($moved) {\n"
         "  Write-UpdLog 'Binary replaced successfully (fallback).'\n"
-        "  Unblock-File -LiteralPath $dst -ErrorAction SilentlyContinue\n"
         "  foreach ($cp in $syncList) {\n"
         "    try {\n"
         "      Copy-Item -LiteralPath $dst -Destination $cp -Force -ErrorAction Stop\n"
-        "      Unblock-File -LiteralPath $cp -ErrorAction SilentlyContinue\n"
         "      Write-UpdLog \"Synced copy: $cp\"\n"
         "    } catch {\n"
         "      try {\n"
         "        $cpOld = \"$cp.sync_old.$PID\"\n"
         "        Move-Item -LiteralPath $cp -Destination $cpOld -Force -ErrorAction Stop\n"
         "        Copy-Item -LiteralPath $dst -Destination $cp -Force -ErrorAction Stop\n"
-        "        Unblock-File -LiteralPath $cp -ErrorAction SilentlyContinue\n"
         "        Remove-Item -LiteralPath $cpOld -Force -ErrorAction SilentlyContinue\n"
         "        Write-UpdLog \"Synced locked copy via rename-aside: $cp\"\n"
         "      } catch { Write-UpdLog \"Skip sync $cp : $_\" }\n"
@@ -1193,11 +1195,13 @@ def perform_self_update(release_info=None, on_progress=None, on_status=None):
         target_exe = os.path.realpath(sys.executable) if os.path.islink(sys.executable) else os.path.abspath(sys.executable)
         asset, sums_url = select_release_asset(rel)
         if not asset or not asset.get("url"):
+            msg = "В релизе GitHub не найден бинарник для текущей платформы."
+            append_guard_log(f"[Самообновление] Ошибка: {msg}")
             return {
                 "ok": False,
                 "updated": False,
                 "restart_required": False,
-                "message": "В релизе GitHub не найден бинарник для текущей платформы.",
+                "message": msg,
             }
 
         asset_name = asset["name"]
@@ -1213,11 +1217,13 @@ def perform_self_update(release_info=None, on_progress=None, on_status=None):
                     os.remove(tmp_path)
                 except OSError:
                     pass
+            msg = f"Не удалось скачать {asset_name}: {e}"
+            append_guard_log(f"[Самообновление] Ошибка: {msg}")
             return {
                 "ok": False,
                 "updated": False,
                 "restart_required": False,
-                "message": f"Не удалось скачать {asset_name}: {e}",
+                "message": msg,
             }
 
         if size_bytes < 512 * 1024:
@@ -1225,11 +1231,13 @@ def perform_self_update(release_info=None, on_progress=None, on_status=None):
                 os.remove(tmp_path)
             except OSError:
                 pass
+            msg = "Скачанный файл обновления повреждён или неполный."
+            append_guard_log(f"[Самообновление] Ошибка: {msg}")
             return {
                 "ok": False,
                 "updated": False,
                 "restart_required": False,
-                "message": "Скачанный файл обновления повреждён или неполный.",
+                "message": msg,
             }
 
         expected_sha = None
@@ -1245,11 +1253,13 @@ def perform_self_update(release_info=None, on_progress=None, on_status=None):
                 os.remove(tmp_path)
             except OSError:
                 pass
+            msg = "Не удалось проверить контрольную сумму SHA-256 релиза — обновление отменено."
+            append_guard_log(f"[Самообновление] Ошибка: {msg}")
             return {
                 "ok": False,
                 "updated": False,
                 "restart_required": False,
-                "message": "Не удалось проверить контрольную сумму SHA-256 релиза — обновление отменено.",
+                "message": msg,
             }
 
         if expected_sha and actual_sha != expected_sha:
@@ -1257,11 +1267,13 @@ def perform_self_update(release_info=None, on_progress=None, on_status=None):
                 os.remove(tmp_path)
             except OSError:
                 pass
+            msg = "Контрольная сумма SHA-256 не совпала — обновление отменено."
+            append_guard_log(f"[Самообновление] Ошибка: {msg}")
             return {
                 "ok": False,
                 "updated": False,
                 "restart_required": False,
-                "message": "Контрольная сумма SHA-256 не совпала — обновление отменено.",
+                "message": msg,
             }
 
         _notify("Установка обновления и перезапуск...")
@@ -1299,11 +1311,13 @@ def perform_self_update(release_info=None, on_progress=None, on_status=None):
                     stderr=subprocess.DEVNULL,
                 )
         except Exception as e:
+            msg = f"Ошибка установки обновления: {e}"
+            append_guard_log(f"[Самообновление] {msg}")
             return {
                 "ok": False,
                 "updated": False,
                 "restart_required": False,
-                "message": f"Ошибка установки обновления: {e}",
+                "message": msg,
             }
 
         return {
@@ -1328,15 +1342,31 @@ def perform_self_update(release_info=None, on_progress=None, on_status=None):
     if os.path.isdir(git_dir) and shutil.which("git"):
         _notify(f"Обновление Git-репозитория до {tag}...")
         try:
-            st = subprocess.run(["git", "-C", project_root, "status", "--porcelain"], capture_output=True, text=True, timeout=10)
+            st = subprocess.run(
+                ["git", "-C", project_root, "status", "--porcelain"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            )
             if st.returncode == 0 and st.stdout.strip():
+                msg = "В локальном Git-репозитории есть незакоммиченные правки — выполните git pull вручную."
+                append_guard_log(f"[Самообновление] Пропущено: {msg}")
                 return {
                     "ok": False,
                     "updated": False,
                     "restart_required": False,
-                    "message": "В локальном Git-репозитории есть незакоммиченные правки — выполните git pull вручную.",
+                    "message": msg,
                 }
-            pull = subprocess.run(["git", "-C", project_root, "pull", "--ff-only"], capture_output=True, text=True, timeout=30)
+            pull = subprocess.run(
+                ["git", "-C", project_root, "pull", "--ff-only"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
             if pull.returncode == 0:
                 _write_installed_release_tag(tag)
                 try:
@@ -1379,11 +1409,13 @@ def perform_self_update(release_info=None, on_progress=None, on_status=None):
             "message": f"Файлы DePatch обновлены до {tag} — перезапускаюсь...",
         }
     except Exception as e:
+        msg = f"Не удалось обновить файлы с GitHub: {e}"
+        append_guard_log(f"[Самообновление] Ошибка: {msg}")
         return {
             "ok": False,
             "updated": False,
             "restart_required": False,
-            "message": f"Не удалось обновить файлы с GitHub: {e}",
+            "message": msg,
         }
     finally:
         if tmp_zip and os.path.isfile(tmp_zip):

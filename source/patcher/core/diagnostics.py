@@ -47,10 +47,10 @@ def save_config(cfg):
 
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _URL_CREDENTIALS_RE = re.compile(
-    r"(?i)\b((?:https?|socks(?:4a?|5h?)?|ftp|ssh|sftp|scp)://)([^/@?#\s\"']+)@"
+    r"(?i)\b((?:https?|wss?|socks(?:4a?|5h?)?|ftp|ssh|sftp|scp)://)([^/@?#\s\"']+)@"
 )
 _REMOTE_AUTHORITY_HEX_RE = re.compile(
-    r"(?i)\b(ssh-remote|wsl|dev-container|attached-container|tunnel)(\+|%2b)[0-9a-fA-F]{8,}"
+    r"(?i)\b(ssh-remote|wsl|dev-container|attached-container|tunnel)(\+|%2b)(?!<REDACTED>)[A-Za-z0-9._:%-]{2,}"
 )
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\b")
 _STANDALONE_TOKEN_RE = re.compile(
@@ -62,11 +62,17 @@ _STANDALONE_TOKEN_RE = re.compile(
     r"sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}"
     r")\b"
 )
+_COOKIE_JSON_RE = re.compile(
+    r'(?i)((?:\\"|["\'])(?:set-)?cookie(?:\\"|["\'])\s*[:=]\s*(?:\\"|["\']))(?!<REDACTED>)[^"\'\r\n]{4,}'
+)
+_COOKIE_HDR_RE = re.compile(
+    r"(?i)((?:^|[\r\n])\s*(?:set-)?cookie\s*:\s*|(?<![a-z0-9_\"'-])(?:set-)?cookie\s*:\s+)(?!<REDACTED>)(?![\"'])[^\r\n]{4,}"
+)
 _SECRET_KV_RE = re.compile(
     r"(?i)((?:bearer\s+|ya29\.|AIza|#t=|"
-    r"[?&](?:token|access_token|accessToken|refresh_token|refreshToken|id_token|idToken|code|key|api_key|apiKey|auth|auth_token|authToken|client_secret|clientSecret|session_token|sessionToken|csrf_token|csrfToken)=|"
+    r"[?&](?:token|access_token|accessToken|refresh_token|refreshToken|id_token|idToken|code|state|key|api_key|apiKey|auth|auth_token|authToken|client_secret|clientSecret|session_token|sessionToken|csrf_token|csrfToken)=|"
     r"(?<![a-z0-9_])(?:proxy[-_])?authorization(?:\\\"|[\"'])?\s*[:=]\s*(?:\\\"|[\"'])?(?:(?:bearer|basic|digest|token)\s+)?|"
-    r"(?<![a-z0-9_])(?:access_token|accessToken|refresh_token|refreshToken|id_token|idToken|cookie|set-cookie|x-goog-api-key|api_key|apiKey|client_secret|clientSecret|auth_token|authToken|session_token|sessionToken|csrf_token|csrfToken|bearer_token|bearerToken)(?:\\\"|[\"'])?\s*[:=]\s*(?:\\\"|[\"'])?))"
+    r"(?<![a-z0-9_])(?:access_token|accessToken|refresh_token|refreshToken|id_token|idToken|cookie|set-cookie|x-goog-api-key|x-api-key|x-auth-token|x-csrf-token|api_key|apiKey|client_secret|clientSecret|auth_token|authToken|session_token|sessionToken|csrf_token|csrfToken|bearer_token|bearerToken)(?:\\\"|[\"'])?\s*[:=]\s*(?:\\\"|[\"'])?))"
     r"(?!true\b|false\b|null\b|none\b|bearer\b|basic\b|digest\b|<REDACTED>|<JWT_REDACTED>)"
     r"[A-Za-z0-9._\-/+%=]{6,}"
 )
@@ -77,7 +83,9 @@ _UUID_RE = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-
 _WIN_USER_SPACED_RE = re.compile(
     r"(?i)((?:\\\\\?\\)?[A-Z]:(?:\\\\|\\|/)+Users(?:\\\\|\\|/)+)"
     r"([^\\/\r\n\"'<>|*?:]+?)"
-    r"((?:\\\\|\\|/)+(?:AppData|Desktop|Downloads|Documents|OneDrive|Music|Pictures|Videos|Saved Games|Contacts|Favorites|Links|Searches|\.gemini|\.depatch|\.vscode|\.cursor|\.windsurf|\.antigravity|\.ssh|\.config|\.local)\b)"
+    r"((?:\\\\|\\|/)+(?:AppData|Desktop|Downloads|Documents|OneDrive|Music|Pictures|Videos|Saved Games|Contacts|Favorites|Links|Searches|"
+    r"Рабочий стол|Загрузки|Документы|Изображения|Музыка|Видео|scoop|Projects|source|"
+    r"\.gemini|\.depatch|\.vscode|\.cursor|\.windsurf|\.antigravity|\.ssh|\.config|\.local)\b)"
 )
 _POSIX_USER_SPACED_RE = re.compile(
     r"((?:/Users/|/var/home/|/home/|/mnt/[a-zA-Z]/Users/))"
@@ -85,15 +93,17 @@ _POSIX_USER_SPACED_RE = re.compile(
     r"(/(?:Library|Desktop|Downloads|Documents|Applications|AppData|\.gemini|\.depatch|\.vscode|\.cursor|\.windsurf|\.antigravity|\.ssh|\.config|\.local|\.cache)\b)"
 )
 _FILE_URI_USER_RE = re.compile(r"(?i)(file:///[A-Z](?:%3A|:)/Users/)([^/\s\"'&?#]+)")
-_UNC_USER_RE = re.compile(r"(?i)(\\\\[^\\/\s\"']+\\Users\\)([^\\/\s\"']+)")
+_UNC_USER_RE = re.compile(r"(?i)(\\\\)([^\\/\s\"']+)(\\Users\\)([^\\/\s\"']+)")
 _WIN_USER_RE = re.compile(r"(?i)((?:\\\\\?\\)?[A-Z]:(?:\\\\|\\|/)+Users(?:\\\\|\\|/)+)([^\\/\s\"'<>|*?]+)")
 _WSL_WIN_USER_RE = re.compile(r"(?i)(/mnt/[a-z]/Users/)([^/\s\"']+)")
 _MAC_USER_RE = re.compile(r"(/Users/)([^/\s\"']+)")
 _LINUX_USER_RE = re.compile(r"((?:/var)?/home/)([^/\s\"']+)")
 
-_IPV4_CAND_RE = re.compile(r"(?<![0-9A-Za-z._/-])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![0-9.])")
+_IPV4_CAND_RE = re.compile(
+    r"(?<![0-9A-Za-z._-])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![0-9A-Za-z_]|\.[0-9])"
+)
 _IPV4_VERSION_CTX_RE = re.compile(
-    r"(?i)(?:v|ver|version|build|release|electron|chrome|chromium|node|python|sdk|api|kernel|os)[\s:=v/-]*$"
+    r"(?i)\b(?:v|ver|version|build|release|electron|chrome|chromium|node|python|sdk|api|kernel|os)[\s:=v/-]*$"
 )
 _PUBLIC_DNS_IPS = {
     "0.0.0.0",
@@ -112,10 +122,49 @@ _GOOGLE_IPV4_PREFIXES = tuple(p for p in _engine_mod._GOOGLE_IP_PREFIXES if "." 
 _GOOGLE_IPV6_PREFIXES = tuple(p.lower() for p in _engine_mod._GOOGLE_IP_PREFIXES if ":" in p)
 _IPV6_RE = re.compile(
     r"(?<![0-9A-Za-z:])(?:"
-    r"(?:[0-9a-fA-F]{1,4}:){5,7}[0-9a-fA-F]{1,4}|"
-    r"[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){0,5}::(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){0,5})?"
-    r")(?![0-9A-Za-z:])"
+    r"(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|"
+    r"(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|"
+    r"(?:[0-9a-fA-F]{1,4}:){1,7}:|"
+    r"(?:[0-9a-fA-F]{1,4}:){1,5}(?::[0-9a-fA-F]{1,4}){1,2}|"
+    r"(?:[0-9a-fA-F]{1,4}:){1,4}(?::[0-9a-fA-F]{1,4}){1,3}|"
+    r"(?:[0-9a-fA-F]{1,4}:){1,3}(?::[0-9a-fA-F]{1,4}){1,4}|"
+    r"(?:[0-9a-fA-F]{1,4}:){1,2}(?::[0-9a-fA-F]{1,4}){1,5}|"
+    r"[0-9a-fA-F]{1,4}:(?::[0-9a-fA-F]{1,4}){1,6}|"
+    r"::(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){0,6})?"
+    r")(?:%[0-9A-Za-z._-]+)?(?![0-9A-Za-z]|:[0-9a-fA-F:])"
 )
+_USER_AT_MASKED_IP_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._-]{1,64})@(<IP>|<IPv6>|\[<IPv6>\])"
+)
+_SSH_BRACKET_HOST_RE = re.compile(r"(\[ssh\s+)([^\s\]<>]+)(\])", re.IGNORECASE)
+_SSH_MSG_HOST_RE = re.compile(
+    r"(?i)(\[ssh(?:\s+[^\]]+)?\][^\r\n]{0,48}?\b(?:connected to|connecting to|opened a window on|antigravity server on|server on)\s+)"
+    r"([^\s<>\"'(),;…]+?)(?=[.…\s\"'(),;]|$)"
+)
+_SSH_CMD_HOST_RE = re.compile(r"(\bssh\b[^\r\n]{0,220}?\s--\s+)([^\s<>\"']+)(\s+sh\s+-s\b)", re.IGNORECASE)
+_SSH_HOST_STOPWORDS = {
+    "<ip>",
+    "<ipv6>",
+    "<ssh_host>",
+    "localhost",
+    "127.0.0.1",
+    "::1",
+    "the",
+    "a",
+    "an",
+    "running",
+    "remote",
+    "local",
+    "antigravity",
+    "server",
+    "host",
+}
+_EOF_WORD_RE = re.compile(r"\beof\b", re.IGNORECASE)
+_FATAL_WORD_RE = re.compile(r"(?i)(?<!non-)(?<!non)\bfatal\b(?!\s*[:=]\s*(?:false|0)\b)")
+_HTTP_403_RE = re.compile(
+    r"(?i)(?:http_status=403|\b(?:http(?:/\d+(?:\.\d+)?)?|status(?:_?code)?)\s*[:=\s]\s*403\b|\b403\s+forbidden\b)"
+)
+_TS_SESSION_DIR_RE = re.compile(r"^\d{8}T\d{6}")
 
 _ALLOWED_PATH_PLACEHOLDERS = {
     "user",
@@ -168,6 +217,8 @@ def sanitize_text(text):
     out = str(text)
     out = _JWT_RE.sub("<JWT_REDACTED>", out)
     out = _STANDALONE_TOKEN_RE.sub("<REDACTED>", out)
+    out = _COOKIE_JSON_RE.sub(r"\1<REDACTED>", out)
+    out = _COOKIE_HDR_RE.sub(r"\1<REDACTED>", out)
     out = _SECRET_KV_RE.sub(r"\1<REDACTED>", out)
 
     def _mask_url_creds(match):
@@ -194,10 +245,16 @@ def sanitize_text(text):
             return match.group(0)
         return f"{prefix}<USER>"
 
+    def _mask_unc_user(match):
+        slashes, host, mid, uname = match.groups()
+        masked_host = host if host.lower() in ("localhost", "127.0.0.1", "?", ".", "<host>") else "<HOST>"
+        masked_user = uname if uname.strip().lower() in _ALLOWED_PATH_PLACEHOLDERS else "<USER>"
+        return f"{slashes}{masked_host}{mid}{masked_user}"
+
     out = _WIN_USER_SPACED_RE.sub(_mask_user_spaced, out)
     out = _POSIX_USER_SPACED_RE.sub(_mask_user_spaced, out)
     out = _FILE_URI_USER_RE.sub(_mask_user, out)
-    out = _UNC_USER_RE.sub(_mask_user, out)
+    out = _UNC_USER_RE.sub(_mask_unc_user, out)
     out = _WIN_USER_RE.sub(_mask_user, out)
     out = _WSL_WIN_USER_RE.sub(_mask_user, out)
     out = _MAC_USER_RE.sub(_mask_user, out)
@@ -226,11 +283,37 @@ def sanitize_text(text):
     def _mask_ipv6(match):
         val = match.group(0)
         low_val = val.lower()
-        if low_val in ("::1", "::") or low_val.startswith(_GOOGLE_IPV6_PREFIXES):
+        base_val = low_val.split("%", 1)[0]
+        if base_val in ("::1", "::") and "%" not in low_val:
+            return val
+        if base_val.startswith(_GOOGLE_IPV6_PREFIXES):
             return val
         return "<IPv6>"
 
     out = _IPV6_RE.sub(_mask_ipv6, out)
+    out = _USER_AT_MASKED_IP_RE.sub(r"<USER>@\2", out)
+
+    def _mask_ssh_bracket(match):
+        pref, host, suf = match.groups()
+        if host.lower() in _SSH_HOST_STOPWORDS:
+            return match.group(0)
+        return f"{pref}<SSH_HOST>{suf}"
+
+    def _mask_ssh_msg_host(match):
+        pref, host = match.groups()
+        if host.lower() in _SSH_HOST_STOPWORDS:
+            return match.group(0)
+        return f"{pref}<SSH_HOST>"
+
+    def _mask_ssh_cmd_host(match):
+        pref, host, suf = match.groups()
+        if host.lower() in _SSH_HOST_STOPWORDS:
+            return match.group(0)
+        return f"{pref}<SSH_HOST>{suf}"
+
+    out = _SSH_BRACKET_HOST_RE.sub(_mask_ssh_bracket, out)
+    out = _SSH_MSG_HOST_RE.sub(_mask_ssh_msg_host, out)
+    out = _SSH_CMD_HOST_RE.sub(_mask_ssh_cmd_host, out)
     return out
 
 
@@ -355,9 +438,10 @@ def clear_diagnostic_logs(remove_reports=False):
     state_dir = get_state_dir()
     guard_log = os.path.join(state_dir, "guard.log")
     trace_log = _session_trace_path()
+    update_log = os.path.join(state_dir, "update_apply.log")
     cleared = []
 
-    for path in (guard_log, trace_log):
+    for path in (guard_log, trace_log, update_log):
         try:
             if os.path.isfile(path):
                 with open(path, "w", encoding="utf-8", newline="\n") as f:
@@ -835,11 +919,18 @@ def _antigravity_config_roots():
     home = _real_home()
     if os.name == "nt":
         appdata = os.environ.get("APPDATA") or os.path.join(home, "AppData", "Roaming")
-        return {
+        ide_default = os.path.join(appdata, "Antigravity IDE")
+        scoop_ide = os.path.join(home, "scoop", "persist", "antigravity-ide", "data", "user-data")
+        roots_nt = {
             "ag2": os.path.join(appdata, "Antigravity"),
-            "ide": os.path.join(appdata, "Antigravity IDE"),
+            "ide": ide_default,
             "gemini": os.path.join(home, ".gemini", "antigravity"),
+            "vscode": os.path.join(appdata, "Code"),
+            "ag2_hub_server": os.path.join(home, ".antigravity-hub-server"),
         }
+        if os.path.isdir(scoop_ide):
+            roots_nt["ide_alt"] = scoop_ide
+        return roots_nt
     if sys.platform == "darwin":
         app_sup = os.path.join(home, "Library", "Application Support")
         lib_logs = os.path.join(home, "Library", "Logs")
@@ -849,15 +940,22 @@ def _antigravity_config_roots():
             "ide": os.path.join(app_sup, "Antigravity IDE"),
             "ide_logs": os.path.join(lib_logs, "Antigravity IDE"),
             "gemini": os.path.join(home, ".gemini", "antigravity"),
+            "vscode": os.path.join(app_sup, "Code"),
+            "ag2_hub_server": os.path.join(home, ".antigravity-hub-server"),
         }
     xdg_cfg = os.environ.get("XDG_CONFIG_HOME")
-    if os.name == "posix" and os.getuid() == 0 and os.environ.get("SUDO_USER") and xdg_cfg and xdg_cfg.startswith("/root"):
+    elevated_user_ctx = any(
+        os.environ.get(var) for var in ("SUDO_USER", "PKEXEC_UID", "DOAS_USER", "DEPATCH_USER_HOME")
+    )
+    if os.name == "posix" and os.getuid() == 0 and elevated_user_ctx and xdg_cfg and xdg_cfg.startswith("/root"):
         xdg_cfg = ""
     cfg_root = xdg_cfg or os.path.join(home, ".config")
     return {
         "ag2": os.path.join(cfg_root, "Antigravity"),
         "ide": os.path.join(cfg_root, "Antigravity IDE"),
         "gemini": os.path.join(home, ".gemini", "antigravity"),
+        "vscode": os.path.join(cfg_root, "Code"),
+        "ag2_hub_server": os.path.join(home, ".antigravity-hub-server"),
     }
 
 
@@ -871,6 +969,7 @@ def discover_antigravity_log_sources(roots=None):
     sources = {
         "ag2_main": "",
         "ag2_ls": "",
+        "ag2_remote_ls": "",
         "ide_session_dir": "",
         "ide_auth": "",
         "ide_cloudcode": "",
@@ -879,10 +978,13 @@ def discover_antigravity_log_sources(roots=None):
         "ide_renderer": "",
         "ide_exthost": "",
         "ide_ssh": "",
+        "ide_wsl": "",
         "ide_install": "",
         "ide_cli": "",
+        "vscode_exthost": "",
         "crashes_dir": crashes_dir if os.path.isdir(crashes_dir) else "",
         "guard_log": os.path.join(get_state_dir(), "guard.log"),
+        "update_log": os.path.join(get_state_dir(), "update_apply.log"),
     }
 
     gemini_root = os.path.dirname(r["gemini"]) if r.get("gemini") else os.path.join(_real_home(), ".gemini")
@@ -958,17 +1060,45 @@ def discover_antigravity_log_sources(roots=None):
     sources["ag2_main"] = _pick_ag2_log(("main.log", "main*.log"))
     sources["ag2_ls"] = _pick_ag2_log(("language_server.log", "language_server*.log"))
 
-    if not os.path.isdir(ide_logs_root) and r.get("ide_logs") and os.path.isdir(r["ide_logs"]):
-        ide_logs_root = r["ide_logs"]
+    hub_srv_root = r.get("ag2_hub_server") or ""
+    if hub_srv_root:
+        hub_data = os.path.join(hub_srv_root, "data")
+        if os.path.isdir(hub_data):
+            rls_cands = [p for p in glob.glob(os.path.join(glob.escape(hub_data), "ls-*.log")) if os.path.isfile(p)]
+            if rls_cands:
+                try:
+                    rls_cands.sort(key=lambda p: (os.path.getmtime(p), p))
+                    sources["ag2_remote_ls"] = rls_cands[-1]
+                except OSError:
+                    pass
 
-    if os.path.isdir(ide_logs_root):
+    ide_log_roots = []
+    for cand_root in (
+        ide_logs_root,
+        r.get("ide_logs") or "",
+        os.path.join(r["ide_alt"], "logs") if r.get("ide_alt") else "",
+    ):
+        if cand_root and os.path.isdir(cand_root) and cand_root not in ide_log_roots:
+            ide_log_roots.append(cand_root)
+
+    if ide_log_roots:
         try:
-            subdirs = [
-                os.path.join(ide_logs_root, name)
-                for name in os.listdir(ide_logs_root)
-                if os.path.isdir(os.path.join(ide_logs_root, name))
-            ]
-            subdirs.sort(key=lambda p: (os.path.basename(p), os.path.getmtime(p)))
+            subdirs = []
+            for lr in ide_log_roots:
+                try:
+                    for name in os.listdir(lr):
+                        sp = os.path.join(lr, name)
+                        if os.path.isdir(sp):
+                            subdirs.append(sp)
+                except OSError:
+                    pass
+            subdirs.sort(
+                key=lambda p: (
+                    1 if _TS_SESSION_DIR_RE.match(os.path.basename(p)) else 0,
+                    os.path.getmtime(p),
+                    os.path.basename(p),
+                )
+            )
             if subdirs:
                 probe_rels = (
                     "auth.log",
@@ -1031,8 +1161,41 @@ def discover_antigravity_log_sources(roots=None):
                 sources["ide_ssh"] = _pick_newest_file(
                     os.path.join(esc_latest, "window*", "exthost", "google.antigravity-remote-openssh", "Remote - SSH*.log")
                 )
+                sources["ide_wsl"] = _pick_newest_file(
+                    os.path.join(esc_latest, "window*", "exthost", "google.antigravity-remote-wsl", "*.log")
+                )
         except OSError:
             pass
+
+    vsc_root = r.get("vscode") or ""
+    if vsc_root:
+        vsc_logs = os.path.join(vsc_root, "logs")
+        if os.path.isdir(vsc_logs):
+            try:
+                v_dirs = [
+                    os.path.join(vsc_logs, nm)
+                    for nm in os.listdir(vsc_logs)
+                    if os.path.isdir(os.path.join(vsc_logs, nm))
+                ]
+                if v_dirs:
+                    v_dirs.sort(
+                        key=lambda p: (
+                            1 if _TS_SESSION_DIR_RE.match(os.path.basename(p)) else 0,
+                            os.path.getmtime(p),
+                            os.path.basename(p),
+                        )
+                    )
+                    v_latest = glob.escape(v_dirs[-1])
+                    v_cands = [
+                        p
+                        for p in glob.glob(os.path.join(v_latest, "window*", "exthost", "google.*", "*.log"))
+                        if os.path.isfile(p)
+                    ]
+                    if v_cands:
+                        v_cands.sort(key=lambda p: (os.path.getmtime(p), p))
+                        sources["vscode_exthost"] = v_cands[-1]
+            except OSError:
+                pass
 
     return sources
 
@@ -1100,6 +1263,8 @@ def _is_benign_ls_noise(src_file, body):
         return True
     if "websocket: close 1005" in low_body:
         return True
+    if "invalid rule trigger:" in low_body or "cortex_memory_trigger_unspecified" in low_body:
+        return True
     if _PLUGIN_SIDECAR_EXIT_RE.search(low_body):
         return True
     if "remote-control-" in low_body and "webchannel error callback triggered" in low_body:
@@ -1121,7 +1286,8 @@ def _is_benign_ls_noise(src_file, body):
         t in low_body for t in ("eof", "context deadline exceeded", "context canceled", "tls handshake timeout", "no such host")
     ):
         return True
-    if any(n in low_src for n in ("llm_monitor.go", "monitor_config_manager", "monitoring.go", "runner.go")):
+    src_base = os.path.basename(low_src.split(":", 1)[0].replace("\\", "/"))
+    if src_base == "runner.go" or any(n in low_src for n in ("llm_monitor.go", "monitor_config_manager", "monitoring.go")):
         return True
     return False
 
@@ -1181,10 +1347,6 @@ def _classify_auth_status_line(low_line):
         return None
     if "get_auth_status valid=true" in low_line:
         return "ok_access"
-    if "has_token=true" in low_line:
-        return "ok_token"
-    if "has_token=false" in low_line:
-        return "unauthenticated"
     if "valid=false" in low_line or "failure_details" in low_line or "ineligible" in low_line or "not_eligible" in low_line:
         if "net_error=dns" in low_line or "net_error=" in low_line or "reason=transient" in low_line:
             return "dns"
@@ -1193,6 +1355,10 @@ def _classify_auth_status_line(low_line):
         if "http_status=403" in low_line:
             return "http_403"
         return "auth_error"
+    if "has_token=true" in low_line:
+        return "ok_token"
+    if "has_token=false" in low_line:
+        return "unauthenticated"
     return None
 
 
@@ -1336,10 +1502,18 @@ _STRICT_NET_ERROR_MARKERS = (
     "no route to host",
 )
 
-_NET_ERROR_MARKERS = (
-    *_STRICT_NET_ERROR_MARKERS,
-    "eof",
-)
+_NET_ERROR_MARKERS = _STRICT_NET_ERROR_MARKERS
+
+
+def _has_net_eof_error(low_line, sev=""):
+    if not _EOF_WORD_RE.search(low_line):
+        return False
+    if sev in ("W", "E", "F") or "[error]" in low_line:
+        return True
+    return any(
+        w in low_line
+        for w in ("unexpected eof", "read tcp", "write tcp", "tls", "http", "rpc", "dial", "googleapis", "stream", "connection")
+    )
 
 _PROXY_LOOPBACK_RE = re.compile(
     r"(?i)(?:proxyconnect(?:\s+\w+)?:|err_proxy_connection_failed|err_tunnel_connection_failed|proxy(?:\s+server)?[:=\s]+)"
@@ -1396,11 +1570,66 @@ def _parse_ag2_stages(session_lines, ls_lines):
     errors = []
     ls_key_lines = []
     cc_endpoints = []
+    ag2_ssh_seen = False
+    ag2_ssh_ts = ""
+    ag2_ssh_ver = ""
+    ag2_ssh_patched = False
+    ag2_ssh_relay = False
+    ag2_ssh_tunnel = False
+    ag2_ssh_signin = False
+    ag2_ssh_connected = False
+    ag2_ssh_err = ""
 
     for raw in session_lines:
         ln = sanitize_text(raw)
         low = ln.lower()
         ts = _extract_timestamp(ln)
+
+        if "[ssh " in low or "[ssh]" in low:
+            ag2_ssh_seen = True
+            if ts:
+                ag2_ssh_ts = ts
+            if "connecting to " in low and "running server" not in low and "antigravity server" not in low:
+                ag2_ssh_err = ""
+            if "[depatch] ssh api relay ready" in low or (" -r 127.0.0.1:" in low and "sh -s" in low):
+                ag2_ssh_relay = True
+            if "[depatch] ssh api tunnel active" in low:
+                ag2_ssh_tunnel = True
+            if "[depatch] remote language_server patched" in low or "[depatch] remote language_server already patched" in low:
+                ag2_ssh_patched = True
+            if "[depatch] python3 not found" in low:
+                ag2_ssh_err = "На SSH-хосте нет python3 — удалённый language_server не пропатчен"
+                tag_ssh = f"[AG2 SSH] {ln.strip()[:260]}"
+                if tag_ssh not in errors:
+                    errors.append(tag_ssh)
+            if "gate signature not matched" in low:
+                ag2_ssh_err = "Сигнатура language_server на SSH-хосте не найдена — требуется обновление DePatch"
+                tag_ssh = f"[AG2 SSH] {ln.strip()[:260]}"
+                if tag_ssh not in errors:
+                    errors.append(tag_ssh)
+            if "[depatch] [remote-ls]" in low and (
+                "location_not_eligible" in low
+                or "unsupported_location" in low
+                or "not eligible for" in low
+                or "permission_denied" in low
+            ):
+                ag2_ssh_err = "Отказ Google API на SSH-хосте (IP/регион)"
+                tag_ssh = f"[AG2 SSH remote-ls] {ln.strip()[:260]}"
+                if tag_ssh not in errors:
+                    errors.append(tag_ssh)
+            if "remote server ready (" in low:
+                m_rv = re.search(r"version\s+([0-9A-Za-z._-]+)", ln)
+                if m_rv:
+                    ag2_ssh_ver = m_rv.group(1)
+            if "[ssh] connected to " in low or "[ssh] opened a window on " in low:
+                ag2_ssh_connected = True
+            if "passed the sign-in callback" in low:
+                ag2_ssh_signin = True
+            if "remote error " in low:
+                ag2_ssh_err = ln.strip()[-140:]
+                tag_ssh = f"[AG2 SSH] {ln.strip()[:260]}"
+                if tag_ssh not in errors:
+                    errors.append(tag_ssh)
 
         if "starting app (" in low or "starting app " in low:
             m = re.search(r"Starting app\s*\(([^)]+)\)", ln)
@@ -1432,10 +1661,15 @@ def _parse_ag2_stages(session_lines, ls_lines):
             elif by_id["ag2_updater"]["status"] == "pending":
                 by_id["ag2_updater"].update(status="ok", time=ts, detail="активен")
 
-        if "[error]" in low or "fatal" in low or "panic:" in low or _has_nonzero_exit_code(low):
+        if (
+            "[autoupdater]" not in low
+            and ("[error]" in low or bool(_FATAL_WORD_RE.search(low)) or "panic:" in low or _has_nonzero_exit_code(low))
+        ):
             cleaned = ln.strip()
             if cleaned and not cleaned.endswith("[error]") and not _is_benign_main_noise(cleaned):
-                errors.append(f"[AG2 main.log] {cleaned[:260]}")
+                tag_main = f"[AG2 main.log] {cleaned[:260]}"
+                if tag_main not in errors:
+                    errors.append(tag_main)
 
     for raw in ls_lines[-400:]:
         cleaned = sanitize_text(raw).strip()
@@ -1511,16 +1745,24 @@ def _parse_ag2_stages(session_lines, ls_lines):
                 by_id["ag2_chat_ready"].update(status="ok", time=ts, detail=f"чат загружен ({cnt})")
             ls_key_lines.append(f"[{ts or '--'}] {body[:200]}")
         elif "v1internal:streamgeneratecontent" in low or "send_user_cascade_message" in low:
-            by_id["ag2_chat_ready"].update(status="ok", time=ts, detail="чат активен (стрим ответов модели работает)")
-            if by_id["ag2_cloudcode"]["status"] != "ok":
-                by_id["ag2_cloudcode"].update(status="ok", time=ts, detail=", ".join(cc_endpoints) or "streamGenerateContent")
-            if not ls_key_lines or "streamGenerateContent" not in ls_key_lines[-1]:
-                ls_key_lines.append(f"[{ts or '--'}] Чат активен: streamGenerateContent")
+            is_stream_err = (
+                sev in ("E", "F")
+                or bool(_HTTP_ERROR_STATUS_RE.search(low))
+                or is_line_net_err
+                or "failed" in low
+                or "error" in low
+            )
+            if not is_stream_err:
+                by_id["ag2_chat_ready"].update(status="ok", time=ts, detail="чат активен (стрим ответов модели работает)")
+                if by_id["ag2_cloudcode"]["status"] != "ok":
+                    by_id["ag2_cloudcode"].update(status="ok", time=ts, detail=", ".join(cc_endpoints) or "streamGenerateContent")
+                if not ls_key_lines or "streamGenerateContent" not in ls_key_lines[-1]:
+                    ls_key_lines.append(f"[{ts or '--'}] Чат активен: streamGenerateContent")
 
         # Общие ошибки уровня E / F или HTTP 4xx/5xx/сетевые ошибки
         is_glog_err = sev in ("E", "F")
         is_http_err = bool(_HTTP_ERROR_STATUS_RE.search(low))
-        is_warn_err = sev == "W" and any(k in low for k in ("fail", "error", "denied", "ineligible", "unauth", "timeout", "refused", "invalid"))
+        is_warn_err = sev == "W" and any(k in low for k in ("fail", "error", "denied", "ineligible", "unauth", "timeout", "refused"))
         if is_glog_err or is_http_err or is_warn_err or is_line_net_err:
             tag = f"[AG2 language_server.log] [{sev or 'ERR'}] {body[:260]}"
             if tag not in errors:
@@ -1550,6 +1792,33 @@ def _parse_ag2_stages(session_lines, ls_lines):
         by_id["ag2_ls_spawn"].update(status="error", detail="language_server не зафиксирован после старта")
     if by_id["ag2_ls_spawn"]["status"] == "ok" and by_id["ag2_hub_port"]["status"] == "pending" and by_id["ag2_auth_bootstrap"]["status"] == "pending":
         by_id["ag2_hub_port"].update(status="warn", detail="Hub-порт не подтверждён в логе текущей сессии")
+
+    if ag2_ssh_seen:
+        ver_note = f"v{ag2_ssh_ver}" if ag2_ssh_ver else ""
+        if ag2_ssh_err:
+            ssh_st, ssh_det = "error", ag2_ssh_err
+        elif ag2_ssh_patched and (ag2_ssh_tunnel or ag2_ssh_relay):
+            ssh_st = "ok"
+            ssh_det = f"автопатч и SSH VPN-туннель активны ({ver_note})".replace(" ()", "")
+        elif ag2_ssh_patched:
+            ssh_st = "ok"
+            ssh_det = f"удалённый language_server пропатчен ({ver_note})".replace(" ()", "")
+        elif ag2_ssh_connected or ag2_ssh_ver or ag2_ssh_signin:
+            ssh_st = "warn"
+            if ag2_ssh_relay:
+                ssh_det = f"релей -R поднят, но патч удалённого language_server не подтверждён ({ver_note}) — перепримените DePatch и переподключитесь".replace(" ()", "")
+            else:
+                ssh_det = f"подключение без автопатча DePatch ({ver_note}) — перепримените DePatch и перезапустите Antigravity 2.0".replace(" ()", "")
+        else:
+            ssh_st = "ok"
+            ssh_det = "попытка подключения к SSH-хосту"
+        stages.append({
+            "id": "ag2_ssh_remote",
+            "label": "Удалённая сессия SSH-хост (~/.antigravity-hub-server)",
+            "status": ssh_st,
+            "time": ag2_ssh_ts,
+            "detail": ssh_det,
+        })
 
     return stages, errors, ls_key_lines[-25:]
 
@@ -1589,8 +1858,10 @@ def _parse_ide_stages(
         elif "update#setstate updating" in low and not staged_update_state:
             staged_update_ts = ts
             staged_update_state = "идёт фоновая установка обновления IDE"
-        if "[error]" in low:
-            errors.append(f"[IDE main.log] {ln[:260]}")
+        if "[error]" in low and not _is_benign_ide_noise(ln):
+            tag_im = f"[IDE main.log] {ln[:260]}"
+            if tag_im not in errors:
+                errors.append(tag_im)
 
     if staged_update_state:
         stages.append({
@@ -1624,7 +1895,7 @@ def _parse_ide_stages(
                 "user location",
                 "not eligible",
                 "ineligible",
-                "3501",
+                "#3501",
                 "proxyconnect",
                 "no such host",
                 "err_name_not_resolved",
@@ -1652,8 +1923,8 @@ def _parse_ide_stages(
                 "not supported",
                 "not eligible",
                 "ineligible",
-                "3501",
-                "valid license",
+                "#3501",
+                "do not have a valid license",
                 "no such host",
                 "err_name_not_resolved",
                 "proxyconnect",
@@ -1813,14 +2084,20 @@ def _parse_ide_stages(
             sev_c, ts_c, src_c, body_c = parse_glog_line(ln)
             if sev_c and not _is_benign_ls_noise(src_c, body_c):
                 low_c = body_c.lower()
-                if "v1internal:streamgeneratecontent" in low_c:
+                is_cli_err = (
+                    sev_c in ("E", "F")
+                    or bool(_HTTP_ERROR_STATUS_RE.search(low_c))
+                    or any(k in low_c for k in _STRICT_NET_ERROR_MARKERS)
+                    or any(
+                        k in low_c
+                        for k in ("failed to generate content", "agent execution terminated", "user location", "permission_denied")
+                    )
+                )
+                if "v1internal:streamgeneratecontent" in low_c and not is_cli_err and "failed" not in low_c and "error" not in low_c:
                     hub_ok_ts = ts_c or hub_ok_ts
                     hub_ok_detail = "чат агента IDE активен (ответ модели работает)"
                     hub_err_detail = ""
-                elif sev_c in ("E", "F") or bool(_HTTP_GEO_STATUS_RE.search(low_c)) or any(
-                    k in low_c
-                    for k in ("failed to generate content", "agent execution terminated", "user location", "permission_denied")
-                ):
+                elif is_cli_err:
                     tag = f"[IDE cli.log] {body_c[:260]}"
                     if tag not in errors:
                         errors.append(tag)
@@ -1907,7 +2184,8 @@ def classify_problems(
     """Классифицирует найденные сбои и формирует точные причины + рекомендации."""
     problems = []
     cur_err_text = "\n".join(recent_errors or []).lower()
-    trace_text = "\n".join(session_trace or []).lower()
+    trace_err_lines = [ln for ln in (session_trace or []) if "[error" in str(ln).lower()]
+    trace_text = "\n".join(trace_err_lines).lower()
     ag2_auth_ok = any(s.get("id") == "ag2_auth_result" and s.get("status") == "ok" for s in (ag2_stages or []))
     joined_errors = cur_err_text if ag2_auth_ok else (cur_err_text + "\n" + trace_text)
 
@@ -1971,7 +2249,7 @@ def classify_problems(
             "hint": "Проверьте, что нужный компонент обработан в DePatch и перезапущен. Если ошибка остаётся на обработанном клиенте, проверьте DNS/VPN или аккаунт.",
         })
 
-    if "http_status=403" in joined_errors:
+    if _HTTP_403_RE.search(joined_errors):
         problems.append({
             "code": "API_HTTP_403_BLOCK",
             "severity": "error",
@@ -2071,12 +2349,25 @@ def classify_problems(
                 "hint": st.get("detail") or "Проверьте фрагмент логов в отчёте.",
             })
 
-    if any(st.get("id") == "ide_ssh_remote" and st.get("status") == "warn" for st in (ide_stages or [])):
+    if any(
+        st.get("id") == "ide_ssh_remote"
+        and st.get("status") == "warn"
+        and "прервано" not in (st.get("detail") or "").lower()
+        for st in (ide_stages or [])
+    ):
         problems.append({
             "code": "IDE_SSH_REMOTE_SESSION",
             "severity": "warn",
             "title": "В Antigravity IDE открыта непатченная удалённая сессия SSH Remote",
             "hint": "Примените патч Antigravity IDE в DePatch и переподключите SSH-окно (или перезапустите IDE) — DePatch автоматически пропатчит удалённый сервер при следующем SSH-подключении.",
+        })
+
+    if any(st.get("id") == "ag2_ssh_remote" and st.get("status") == "warn" for st in (ag2_stages or [])):
+        problems.append({
+            "code": "AG2_SSH_REMOTE_UNPATCHED",
+            "severity": "warn",
+            "title": "В Antigravity 2.0 открыта сессия SSH-хост без подтверждённого патча DePatch",
+            "hint": "Перепримените патч Antigravity 2.0 в DePatch, полностью перезапустите Antigravity 2.0 и переподключитесь к SSH-хосту.",
         })
 
     ssh_stage_obj = next((st for st in (ide_stages or []) if st.get("id") == "ide_ssh_remote"), None)
@@ -2146,15 +2437,20 @@ def analyze_antigravity_launch(roots=None, targets=None, check_network=True):
         ide_renderer = _read_tail_lines(sources["ide_renderer"], max_lines=400) if (ide_installed and sources.get("ide_renderer")) else []
         ide_exthost = _read_tail_lines(sources["ide_exthost"], max_lines=150) if (ide_installed and sources.get("ide_exthost")) else []
         ide_ssh = _read_tail_lines(sources["ide_ssh"], max_lines=300) if (ide_installed and sources.get("ide_ssh")) else []
+        if ide_installed and sources.get("ide_wsl"):
+            ide_ssh = ide_ssh + _read_tail_lines(sources["ide_wsl"], max_lines=150)
+        cli_relevant = ide_installed or any(
+            t.get("id") in ("agy", "vscode") and t.get("found") for t in (targets or [])
+        )
         ide_install = []
-        if ide_installed and sources.get("ide_install"):
+        if cli_relevant and sources.get("ide_install"):
             try:
                 if (time.time() - os.path.getmtime(sources["ide_install"])) <= 86400:
                     ide_install = _read_tail_lines(sources["ide_install"], max_lines=150)
             except OSError:
                 pass
         ide_cli = []
-        if ide_installed and sources.get("ide_cli"):
+        if cli_relevant and sources.get("ide_cli"):
             try:
                 if (time.time() - os.path.getmtime(sources["ide_cli"])) <= 86400:
                     ide_cli = _read_tail_lines(sources["ide_cli"], max_lines=200)
@@ -2213,9 +2509,14 @@ def analyze_antigravity_launch(roots=None, targets=None, check_network=True):
         ):
             ide_stages = [s for s in ide_stages if s.get("id") != "ide_updater"]
 
-        recent_errors = (ag2_errors + ide_errors)[-40:]
+        recent_errors = list(dict.fromkeys(ag2_errors + ide_errors))[-40:]
         recent_crashes = _count_recent_crashes(sources["crashes_dir"])
-        session_trace = read_session_trace(limit=40)
+        session_trace = [sanitize_text(ln) for ln in read_session_trace(limit=40)]
+        update_apply_logs = (
+            [sanitize_text(ln) for ln in _read_tail_lines(sources["update_log"], max_lines=25)]
+            if sources.get("update_log") and os.path.isfile(sources["update_log"])
+            else []
+        )
 
         device = dev_fut.result()
         network_res = net_fut.result() if net_fut is not None else None
@@ -2281,6 +2582,7 @@ def analyze_antigravity_launch(roots=None, targets=None, check_network=True):
         "running_processes": running_procs,
         "sources": {k: sanitize_text(v) for k, v in sources.items() if v},
         "guard_logs": [sanitize_text(ln) for ln in read_guard_logs(limit=35)],
+        "update_apply_logs": update_apply_logs,
     }
 
 
@@ -2462,6 +2764,12 @@ def build_diagnostic_report(analysis=None, trigger_reason="", extra_notes=None):
     for ln in (analysis.get("guard_logs") or [])[-20:]:
         lines.append(f"  {ln}")
 
+    if analysis.get("update_apply_logs"):
+        lines.append("")
+        lines.append("--- 10b. ЛОГ САМООБНОВЛЕНИЯ (~/.depatch/update_apply.log) ---")
+        for ln in (analysis.get("update_apply_logs") or [])[-15:]:
+            lines.append(f"  {ln}")
+
     if extra_notes:
         lines.append("")
         lines.append("--- ДОПОЛНИТЕЛЬНЫЙ КОНТЕКСТ ---")
@@ -2569,7 +2877,13 @@ def copy_to_clipboard(text, tk_root=None):
 
     for cmd in cmds:
         try:
-            p = subprocess.run(cmd, input=text.encode("utf-8"), capture_output=True, timeout=5)
+            p = subprocess.run(
+                cmd,
+                input=text.encode("utf-8"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
             if p.returncode == 0:
                 return True
         except Exception:
@@ -2685,7 +2999,53 @@ def classify_live_log_line(source_name, raw_line):
     if "ssh server closed unexpectedly" in low or "resolveauthority(ssh-remote) returned an error" in low:
         return {"kind": "error", "source": source_name, "title": "Обрыв соединения SSH Remote в IDE", "line": ln[:240]}
     if "[depatch] ssh api relay ready" in low:
+        if "[ssh " in low and not source_name.startswith("IDE"):
+            return {"kind": "stage", "source": source_name, "title": "Поднят локальный SSH VPN-релей (SSH-хост Antigravity 2.0)", "line": ln[:240]}
         return {"kind": "stage", "source": source_name, "title": "Поднят локальный SSH VPN-релей для удалённого агента IDE", "line": ln[:240]}
+    if "[depatch] ssh api tunnel active" in low:
+        if not source_name.startswith("IDE"):
+            return {"kind": "stage", "source": source_name, "title": "SSH VPN-туннель активирован (SSH-хост Antigravity 2.0)", "line": ln[:240]}
+        return {"kind": "stage", "source": source_name, "title": "SSH VPN-туннель активирован для удалённого агента IDE", "line": ln[:240]}
+    if "[depatch] remote language_server patched" in low:
+        return {"kind": "stage", "source": source_name, "title": "SSH-сервер Antigravity 2.0 пропатчен DePatch", "line": ln[:240]}
+    if "[depatch] remote language_server already patched" in low:
+        return {"kind": "stage", "source": source_name, "title": "SSH-сервер Antigravity 2.0: патч DePatch активен", "line": ln[:240]}
+    if "[depatch] remote patch skipped:" in low:
+        return {"kind": "update", "source": source_name, "title": "Патч SSH-сервера пропущен", "line": ln[:240]}
+    if "[depatch] restarting remote language_server" in low or "[depatch] restarting remote server..." in low:
+        return {"kind": "update", "source": source_name, "title": "Перезапуск SSH-сервера для применения патча / VPN-туннеля", "line": ln[:240]}
+    if "[depatch] python3 not found on remote host" in low:
+        return {"kind": "error", "source": source_name, "title": "На SSH-хосте нет python3 — удалённый сервер не пропатчен", "line": ln[:240]}
+    if "[depatch] remote language_server gate signature not matched" in low:
+        return {"kind": "error", "source": source_name, "title": "Сигнатура language_server на SSH-хосте не найдена", "line": ln[:240]}
+    if "[depatch] [remote-ls]" in low:
+        if (
+            "location_not_eligible" in low
+            or "unsupported_location" in low
+            or "not eligible for" in low
+            or "permission_denied" in low
+        ):
+            return {"kind": "error", "source": source_name, "title": "Отказ Google API на SSH-хосте (IP/регион)", "line": ln[:240]}
+        if "auth succeeded" in low:
+            return {"kind": "stage", "source": source_name, "title": "Вход на SSH-хосте подтверждён (Auth succeeded)", "line": ln[:240]}
+        return {"kind": "stage", "source": source_name, "title": "Событие SSH-сервера Antigravity 2.0", "line": ln[:240]}
+    if "[ssh " in low or "[ssh]" in low:
+        if "remote error " in low:
+            return {"kind": "error", "source": source_name, "title": "Ошибка SSH-хоста Antigravity 2.0", "line": ln[:240]}
+        if "remote server ready (" in low:
+            return {"kind": "stage", "source": source_name, "title": "SSH-сервер Antigravity 2.0 готов", "line": ln[:240]}
+        if "restarting the antigravity server on " in low:
+            return {"kind": "update", "source": source_name, "title": "Перезапуск сервера на SSH-хосте", "line": ln[:240]}
+        if "installed the antigravity server on " in low:
+            return {"kind": "stage", "source": source_name, "title": "Сервер Antigravity установлен на SSH-хосте", "line": ln[:240]}
+        if "[ssh] connected to " in low:
+            return {"kind": "stage", "source": source_name, "title": "Подключено к SSH-хосту Antigravity 2.0", "line": ln[:240]}
+        if "[ssh] opened a window on " in low:
+            return {"kind": "stage", "source": source_name, "title": "Открыто окно SSH-хоста Antigravity 2.0", "line": ln[:240]}
+        if "passed the sign-in callback" in low:
+            return {"kind": "stage", "source": source_name, "title": "Авторизация в SSH-хосте (OAuth callback передан)", "line": ln[:240]}
+        if "connecting to " in low and "running server" not in low and "antigravity server" not in low:
+            return {"kind": "update", "source": source_name, "title": "Подключение к SSH-хосту (Antigravity 2.0)", "line": ln[:240]}
     if "[depatch] remote server patched" in low:
         return {"kind": "stage", "source": source_name, "title": "Удалённый сервер SSH автоматически пропатчен DePatch", "line": ln[:240]}
     if "[depatch] remote server already patched" in low:
@@ -2700,7 +3060,7 @@ def classify_live_log_line(source_name, raw_line):
         return {"kind": "stage", "source": source_name, "title": "Запуск сервера панели агента (agy --hub)", "line": ln[:240]}
 
     # Для сырых потоков расширений и SSH-сессии пропускаем только релевантные события Antigravity/DePatch
-    is_ide_ext_stream = source_name in ("IDE/ext", "IDE/agent", "IDE/SSH", "IDE/install")
+    is_ide_ext_stream = source_name in ("IDE/ext", "IDE/agent", "IDE/SSH", "IDE/WSL", "IDE/install", "VSCode/ext")
     if is_ide_ext_stream:
         if "[hub stderr]" in low:
             idx_hub = low.find("[hub stderr]")
@@ -2829,15 +3189,35 @@ def classify_live_log_line(source_name, raw_line):
         if _is_dns_error_line(low):
             return {"kind": "error", "source": source_name, "title": "Ошибка DNS (no such host)", "line": ln[:240]}
     is_http_err = bool(_HTTP_ERROR_STATUS_RE.search(low))
-    is_net_err = any(k in low for k in _NET_ERROR_MARKERS) and "onecollector" not in low
-    is_crash = _has_nonzero_exit_code(low) or any(k in low for k in ("panic:", "fatal"))
-    is_electron_err = "[error]" in low and "onecollector" not in low and not ln.endswith("[error]")
+    is_net_err = (any(k in low for k in _NET_ERROR_MARKERS) or _has_net_eof_error(low, sev=sev)) and "onecollector" not in low
+    is_crash = _has_nonzero_exit_code(low) or "panic:" in low or bool(_FATAL_WORD_RE.search(low))
+    is_electron_err = "[error]" in low and "onecollector" not in low and "[autoupdater]" not in low and not ln.endswith("[error]")
     is_glog_err = sev in ("E", "F") or (sev == "W" and any(k in low for k in ("fail", "error", "denied", "ineligible", "unauth", "timeout", "refused")))
 
     if is_http_err or is_net_err or is_crash or is_electron_err or is_glog_err:
         return {"kind": "error", "source": source_name, "title": "Ошибка Antigravity", "line": ln[:240]}
 
     return None
+
+
+def _is_high_confidence_auto_report_error(ev):
+    """Фильтрует единичные шумные warnings от авто-генерации диагностического отчёта."""
+    if not ev or ev.get("kind") != "error":
+        return False
+    title = ev.get("title") or ""
+    if title != "Ошибка Antigravity":
+        return True
+    low_line = (ev.get("line") or "").lower()
+    return (
+        bool(_HTTP_ERROR_STATUS_RE.search(low_line))
+        or any(k in low_line for k in _STRICT_NET_ERROR_MARKERS)
+        or any(k in low_line for k in _ELIGIBILITY_ERROR_MARKERS)
+        or any(k in low_line for k in _AUTH_ERROR_MARKERS)
+        or _has_nonzero_exit_code(low_line)
+        or "panic:" in low_line
+        or bool(_FATAL_WORD_RE.search(low_line))
+        or "[error]" in low_line
+    )
 
 
 def watch_antigravity_session(
@@ -2851,11 +3231,13 @@ def watch_antigravity_session(
     use_lock=True,
     quiet_lifecycle=False,
     auto_report_errors=True,
+    auto_copy_clipboard=True,
+    read_only=False,
 ):
     """В реальном времени отслеживает этапы запуска, входа и чата Antigravity по логам.
     Использует межпроцессную блокировку (исключает дубли при нескольких окнах DePatch),
     сохраняет хронологию в session_trace.log (переживает перезапуски Antigravity)
-    и при обнаружении проблемы автоматически сохраняет отчёт и копирует его в буфер."""
+    и при обнаружении проблемы автоматически сохраняет отчёт и (опционально) копирует его в буфер."""
     lock_file = _acquire_monitor_lock() if use_lock else None
     if use_lock and lock_file is None:
         return {"events": [], "auto_reported": False, "already_running": True}
@@ -2864,31 +3246,40 @@ def watch_antigravity_session(
     watch_pairs = (
         ("ag2_main", "AG2"),
         ("ag2_ls", "LS"),
+        ("ag2_remote_ls", "LS/remote"),
         ("ide_auth", "IDE/auth"),
         ("ide_cloudcode", "IDE/cloudcode"),
         ("ide_main", "IDE/main"),
+        ("ide_network", "IDE/net"),
         ("ide_exthost", "IDE/ext"),
         ("ide_renderer", "IDE/agent"),
         ("ide_ssh", "IDE/SSH"),
+        ("ide_wsl", "IDE/WSL"),
         ("ide_install", "IDE/install"),
         ("ide_cli", "IDE/cli"),
+        ("vscode_exthost", "VSCode/ext"),
     )
     watch_map = {}
+    known_offsets = {}
     for key, label in watch_pairs:
         p = sources.get(key)
         if p and os.path.isfile(p):
             try:
                 st = os.stat(p)
+                dev_ino = (st.st_dev, st.st_ino)
                 watch_map[label] = {
                     "path": p,
                     "offset": st.st_size,
-                    "dev_ino": (st.st_dev, st.st_ino),
+                    "dev_ino": dev_ino,
                     "stalled_partial": False,
                 }
+                known_offsets[(label, p)] = (st.st_size, dev_ino)
             except OSError:
                 pass
 
     started = time.time()
+    last_discover_ts = time.monotonic()
+    discover_interval = 5.0 if float(poll_interval) >= 0.25 else max(0.02, float(poll_interval))
     auto_reported_in_run = False
     events = []
     max_chunk_bytes = 512 * 1024
@@ -2903,7 +3294,7 @@ def watch_antigravity_session(
                 break
     seen_recent = {}
 
-    if not quiet_lifecycle:
+    if not quiet_lifecycle and not read_only:
         append_guard_log(f"[Монитор входа] Запущено отслеживание логов Antigravity ({len(watch_map)} источников).")
         append_session_trace("=== Старт живого мониторинга входа Antigravity ===")
 
@@ -2914,25 +3305,39 @@ def watch_antigravity_session(
             if duration_sec is not None and (time.time() - started) >= duration_sec:
                 break
 
-            # Подхватываем новую папку сессии IDE или впервые созданные логи
-            fresh = discover_antigravity_log_sources(roots=roots)
-            for key, label in watch_pairs:
-                p = fresh.get(key)
-                if p and os.path.isfile(p):
-                    if label not in watch_map or watch_map[label]["path"] != p:
-                        try:
-                            st_new = os.stat(p)
-                            dev_ino_new = (st_new.st_dev, st_new.st_ino)
-                            init_offset = st_new.st_size if st_new.st_mtime < (started - 5.0) else 0
-                        except OSError:
-                            dev_ino_new = (0, 0)
-                            init_offset = 0
-                        watch_map[label] = {
-                            "path": p,
-                            "offset": init_offset,
-                            "dev_ino": dev_ino_new,
-                            "stalled_partial": False,
-                        }
+            # Подхватываем новую папку сессии IDE или впервые созданные логи (с троттлингом в проде до 5с)
+            mono_now = time.monotonic()
+            if (mono_now - last_discover_ts) >= discover_interval:
+                last_discover_ts = mono_now
+                fresh = discover_antigravity_log_sources(roots=roots)
+                for key, label in watch_pairs:
+                    p = fresh.get(key)
+                    if p and os.path.isfile(p):
+                        if label not in watch_map or watch_map[label]["path"] != p:
+                            if label in watch_map:
+                                prev = watch_map[label]
+                                known_offsets[(label, prev["path"])] = (prev["offset"], prev.get("dev_ino", (0, 0)))
+                            try:
+                                st_new = os.stat(p)
+                                dev_ino_new = (st_new.st_dev, st_new.st_ino)
+                                remembered = known_offsets.get((label, p))
+                                if remembered is not None and remembered[1] == dev_ino_new and remembered[0] <= st_new.st_size:
+                                    init_offset = remembered[0]
+                                else:
+                                    init_offset = st_new.st_size if st_new.st_mtime < (started - 5.0) else 0
+                            except OSError:
+                                dev_ino_new = (0, 0)
+                                init_offset = 0
+                            watch_map[label] = {
+                                "path": p,
+                                "offset": init_offset,
+                                "dev_ino": dev_ino_new,
+                                "stalled_partial": False,
+                            }
+                            known_offsets[(label, p)] = (init_offset, dev_ino_new)
+                if len(known_offsets) > 128:
+                    active_keys = {(lb, m["path"]) for lb, m in watch_map.items()}
+                    known_offsets = {k: v for k, v in known_offsets.items() if k in active_keys}
 
             for label, meta in list(watch_map.items()):
                 path = meta["path"]
@@ -2995,6 +3400,7 @@ def watch_antigravity_session(
                     else:
                         meta["stalled_partial"] = False
                         meta["offset"] = read_offset + len(chunk)
+                    known_offsets[(label, path)] = (meta["offset"], meta.get("dev_ino", (0, 0)))
                 except FileNotFoundError:
                     meta["offset"] = 0
                     meta["dev_ino"] = (0, 0)
@@ -3042,8 +3448,9 @@ def watch_antigravity_session(
                                     "line": ev["line"],
                                 }
                                 events.append(upd_ev)
-                                append_guard_log(f"[Обновление · {label}] {upd_ev['title']}")
-                                append_session_trace(f"[UPDATE · {label}] {upd_ev['title']}")
+                                if not read_only:
+                                    append_guard_log(f"[Обновление · {label}] {upd_ev['title']}")
+                                    append_session_trace(f"[UPDATE · {label}] {upd_ev['title']}")
                                 if on_event:
                                     try:
                                         on_event(upd_ev)
@@ -3083,8 +3490,9 @@ def watch_antigravity_session(
                         log_line = f"[Обновление · {label}] {ev['title']}"
                     else:
                         log_line = f"[Монитор · {label}] {ev['title']}"
-                    append_guard_log(log_line)
-                    append_session_trace(f"[{ev['kind'].upper()} · {label}] {ev['title']} | {ev['line'][:180]}")
+                    if not read_only:
+                        append_guard_log(log_line)
+                        append_session_trace(f"[{ev['kind'].upper()} · {label}] {ev['title']} | {ev['line'][:180]}")
 
                     if on_event:
                         try:
@@ -3092,11 +3500,15 @@ def watch_antigravity_session(
                         except Exception:
                             pass
 
-                    if auto_report_errors and ev["kind"] == "error" and not auto_reported_in_run:
+                    if (
+                        auto_report_errors
+                        and _is_high_confidence_auto_report_error(ev)
+                        and not auto_reported_in_run
+                    ):
                         auto_reported_in_run = True
                         rep = export_diagnostic_report(
                             trigger_reason=f"Авто-перехват проблемы при запуске/входе ({label}): {ev['line'][:140]}",
-                            copy_clipboard=True,
+                            copy_clipboard=auto_copy_clipboard,
                             tk_root=tk_root,
                         )
                         if on_error_report:
@@ -3113,7 +3525,7 @@ def watch_antigravity_session(
     finally:
         _release_monitor_lock(lock_file)
 
-    if not quiet_lifecycle:
+    if not quiet_lifecycle and not read_only:
         append_guard_log(f"[Монитор входа] Остановлен (событий: {len(events)}).")
         append_session_trace(f"=== Мониторинг остановлен (событий: {len(events)}) ===")
     return {"events": events, "auto_reported": auto_reported_in_run, "already_running": False}

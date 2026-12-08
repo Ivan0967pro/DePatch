@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_submodules
 
-hiddenimports = ['tkinter', 'packaging', 'packaging.version', 'packaging.specifiers', 'packaging.requirements', 'patcher.gui.app', 'patcher.core.engine', 'patcher.core.config', 'patcher.core.network', 'patcher.core.guard', 'patcher.core.diagnostics', 'patcher.core.uninstall', 'patcher.core.cleanup', 'patcher.utils.binary']
+hiddenimports = ['tkinter', 'packaging', 'packaging.version', 'packaging.specifiers', 'packaging.requirements', 'patcher.gui.app', 'patcher.core.engine', 'patcher.core.guard', 'patcher.core.diagnostics', 'patcher.core.uninstall', 'patcher.core.cleanup', 'patcher.utils.binary']
 hiddenimports += collect_submodules('patcher')
 hiddenimports += collect_submodules('packaging')
 
@@ -41,6 +41,5 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     version='version.txt',
-    uac_admin=True,
     icon=['icon.ico'],
 )

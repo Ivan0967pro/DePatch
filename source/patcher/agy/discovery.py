@@ -64,6 +64,7 @@ def _posix_candidate_dirs():
     from patcher.utils.file import get_posix_invoking_user_home
     user_home = get_posix_invoking_user_home()
     out = [
+        "/opt/homebrew/bin",
         "/usr/local/bin",
         "/usr/bin",
         "/opt/antigravity/bin",

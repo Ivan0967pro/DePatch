@@ -1,6 +1,7 @@
 param(
     [ValidateSet("auto", "x64", "arm64")]
-    [string]$Arch = "auto"
+    [string]$Arch = "auto",
+    [switch]$OneDir
 )
 
 $ErrorActionPreference = "Stop"
@@ -55,17 +56,21 @@ if ($LASTEXITCODE -ne 0) {
     throw "pip install requirements-build.txt failed with exit code $LASTEXITCODE."
 }
 
-$OutFile = Join-Path $SrcDir "dist\$OutputName.exe"
-if (Test-Path -LiteralPath $OutFile) {
+$ModeFlag = if ($OneDir) { "--onedir" } else { "--onefile" }
+$OutDir = Join-Path $SrcDir "dist\$OutputName"
+$OutFile = if ($OneDir) { Join-Path $OutDir "$OutputName.exe" } else { Join-Path $SrcDir "dist\$OutputName.exe" }
+if ($OneDir -and (Test-Path -LiteralPath $OutDir)) {
+    Remove-Item -LiteralPath $OutDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+if (-not $OneDir -and (Test-Path -LiteralPath $OutFile)) {
     Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
 }
 
 Push-Location -LiteralPath $SrcDir
 try {
     & $VenvPy -m PyInstaller `
-        --onefile `
+        $ModeFlag `
         --windowed `
-        --uac-admin `
         --icon=icon.ico `
         --add-data "icon.ico;." `
         --name=$OutputName `

@@ -123,14 +123,19 @@ class MultiGate:
         scan_ranges = ranges if ranges is not None else (layout.get("code_ranges") or [(0, len(data))])
 
         err = None
+        ambig_err = None
+        arch_ranges = layout.get("arch_code_ranges") or {}
         for g in self.gates:
             if arches and g.arch and g.arch not in arches:
                 continue
+            g_ranges = ranges if ranges is not None else (arch_ranges.get(g.arch) or scan_ranges)
             try:
-                return g.resolve(data, ranges=scan_ranges)
+                return g.resolve(data, ranges=g_ranges)
             except LookupError as e:
+                if "не уникальна" in str(e):
+                    ambig_err = e
                 err = e
-        raise err or LookupError("no gate signature matched")
+        raise ambig_err or err or LookupError("no gate signature matched")
 
 
 # language_server.exe / language_server (Go binary) auth validator gate:
@@ -511,7 +516,8 @@ def do_patch_manager(path):
             return
 
         try:
-            if primary_kind == "unpatched" or not os.path.exists(path + BAK_EXT):
+            all_unpatched = all(k == "unpatched" for k, _, _ in matches)
+            if all_unpatched:
                 _make_backup(path)
         except (PermissionError, OSError) as e:
             err(f"Ошибка создания бэкапа: {e}")
@@ -581,9 +587,19 @@ def do_patch_manager(path):
         handle_patch_failure()
         return
 
+    try:
+        from patcher.manager.remote_patcher import patch_ag2_ssh_remote
+        ssh_res = patch_ag2_ssh_remote(path)
+        if ssh_res.get("changed"):
+            step("Патч SSH-хоста Antigravity 2.0", True, ssh_res.get("detail") or "SSH Host")
+    except Exception as e:
+        warn(f"SSH-хост Antigravity 2.0 не обновлён: {e}")
+
+    sig_bin_ok = resign_macos_binary(path)
+    sig_app_ok = resign_macos_bundle(path)
+    if sys.platform == "darwin" and (not sig_bin_ok or not sig_app_ok):
+        warn("Переподпись codesign на macOS завершилась с ошибкой — проверьте права sudo.")
     hash_after = file_hash(path)
-    resign_macos_bundle(path)
-    resign_macos_binary(path)
     print()
     step("Патч бинаря Antigravity 2.0", True, matched_desc)
     print()
@@ -638,9 +654,18 @@ def do_restore_manager(path):
         err(f"Ошибка восстановления: {e}")
         return
 
+    try:
+        from patcher.manager.remote_patcher import restore_ag2_ssh_remote
+        if restore_ag2_ssh_remote(path):
+            info("SSH-хост Antigravity 2.0 восстановлен из бэкапа.")
+    except Exception as e:
+        warn(f"Не удалось откатить SSH-хост: {e}")
+
+    sig_bin_ok = resign_macos_binary(path)
+    sig_app_ok = resign_macos_bundle(path)
+    if sys.platform == "darwin" and (not sig_bin_ok or not sig_app_ok):
+        warn("Переподпись codesign на macOS завершилась с ошибкой.")
     hash_after = file_hash(path)
-    resign_macos_bundle(path)
-    resign_macos_binary(path)
     print()
     panel_rows = [("Цель", os.path.basename(path))]
     if hash_before and hash_after and hash_before != hash_after:

@@ -498,7 +498,7 @@ def _parse_elf_layout(data):
             if shstr_off and sh_name < shstr_sz and shstr_off + sh_name < n:
                 ns = shstr_off + sh_name
                 str_limit = min(n, ns + 64, shstr_off + shstr_sz)
-                ne = data.find(b"\x00", ns, str_limit)
+                ne = _fast_find(data, b"\x00", ns, str_limit)
                 if ne != -1:
                     sec_name = bytes(data[ns:ne]).lower()
 

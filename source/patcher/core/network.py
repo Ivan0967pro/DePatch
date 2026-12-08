@@ -1,5 +1,6 @@
 """Безопасный ремонт и откат DNS / файла hosts для Google Antigravity."""
 
+import ipaddress
 import json
 import os
 import shutil
@@ -151,11 +152,28 @@ def snapshot_windows_active_dns():
         return []
 
 
+def _validated_ip_servers(servers, ipv4_only=False):
+    out = []
+    for raw in servers or ():
+        s = str(raw).strip()
+        if not s:
+            return None
+        try:
+            addr = ipaddress.IPv4Address(s) if ipv4_only else ipaddress.ip_address(s)
+        except ValueError:
+            return None
+        out.append(str(addr))
+    return out or None
+
+
 def apply_windows_dns(adapters, dns_servers=("1.1.1.1", "8.8.8.8")):
     """Устанавливает указанные IPv4 DNS-серверы на выбранные интерфейсы Windows."""
     if os.name != "nt" or not adapters:
         return False
-    servers_ps = ",".join(f"'{s}'" for s in dns_servers)
+    valid_servers = _validated_ip_servers(dns_servers, ipv4_only=True)
+    if not valid_servers:
+        return False
+    servers_ps = ",".join(f"'{s}'" for s in valid_servers)
     cmds = []
     for ad in adapters:
         idx = int(ad["index"])
@@ -185,7 +203,10 @@ def restore_windows_dns(adapters):
         if ad.get("is_dhcp") or not ad.get("static_servers"):
             cmds.append(f"Set-DnsClientServerAddress -InterfaceIndex {idx} -ResetServerAddresses -ErrorAction SilentlyContinue")
         else:
-            servers_ps = ",".join(f"'{s}'" for s in ad["static_servers"])
+            valid_servers = _validated_ip_servers(ad["static_servers"], ipv4_only=False)
+            if not valid_servers:
+                return False
+            servers_ps = ",".join(f"'{s}'" for s in valid_servers)
             cmds.append(f"Set-DnsClientServerAddress -InterfaceIndex {idx} -ServerAddresses @({servers_ps}) -ErrorAction SilentlyContinue")
     ps = "\n".join(cmds)
     try:
@@ -438,7 +459,14 @@ def restore_network_dns(state_dir, restore_dns_fn=None, flush_fn=None, hosts_pat
                     return {"ok": False, "message": "Для возврата DNS адаптера нужны права администратора."}
                 if restore_dns(data.get("adapters") or []):
                     restored.append("DNS адаптера")
-            os.remove(bp)
+                    os.remove(bp)
+                else:
+                    return {
+                        "ok": False,
+                        "message": "Не удалось восстановить DNS адаптера (резервная копия сохранена).",
+                    }
+            else:
+                os.remove(bp)
         except Exception as e:
             return {"ok": False, "message": f"Не удалось восстановить DNS: {e}"}
 

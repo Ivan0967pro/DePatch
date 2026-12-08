@@ -42,14 +42,14 @@ def _windows_downloads_dir():
 
 
 _WIN_DEPATCH_BIN_RE = re.compile(
-    r"(?i)^(?:depatch\.exe|depatch_windows_(?:x64|arm64)(?:\s*\(\d+\))?\.exe)"
+    r"(?i)^(?:depatch\.exe|depatch(?:_v\d+(?:\.\d+)*)?_windows_(?:x64|arm64)(?:\s*\(\d+\))?\.exe)"
     r"(?:\.(?:update_new|update_old|update_tmp|sync_new|sync_old)[^\s\\/]*)?$"
 )
 _MACOS_DEPATCH_BIN_RE = re.compile(
-    r"^DePatch_macOS(?:\s*\(\d+\))?(?:\.(?:update_new|update_old|update_tmp|sync_new|sync_old)[^\s\\/]*)?$"
+    r"^DePatch(?:_v\d+(?:\.\d+)*)?_macOS(?:\s*\(\d+\))?(?:\.(?:update_new|update_old|update_tmp|sync_new|sync_old)[^\s\\/]*)?$"
 )
 _LINUX_DEPATCH_BIN_RE = re.compile(
-    r"^DePatch_Linux_(?:x64|arm64)(?:\s*\(\d+\))?(?:\.(?:update_new|update_old|update_tmp|sync_new|sync_old)[^\s\\/]*)?$"
+    r"^DePatch(?:_v\d+(?:\.\d+)*)?_Linux_(?:x64|arm64)(?:\s*\(\d+\))?(?:\.(?:update_new|update_old|update_tmp|sync_new|sync_old)[^\s\\/]*)?$"
 )
 
 
@@ -100,7 +100,7 @@ def collect_uninstall_paths(current_exe=None):
         ):
             if folder and os.path.isdir(folder):
                 esc_folder = glob.escape(folder)
-                for pat in ("DePatch_Windows_*", "DePatch.exe*"):
+                for pat in ("DePatch_Windows_*", "DePatch_v*_Windows_*", "DePatch.exe*"):
                     for p in glob.glob(os.path.join(esc_folder, pat)):
                         if _is_regular_or_link(p) and _WIN_DEPATCH_BIN_RE.match(os.path.basename(p)):
                             binaries.append(os.path.abspath(p))
@@ -115,9 +115,10 @@ def collect_uninstall_paths(current_exe=None):
         dl_dir = os.path.join(home, "Downloads")
         if os.path.isdir(dl_dir):
             esc_dl = glob.escape(dl_dir)
-            for p in glob.glob(os.path.join(esc_dl, "DePatch_macOS*")):
-                if _is_regular_or_link(p) and _MACOS_DEPATCH_BIN_RE.match(os.path.basename(p)):
-                    binaries.append(os.path.abspath(p))
+            for pat in ("DePatch_macOS*", "DePatch_v*_macOS*"):
+                for p in glob.glob(os.path.join(esc_dl, pat)):
+                    if _is_regular_or_link(p) and _MACOS_DEPATCH_BIN_RE.match(os.path.basename(p)):
+                        binaries.append(os.path.abspath(p))
     else:
         shortcuts.extend([
             os.path.join(home, ".local", "share", "applications", "depatch.desktop"),
@@ -127,9 +128,10 @@ def collect_uninstall_paths(current_exe=None):
         dl_dir = os.path.join(home, "Downloads")
         if os.path.isdir(dl_dir):
             esc_dl = glob.escape(dl_dir)
-            for p in glob.glob(os.path.join(esc_dl, "DePatch_Linux_*")):
-                if _is_regular_or_link(p) and _LINUX_DEPATCH_BIN_RE.match(os.path.basename(p)):
-                    binaries.append(os.path.abspath(p))
+            for pat in ("DePatch_Linux_*", "DePatch_v*_Linux_*"):
+                for p in glob.glob(os.path.join(esc_dl, pat)):
+                    if _is_regular_or_link(p) and _LINUX_DEPATCH_BIN_RE.match(os.path.basename(p)):
+                        binaries.append(os.path.abspath(p))
 
     if cur and (frozen or bool(current_exe)) and os.path.isfile(cur):
         binaries.append(cur)
@@ -157,29 +159,32 @@ def collect_uninstall_paths(current_exe=None):
 
 def _spawn_windows_self_delete(plan):
     """Запускает скрытый PowerShell-скрипт для удаления занятого .exe, копий, ярлыков и ~/.depatch после выхода."""
-    pids = [str(os.getpid())]
+    main_pid = os.getpid()
+    pids = [str(main_pid)]
     ppid = os.getppid()
-    if ppid and ppid > 4 and ppid != os.getpid():
+    if ppid and ppid > 4 and ppid != main_pid:
         pids.append(str(ppid))
 
     ps = (
         "$ErrorActionPreference = 'SilentlyContinue'\n"
+        "$mainPid = [int]$env:DEPATCH_UNINST_MAIN_PID\n"
         "$pids = @($env:DEPATCH_UNINST_PIDS -split ',' | Where-Object { $_ -match '^\\d+$' } | ForEach-Object { [int]$_ })\n"
         "$files = @($env:DEPATCH_UNINST_FILES -split '\\|' | Where-Object { $_.Trim() })\n"
         "$dirs = @($env:DEPATCH_UNINST_DIRS -split '\\|' | Where-Object { $_.Trim() })\n"
         "$binSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)\n"
         "foreach ($f in $files) { if ($f) { [void]$binSet.Add($f) } }\n"
-        "$exactNames = @('DePatch', 'DePatch_Windows_x64', 'DePatch_Windows_arm64')\n"
+        "$nameRe = '^DePatch(?:_v\\d+(?:\\.\\d+)*)?(?:_Windows_(?:x64|arm64))?$'\n"
         "$deadline = (Get-Date).AddSeconds(15)\n"
         "while ((Get-Date) -lt $deadline) {\n"
         "  $alive = $false\n"
         "  foreach ($p in $pids) {\n"
-        "    if (Get-Process -Id $p -ErrorAction SilentlyContinue) { $alive = $true }\n"
+        "    $proc = Get-Process -Id $p -ErrorAction SilentlyContinue\n"
+        "    if ($proc -and ($p -eq $mainPid -or $proc.ProcessName -like 'DePatch*' -or ($proc.Path -and $binSet.Contains($proc.Path)))) { $alive = $true }\n"
         "  }\n"
         "  if (-not $alive) { break }\n"
         "  Start-Sleep -Milliseconds 200\n"
         "}\n"
-        "Get-Process | Where-Object { ($_.Path -and $binSet.Contains($_.Path)) -or ($exactNames -contains $_.ProcessName) } | Stop-Process -Force -ErrorAction SilentlyContinue\n"
+        "Get-Process | Where-Object { ($_.Path -and $binSet.Contains($_.Path)) -or ($_.ProcessName -match $nameRe) } | Stop-Process -Force -ErrorAction SilentlyContinue\n"
         "Start-Sleep -Milliseconds 250\n"
         "$deskLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'DePatch.lnk'\n"
         "$startLnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'DePatch.lnk'\n"
@@ -212,6 +217,7 @@ def _spawn_windows_self_delete(plan):
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(ps)
     env = clean_pyinstaller_env()
+    env["DEPATCH_UNINST_MAIN_PID"] = str(main_pid)
     env["DEPATCH_UNINST_PIDS"] = ",".join(pids)
     env["DEPATCH_UNINST_FILES"] = "|".join(plan["binaries"] + plan["shortcuts"])
     env["DEPATCH_UNINST_DIRS"] = "|".join(plan["dirs"])
@@ -258,6 +264,16 @@ def perform_full_uninstall(restore_targets=False, restore_dns=False):
     if restore_dns and has_dns_fix_backup():
         r_dns = restore_network_dns()
         steps.append(f"Откат DNS/hosts: {r_dns.get('message', '')}")
+        if not r_dns.get("ok"):
+            return {
+                "ok": False,
+                "exit_required": False,
+                "steps": steps,
+                "message": (
+                    "Удаление остановлено: не удалось восстановить DNS/hosts "
+                    f"({r_dns.get('message', 'ошибка')}). Папка ~/.depatch с резервной копией сохранена."
+                ),
+            }
 
     plan = collect_uninstall_paths()
 

@@ -59,6 +59,7 @@ COMMON_ARGS=(
     --icon=icon.ico
     --add-data "icon.ico:."
     --name="$OUTPUT_NAME"
+    --noupx
     --hidden-import=tkinter
     --hidden-import=packaging
     --hidden-import=packaging.version

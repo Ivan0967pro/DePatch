@@ -8,7 +8,6 @@ import ctypes
 import locale
 import plistlib
 import signal
-import tempfile
 import threading
 import subprocess
 from xml.sax.saxutils import escape as _xml_escape, unescape as _xml_unescape
@@ -17,6 +16,7 @@ import patcher.core.engine as _engine_mod
 from patcher.constants import VERSION
 from patcher.core.config import (
     atomic_write_small_text as _atomic_write_small_text,
+    interprocess_config_lock as _interprocess_config_lock,
     load_config_from_dir as _load_config_from_dir,
     save_config_to_dir as _save_config_to_dir,
 )
@@ -34,7 +34,6 @@ from patcher.core.engine import (
 from patcher.utils.admin import (
     acquire_single_instance_lock,
     clean_pyinstaller_env,
-    is_admin,
     release_single_instance_lock,
     _posix_protected_pids,
 )
@@ -158,17 +157,24 @@ class _WIN32_FILETIME(ctypes.Structure):
     _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
 
 
+_WIN32_K32_DLL = None
+_GUARD_LOG_LOCK = threading.Lock()
+
+
 def _win32_k32():
-    k32 = ctypes.windll.kernel32
-    k32.OpenProcess.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.c_uint]
-    k32.OpenProcess.restype = ctypes.c_void_p
-    k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
-    k32.WaitForSingleObject.restype = ctypes.c_uint
-    k32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
-    k32.TerminateProcess.restype = ctypes.c_int
-    k32.CloseHandle.argtypes = [ctypes.c_void_p]
-    k32.CloseHandle.restype = ctypes.c_int
-    return k32
+    global _WIN32_K32_DLL
+    if _WIN32_K32_DLL is None:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.c_uint]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        k32.WaitForSingleObject.restype = ctypes.c_uint
+        k32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        k32.TerminateProcess.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+        _WIN32_K32_DLL = k32
+    return _WIN32_K32_DLL
 
 
 def _windows_pid_alive(pid):
@@ -256,6 +262,8 @@ def _windows_guard_mutex_exists():
         h = k32.OpenMutexW(SYNCHRONIZE, 0, "Local\\DePatch_Guard")
         if h:
             k32.CloseHandle(h)
+            return True
+        if ctypes.get_last_error() == 5:  # ERROR_ACCESS_DENIED -> mutex exists (e.g. elevated guard)
             return True
     except Exception:
         pass
@@ -464,44 +472,58 @@ def _stop_running_guard():
     return stopped
 
 
+def _sanitize_guard_message(message):
+    text = str(message)
+    try:
+        from patcher.core.diagnostics import sanitize_text
+        return sanitize_text(text)
+    except Exception:
+        return text
+
+
 def append_guard_log(message):
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
-    line = f"[{ts}] {message}\n"
+    safe_msg = _sanitize_guard_message(message)
+    line = f"[{ts}] {safe_msg}\n"
     p = _log_path()
-    try:
-        if os.path.isfile(p) and os.path.getsize(p) > 256 * 1024:
-            size = os.path.getsize(p)
-            with open(p, "rb") as f:
-                if size > 65536:
-                    f.seek(size - 65536)
-                    raw = f.read()
-                    nl = raw.find(b"\n")
-                    if nl != -1:
-                        raw = raw[nl + 1:]
-                else:
-                    raw = f.read()
-            tail = raw.decode("utf-8", errors="replace").splitlines()[-200:]
-            rotated = "".join(f"{ln}\n" for ln in tail) + line
-            if _atomic_write_small_text(p, rotated):
-                return line.strip()
-        with open(p, "a", encoding="utf-8", newline="\n") as f:
-            f.write(line)
-        fix_posix_permissions(p)
-    except Exception:
-        pass
+    with _GUARD_LOG_LOCK:
+        try:
+            if os.path.isfile(p) and os.path.getsize(p) > 256 * 1024:
+                size = os.path.getsize(p)
+                with open(p, "rb") as f:
+                    if size > 65536:
+                        f.seek(size - 65536)
+                        raw = f.read()
+                        nl = raw.find(b"\n")
+                        if nl != -1:
+                            raw = raw[nl + 1:]
+                    else:
+                        raw = f.read()
+                tail = raw.decode("utf-8", errors="replace").splitlines()[-200:]
+                rotated = "".join(f"{ln}\n" for ln in tail) + line
+                if _atomic_write_small_text(p, rotated):
+                    return line.strip()
+            with open(p, "a", encoding="utf-8", newline="\n") as f:
+                f.write(line)
+            fix_posix_permissions(p)
+        except Exception:
+            pass
     return line.strip()
 
 
 def read_guard_logs(limit=60):
+    if limit is not None and limit <= 0:
+        return []
     p = _log_path()
     if not os.path.isfile(p):
         return []
-    try:
-        with open(p, "r", encoding="utf-8", errors="replace") as f:
-            lines = [ln.rstrip("\r\n") for ln in f.readlines()]
-        return lines[-limit:]
-    except Exception:
-        return []
+    with _GUARD_LOG_LOCK:
+        try:
+            with open(p, "r", encoding="utf-8", errors="replace") as f:
+                lines = [ln.rstrip("\r\n") for ln in f.readlines()]
+            return lines if limit is None else lines[-limit:]
+        except Exception:
+            return []
 
 
 def _guard_launch_command():
@@ -648,6 +670,9 @@ def run_guard_once(auto_close=False, quiet_errors=False):
 
         if item["status"] in ("unknown", "locked"):
             # Файл может быть в процессе перезаписи установщиком обновления — отметим на повторную проверку
+            msg = f"Update Guard: временное состояние {item['name']} — {item['status']} (повторю проверку позже)"
+            if not quiet_errors:
+                append_guard_log(msg)
             errors.append({"id": item["id"], "name": item["name"], "message": f"временное состояние: {item['status']}"})
         elif item["status"] == "unpatched":
             ver_note = f" (v{ver})" if ver else ""
@@ -655,7 +680,12 @@ def run_guard_once(auto_close=False, quiet_errors=False):
             _record_update_trace(f"[UPDATE · Guard] Обнаружен сброс {item['name']}{ver_note} — авто-восстановление")
             res = patch_target(item["id"], auto_close=auto_close)
             if res.get("ok") and res.get("changed"):
-                msg = f"Авто-восстановление после обновления: {item['name']}{ver_note} — {res['message']}"
+                restart_hint = (
+                    " (требуется перезапуск приложения для активации SSH-хоста)"
+                    if res.get("restart_required") and "Перезапустите" not in str(res.get("message", ""))
+                    else ""
+                )
+                msg = f"Авто-восстановление после обновления: {item['name']}{ver_note} — {res['message']}{restart_hint}"
                 append_guard_log(msg)
                 _record_update_trace(f"[STAGE · Guard] {msg}")
                 repatched.append({
@@ -663,6 +693,7 @@ def run_guard_once(auto_close=False, quiet_errors=False):
                     "name": item["name"],
                     "path": t_path or "",
                     "closed_for_restart": bool(res.get("closed_for_restart", False)),
+                    "restart_required": bool(res.get("restart_required", False)),
                     "message": res["message"],
                 })
             elif not res.get("ok"):
@@ -870,6 +901,7 @@ def run_guard_loop(interval=None, max_iterations=None, enable_bg_monitor=None):
                 next_protected = get_protected_targets()
                 if next_protected is None:
                     next_protected = cur_protected
+                cur_fp = last_fp
                 watch_paths = resolve_watch_paths(only_targets=next_protected) if next_protected else []
                 cur_fp = _stat_fingerprint(watch_paths) if watch_paths else {}
                 changed = (cur_fp != last_fp) or (next_protected != cur_protected)
@@ -906,6 +938,14 @@ def run_guard_loop(interval=None, max_iterations=None, enable_bg_monitor=None):
                 break
             except Exception as e:
                 append_guard_log(f"Ошибка в цикле Update Guard: {e}")
+                pending_retry = True
+                last_attempt_ts = time.monotonic()
+                retry_waited_sec = 0.0
+                retry_count = min(retry_count + 1, 4)
+                try:
+                    last_fp = cur_fp
+                except UnboundLocalError:
+                    pass
     except KeyboardInterrupt:
         append_guard_log("DePatch Update Guard остановлен пользователем.")
     finally:
@@ -1212,17 +1252,21 @@ def _makedirs_user_owned(target_dir, stop_at_home):
         cur = os.path.dirname(cur)
 
 
+def _mark_guard_installed_config():
+    with _interprocess_config_lock(_active_state_dir()):
+        cfg = load_config()
+        cfg["guard_opt_out"] = False
+        cfg["guard_version"] = VERSION
+        cur_sig = _current_exe_signature()
+        if cur_sig:
+            cfg["guard_exe_sig"] = cur_sig
+        if cfg.get("guard_interval_sec") == 15:
+            cfg["guard_interval_sec"] = 3
+        save_config(cfg)
+
+
 def install_autostart():
     """Включает фоновую авто-защиту Update Guard для Windows, Ubuntu/Linux или macOS."""
-    cfg = load_config()
-    cfg["guard_opt_out"] = False
-    cfg["guard_version"] = VERSION
-    cur_sig = _current_exe_signature()
-    if cur_sig:
-        cfg["guard_exe_sig"] = cur_sig
-    if cfg.get("guard_interval_sec") == 15:
-        cfg["guard_interval_sec"] = 3
-    save_config(cfg)
     cmd = _guard_launch_command()
 
     if os.name == "nt":
@@ -1230,58 +1274,9 @@ def install_autostart():
         _clear_guard_stop_signal()
         no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
-        # Если есть права администратора (включая --uac-admin exe) — ставим задачу в Планировщик Windows
-        # с RunLevel=HighestAvailable, чтобы сторож тихо стартовал при входе без запросов UAC.
-        if is_admin():
-            tmp_xml = ""
-            try:
-                xml_body = _build_windows_task_xml(cmd)
-                fd, tmp_xml = tempfile.mkstemp(prefix="depatch_task_", suffix=".xml")
-                with os.fdopen(fd, "w", encoding="utf-16", newline="") as f:
-                    f.write(xml_body)
-                r = subprocess.run(
-                    ["schtasks", "/Create", "/F", "/TN", WINDOWS_TASK_NAME, "/XML", tmp_xml],
-                    capture_output=True,
-                    timeout=12,
-                    creationflags=no_win,
-                )
-                if r.returncode == 0:
-                    _delete_windows_run_entry()
-                    vbs = _windows_startup_vbs()
-                    if vbs and os.path.isfile(vbs):
-                        try:
-                            os.remove(vbs)
-                        except OSError:
-                            pass
-                    run_r = subprocess.run(
-                        ["schtasks", "/Run", "/TN", WINDOWS_TASK_NAME],
-                        capture_output=True,
-                        timeout=8,
-                        creationflags=no_win,
-                    )
-                    if run_r.returncode != 0:
-                        subprocess.Popen(
-                            cmd,
-                            env=clean_pyinstaller_env(),
-                            creationflags=no_win,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                        )
-                    append_guard_log("Установлена авто-защита от обновлений (Планировщик задач Windows).")
-                    return {
-                        "ok": True,
-                        "message": "Авто-защита включена (Планировщик задач Windows, тихий запуск без UAC).",
-                    }
-            except Exception:
-                pass
-            finally:
-                if tmp_xml and os.path.isfile(tmp_xml):
-                    try:
-                        os.remove(tmp_xml)
-                    except OSError:
-                        pass
-
-        # Запасной вариант без прав администратора: стандартный HKCU\...\Run в реестре Windows (без .vbs-скриптов)
+        # Стандартный пользовательский автозапуск HKCU\...\Run через winreg (принцип минимальных прав:
+        # без schtasks /Create /XML с HighestAvailable и без .vbs-скриптов — они вызывают ложный
+        # Behavior:Win32/Execution.A!ml в Windows Defender; Antigravity ставится в %LOCALAPPDATA%).
         quoted = " ".join(_quote_windows_arg(c) for c in cmd)
         vbs = _windows_startup_vbs()
         if vbs and os.path.isfile(vbs):
@@ -1291,7 +1286,10 @@ def install_autostart():
                 pass
         try:
             if not _set_windows_run_entry(quoted):
-                return {"ok": False, "message": "Не удалось записать автозапуск в HKCU\\...\\Run."}
+                msg = "Не удалось записать автозапуск в HKCU\\...\\Run."
+                append_guard_log(f"Ошибка установки Update Guard: {msg}")
+                return {"ok": False, "message": msg}
+            _mark_guard_installed_config()
             subprocess.Popen(
                 cmd,
                 env=clean_pyinstaller_env(),
@@ -1300,9 +1298,11 @@ def install_autostart():
                 stderr=subprocess.DEVNULL,
             )
             append_guard_log("Установлена авто-защита от обновлений (Автозапуск пользователя Windows).")
-            return {"ok": True, "message": "Авто-защита включена (автозапуск Windows) и запущена в фоне."}
+            return {"ok": True, "message": "Авто-защита включена (автозапуск пользователя Windows) и запущена в фоне."}
         except Exception as e:
-            return {"ok": False, "message": f"Не удалось установить авто-защиту: {e}"}
+            msg = f"Не удалось установить авто-защиту: {e}"
+            append_guard_log(f"Ошибка установки Update Guard: {msg}")
+            return {"ok": False, "message": msg}
 
     home = _real_home()
     if sys.platform == "darwin":
@@ -1320,6 +1320,7 @@ def install_autostart():
             }
             plist_bytes = plistlib.dumps(plist_data, fmt=plistlib.FMT_XML)
             _atomic_write_small_text(plist, plist_bytes.decode("utf-8"))
+            _mark_guard_installed_config()
             _run_posix_user_cmd(["launchctl", "unload", plist], timeout=8)
             load_r = _run_posix_user_cmd(["launchctl", "load", plist], timeout=8)
             if load_r.returncode != 0:
@@ -1333,7 +1334,9 @@ def install_autostart():
             append_guard_log("Установлена авто-защита от обновлений (macOS LaunchAgent).")
             return {"ok": True, "message": "Авто-защита включена (macOS LaunchAgent) и запущена."}
         except Exception as e:
-            return {"ok": False, "message": f"Не удалось создать LaunchAgent: {e}"}
+            msg = f"Не удалось создать LaunchAgent: {e}"
+            append_guard_log(f"Ошибка установки Update Guard: {msg}")
+            return {"ok": False, "message": msg}
 
     # Ubuntu / Linux: systemd --user + XDG autostart fallback
     _stop_running_guard()
@@ -1393,10 +1396,13 @@ def install_autostart():
                 start_new_session=True,
             )
 
+        _mark_guard_installed_config()
         append_guard_log("Установлена авто-защита от обновлений (Ubuntu/Linux).")
         return {"ok": True, "message": "Авто-защита включена (Ubuntu/Linux) и запущена в фоне."}
     except Exception as e:
-        return {"ok": False, "message": f"Не удалось установить авто-защиту: {e}"}
+        msg = f"Не удалось установить авто-защиту: {e}"
+        append_guard_log(f"Ошибка установки Update Guard: {msg}")
+        return {"ok": False, "message": msg}
 
 
 def uninstall_autostart():
@@ -1411,7 +1417,9 @@ def uninstall_autostart():
                 os.remove(vbs)
             except OSError:
                 pass
-        if os.path.isfile(_windows_task_file_path()):
+        task_file = _windows_task_file_path()
+        task_delete_failed = False
+        if os.path.isfile(task_file):
             try:
                 subprocess.run(
                     ["schtasks", "/End", "/TN", WINDOWS_TASK_NAME],
@@ -1419,15 +1427,24 @@ def uninstall_autostart():
                     timeout=8,
                     creationflags=no_win,
                 )
-                subprocess.run(
+                del_r = subprocess.run(
                     ["schtasks", "/Delete", "/TN", WINDOWS_TASK_NAME, "/F"],
                     capture_output=True,
                     timeout=8,
                     creationflags=no_win,
                 )
+                if del_r.returncode != 0 and os.path.isfile(task_file):
+                    task_delete_failed = True
             except Exception:
-                pass
+                if os.path.isfile(task_file):
+                    task_delete_failed = True
+            if os.path.isfile(task_file):
+                task_delete_failed = True
         _stop_running_guard()
+        if task_delete_failed:
+            msg = "Не удалось удалить задачу Планировщика Windows (запустите DePatch от имени администратора)."
+            append_guard_log(f"Ошибка отключения Update Guard: {msg}")
+            return {"ok": False, "message": msg}
         append_guard_log("Авто-защита от обновлений отключена и остановлена (Windows).")
         return {"ok": True, "message": "Авто-защита отключена и фоновый процесс остановлен."}
 

@@ -5,6 +5,33 @@
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-08
+
+### Added & Improved
+- **Полная поддержка встроенного `SSH-хост` в Antigravity 2.0 (`V3`, `manager/remote_patcher.py`, `utils/asar.py`):**
+  - Добавлен атомарный патчер для распакованных (`resources/app/dist/remote/`, включая Rudex) и упакованных (`resources/app.asar` с пересчётом SHA-256 integrity и синхронизацией `ElectronAsarIntegrity` в macOS `Info.plist`) сборок Antigravity 2.0 (`v2.38.0`).
+  - На удалённом Linux-сервере (`~/.antigravity-hub-server`, `x64` и `arm64`) при подключении автоматически патчится `language_server` через встроенный потоковый ELF64 `mmap`-патчер (без 200 МБ копии в RAM, с `.agybak` и проверкой свободного места) и поднимается обратный SSH HTTP CONNECT VPN-туннель только для доменов Google AI API (`HTTPS_PROXY` + слияние `NO_PROXY`, без plain `HTTP_PROXY`, суженный `run.app` allowlist).
+  - Устранён пинг-понг перезапусков при открытии нескольких SSH-окон (проверка живого порта `HTTPS_PROXY` в `/proc/$1/environ` и `(deleted)` exe), `agy_depatch_port_ok` переведён в fail-closed с фоллбэком `nc -z`, убрано повторное сканирование (`agy_dp_checked_sig`), защищён откат чистых файлов и добавлено обновление устаревших `.depatchbak`.
+- **Умная диагностика, полное логирование и усиленная приватность (`core/diagnostics.py`, `__main__.py`, `cli.py`, `gui/app.py`):**
+  - Добавлено отслеживание и отображение всех этапов и ошибок `SSH-хост` Antigravity 2.0 (релей `-R`, автопатч/перезапуск `language_server`, ретрансляция ключевых ошибок `remote-ls` через `awk`, код `AG2_SSH_REMOTE_UNPATCHED`).
+  - В `sanitize_text()` устранена утечка IP с точкой/многоточием в конце (`Opened a window on 185.63.191.60.` → `<IP>.`), `http://IP:port`, `nameserver IP` (`\b` у `_IPV4_VERSION_CTX_RE`), IPv6 с ведущим `::` / `%zone` / хвостовым `:`, `<USER>@<IP>`, не-IP SSH-алиасы (`[ssh <SSH_HOST>]`, `ssh-remote+<REDACTED>`), русские папки Windows (`Рабочий стол`, `Загрузки`, …), UNC-серверы (`\\<HOST>\Users\<USER>`), многопарные `Cookie:` / `Set-Cookie:`, `wss://`, `?state=` и `x-api-key` / `x-auth-token` / `x-csrf-token`.
+  - Отфильтрован шум `Invalid rule trigger: CORTEX_MEMORY_TRIGGER_UNSPECIFIED`, `[AutoUpdater]` в списке ошибок и ложные срабатывания `eof`, `3501` (только `#3501`), `valid license` (только `do not have a valid license`), `non-fatal` / `fatal=false`.
+  - В `_classify_auth_status_line()` приоритет отдан `valid=false` перед `has_token=true`, `streamGenerateContent` с ошибкой больше не ставит чат `OK`, добавлен троттлинг `discover_antigravity_log_sources()` (5с), память смещений `known_offsets` между окнами IDE, слияние логов IDE на macOS, поддержка WSL / VS Code / Scoop / `~/.antigravity-hub-server/data/ls-*.log`, хвост `update_apply.log` (секция `10b`) и read-only fallback для `--watch-launch`.
+  - Залогированы все CLI-флаги, интерактивные операции, детали патча/ошибок в GUI и ошибки самообновления.
+- **Проверка на 19 официальных сборках и 147 автотестов:** подтверждён побайтовый патчинг и откат для Windows / macOS / Linux (`x64` и `arm64`) на Antigravity 2.0 `v2.38.0`, Antigravity IDE `v2.10.0` и `agy` CLI `v1.5.25`.
+
+### Fixed
+- **Снижение ложных срабатываний Windows Defender (принцип минимальных прав):**
+  - В `core/guard.py` автозапуск `Update Guard` на Windows переведён с `schtasks /Create /XML` (`RunLevel=HighestAvailable`, вызывавшего `Behavior:Win32/Execution.A!ml`) на стандартный пользовательский `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` через `winreg` (с сохранением очистки старых задач при удалении).
+  - Убран флаг `--uac-admin` из PyInstaller, добавлен `--noupx` во все сборочные скрипты и CI (плюс опция `-OneDir` в `build_windows.ps1`), убран `Unblock-File` в `utils/update.py`, заменены `taskkill`/`tasklist` на Win32 Toolhelp32 API (`ctypes.WinDLL(..., use_last_error=True)` с 64-битными `HANDLE`), а `_maybe_elevate()` запрашивает UAC только если целевой файл находится в системном каталоге (`Program Files` / `ProgramData` / `Windows`).
+- **`ONBOARD_GATE_ARM64` в Node.js-патчере `agy` и надёжность патчеров (`vscode/patcher.py`, `ide/patcher.py`, `manager/patcher.py`, `agy/patcher.py`):**
+  - В `_build_node_agy_patcher_js()` (`EXT_REV8`, кэш `schema: 2`) добавлен недостающий третий гейт `ONBOARD_GATE_ARM64` (теперь **3/3** гейта на ARM64 Linux/macOS), поддержка Mach-O Fat64 (`0xcafebabf`), исправлен фоллбэк `directConnect()` и проверка `can_patch_remote_bootstrap_js()` при апгрейде с прежних маркеров.
+  - Исправлен порядок `resign_macos_binary` → `resign_macos_bundle`, создание бэкапа только при `all_unpatched`, ужесточён `IDE_RE`, добавлена очистка V8-кэшей в `do_restore()`, `_fast_find` в ELF-парсере `utils/binary.py` и `/opt/homebrew/bin` в `agy/discovery.py`.
+- **Ядро, Guard, DNS и перезапуск (`core/engine.py`, `core/guard.py`, `core/network.py`, `core/uninstall.py`, `gui/app.py`):**
+  - При обновлении `SSH-хост` на запущенном Antigravity 2.0 возвращается `restart_required=True` с явной подсказкой перезапустить приложение; статус SSH Host вычисляется вне кэша `language_server`, пути `app.asar` / `dist/remote/*.js` добавлены в `resolve_watch_paths()`.
+  - `restore_network_dns()` больше не удаляет `dns_backup.json` при неудачном откате, а DNS-адреса валидируются через `ipaddress`; `uninstall.py` поддерживает версионированные имена `DePatch_v*` и отменяет удаление `~/.depatch` при сбое возврата DNS.
+  - Добавлен backoff при исключениях в `run_guard_loop()`, потокобезопасный `append_guard_log()` с санитизацией, возврат `protected_targets` при неуспешном откате, допуск округления `-0.05с` в `is_hotswap_window()`, откат `Move-Item` и запись `update_apply.log` без BOM, `stdout/stderr=DEVNULL` для `xclip`/`wl-copy` (без 5с зависания).
+
 ## [1.2.0] - 2026-12-07
 
 ### Added & Improved
@@ -255,7 +282,8 @@
 ### Added
 - Кроссплатформенные лаунчеры (`run_windows.bat`, `run_ubuntu.sh`, `run_linux.sh`, `run_macos.command`), набор юнит-тестов и GitHub Actions CI/CD для Windows, Linux и macOS.
 
-[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/Ivan0967pro/DePatch/compare/v1.2.0...v1.5.0
 [1.2.0]: https://github.com/Ivan0967pro/DePatch/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.3...v1.1.0
 [1.0.3]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.2...v1.0.3

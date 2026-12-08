@@ -121,10 +121,39 @@ def _print_help():
     safe_print("  -h, --help               Показать справку")
 
 
+def _windows_targets_require_admin():
+    """Возвращает True, только если хотя бы одна найденная цель лежит в системном каталоге Windows."""
+    sys_roots = []
+    for var in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData", "WINDIR"):
+        raw = os.environ.get(var, "").strip()
+        if raw:
+            norm = os.path.normcase(os.path.abspath(raw)).rstrip("\\/") + os.sep
+            if norm not in sys_roots:
+                sys_roots.append(norm)
+    if not sys_roots:
+        return False
+    try:
+        from patcher.core.engine import _resolve_target_paths
+        paths = _resolve_target_paths()
+    except Exception:
+        return False
+    for p in (paths or {}).values():
+        if not p:
+            continue
+        np = os.path.normcase(os.path.abspath(str(p)))
+        if any(np.startswith(root) for root in sys_roots):
+            return True
+    return False
+
+
 def _maybe_elevate(gui_mode=False, argv=None):
     if os.environ.get("SKIP_ELEVATION") == "1":
         return
     if os.name == "nt" and not is_admin():
+        # Принцип минимальных прав: Antigravity по умолчанию ставится в %LOCALAPPDATA%\Programs,
+        # поэтому запрашиваем UAC только для системных каталогов (Program Files / ProgramData / Windows).
+        if not _windows_targets_require_admin():
+            return
         if run_as_admin(gui_mode=gui_mode):
             sys.exit(0)
         if not gui_mode:
@@ -214,12 +243,20 @@ def _run_main_inner(argv):
         from patcher.cli import run_diagnose
         return run_diagnose()
 
+    def _log_cli(msg):
+        try:
+            from patcher.core.guard import append_guard_log
+            append_guard_log(msg)
+        except Exception:
+            pass
+
     if "--fix-dns" in argv:
         _attach_windows_console(allocate_if_missing=False)
         setup_console(no_color=no_color)
         from patcher.core.engine import repair_network_dns
         from patcher.utils.console import ok, warn, info
         res = repair_network_dns()
+        _log_cli(f"[CLI --fix-dns] {res.get('message', '')}")
         for act in res.get("actions") or []:
             info(act)
         (ok if res.get("ok") else warn)(res.get("message", ""))
@@ -231,6 +268,7 @@ def _run_main_inner(argv):
         from patcher.core.engine import restore_network_dns
         from patcher.utils.console import ok, warn
         res = restore_network_dns()
+        _log_cli(f"[CLI --restore-dns] {res.get('message', '')}")
         (ok if res.get("ok") else warn)(res.get("message", ""))
         return 0 if res.get("ok") else 1
 
@@ -270,6 +308,7 @@ def _run_main_inner(argv):
         if res.get("remaining_loopback_hosts"):
             warn("Обнаружены loopback-записи googleapis.com в hosts — запустите с --cleanup --clean-hosts или --fix-dns.")
         ok(f"Очистка завершена (удалено элементов: {res.get('count', 0)}).")
+        _log_cli(f"[CLI --cleanup] Завершено (удалено элементов: {res.get('count', 0)}, ok={bool(res.get('ok'))}).")
         return 0 if res.get("ok") else 1
 
     if "--uninstall" in argv:
@@ -302,14 +341,27 @@ def _run_main_inner(argv):
         from patcher.core.engine import discover_all, restore_target
         from patcher.utils.console import info, ok, step, warn
         items = discover_all()
-        backed_up = [it for it in items if it.get("found") and it.get("has_backup")]
+        backed_up = [
+            it
+            for it in items
+            if it.get("found")
+            and (
+                it.get("has_backup")
+                or (isinstance(it.get("extra"), dict) and it["extra"].get("agy_has_backup"))
+            )
+        ]
         if not backed_up:
             info("Резервные копии для отката не найдены.")
+            _log_cli("[CLI --rollback] Резервные копии для отката не найдены.")
             return 0
         all_ok = True
         for it in backed_up:
-            r = restore_target(it["id"], path=it.get("path") or None)
+            if it["id"] == "vscode":
+                r = restore_target("vscode")
+            else:
+                r = restore_target(it["id"], path=it.get("path") or None)
             step(it["name"], r.get("ok"), r.get("message", ""))
+            _log_cli(f"[CLI --rollback: {it['name']}] {r.get('message', '')}")
             if not r.get("ok"):
                 all_ok = False
         (ok if all_ok else warn)(
@@ -330,7 +382,9 @@ def _run_main_inner(argv):
         res = patch_all(auto_close=True)
         for r in res.get("results", []):
             step(r["name"], r["ok"], r["message"])
+            _log_cli(f"[CLI --patch-all: {r['name']}] {r['message']}")
         _relaunch_closed_targets(res.get("results", []))
+        _log_cli(f"[CLI --patch-all] {res.get('message', '')}")
         (ok if res.get("ok") else warn)(res.get("message", ""))
         return 0 if res.get("ok") else 1
 
@@ -398,6 +452,7 @@ def _run_main_inner(argv):
             from patcher.cli import run_cli
             run_cli(cli_args=argv, skip_update_check=skip_upd)
     except (PermissionError, OSError) as e:
+        _log_cli(f"[Ошибка доступа] {e}")
         if use_gui:
             _show_gui_error(f"{APP_NAME} — Ошибка доступа", f"Ошибка файловой системы:\n{e}")
         else:
@@ -409,6 +464,7 @@ def _run_main_inner(argv):
                 safe_print("  [i] Нет прав на запись — запустите от имени администратора/root и закройте Antigravity.")
         return 1
     except Exception as e:
+        _log_cli(f"[Непредвиденная ошибка] {type(e).__name__}: {e}")
         if use_gui:
             _show_gui_error(f"{APP_NAME} — Ошибка", f"Непредвиденная ошибка:\n{e}\n\n{ISSUES_URL}")
         else:

@@ -133,7 +133,7 @@ def fix_posix_permissions(path):
 
     # Меняем владельца только внутри домашнего каталога пользователя (например, ~/.depatch, ~/.local/bin, ~/.gemini, ~/Applications),
     # не передавая системные каталоги (/usr/share, /opt, /etc/hosts) непривилегированному пользователю.
-    if user_home and not _is_within_dir(path, user_home):
+    if not user_home or not _is_within_dir(path, user_home):
         return
 
     lchown = getattr(os, "lchown", os.chown)
@@ -179,9 +179,9 @@ def find_app_bundle(path):
     """
     if not path:
         return ""
-    p = os.path.abspath(path)
+    p = os.path.realpath(path) if os.path.exists(path) else os.path.abspath(path)
     while p and p != os.path.dirname(p):
-        if p.lower().endswith(".app"):
+        if p.lower().endswith(".app") and (os.path.isdir(p) or not os.path.exists(p)):
             return p
         p = os.path.dirname(p)
     return ""

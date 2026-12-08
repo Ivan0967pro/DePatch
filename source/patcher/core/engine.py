@@ -35,7 +35,12 @@ from patcher.utils.atomic import (
     atomic_replace_posix,
 )
 from patcher.utils.binary import inspect_binary_layout
-from patcher.utils.admin import get_real_user_home, is_admin, terminate_processes
+from patcher.utils.admin import (
+    get_real_user_home,
+    is_admin,
+    terminate_processes,
+    _win32_find_pids_by_name,
+)
 
 from patcher.manager.discovery import (
     find_manager_binary,
@@ -49,6 +54,13 @@ from patcher.manager.patcher import (
     get_detailed_status as get_mgr_detailed_status,
     _mapped as _mgr_mapped,
     is_locked as is_mgr_locked,
+)
+from patcher.manager.remote_patcher import (
+    get_ag2_remote_watch_paths,
+    get_ag2_ssh_status,
+    has_ag2_ssh_backup,
+    patch_ag2_ssh_remote,
+    restore_ag2_ssh_remote,
 )
 
 from patcher.ide.discovery import (
@@ -290,11 +302,18 @@ def _save_disk_scan_cache(entries):
             pass
 
 
-def _scan_manager_fast(path):
-    """Сканирует language_server с проверенным дисковым кэшем смещений (<0.5 мс при повторном запуске).
+def _apply_ag2_ssh_overlay(path, overall, full_desc):
+    if overall == "patched":
+        ssh_st = get_ag2_ssh_status(path)
+        if ssh_st == "unpatched":
+            return ("unpatched", f"{full_desc} + SSH Host (не пропатчен)")
+        if ssh_st == "patched":
+            return ("patched", f"{full_desc} + SSH Host")
+    return (overall, full_desc)
 
-    Даже при попадании в дисковый кэш всегда читает и проверяет реальные байты вокруг сохранённых смещений.
-    """
+
+def _scan_manager_binary_fast(path):
+    """Сканирует только бинарь language_server с проверенным дисковым кэшем смещений (<0.5 мс)."""
     if not path or not os.path.isfile(path):
         return ("unknown", "")
     norm = os.path.normcase(os.path.abspath(path))
@@ -331,6 +350,12 @@ def _scan_manager_fast(path):
             }
             _save_disk_scan_cache(entries)
     return (overall, full_desc)
+
+
+def _scan_manager_fast(path):
+    """Сканирует language_server + актуальный статус SSH Host (app.asar / dist/remote)."""
+    overall, full_desc = _scan_manager_binary_fast(path)
+    return _apply_ag2_ssh_overlay(path, overall, full_desc)
 
 
 def _scan_agy_fast(path):
@@ -426,8 +451,20 @@ def _real_user_home():
 
 def get_state_dir():
     d = os.path.join(_real_user_home(), ".depatch")
+    existed = os.path.isdir(d)
     os.makedirs(d, exist_ok=True)
-    fix_posix_permissions(d)
+    if not existed:
+        fix_posix_permissions(d)
+    elif os.name == "posix":
+        geteuid = getattr(os, "geteuid", None)
+        if geteuid and geteuid() == 0:
+            raw_uid = os.environ.get("SUDO_UID") or os.environ.get("PKEXEC_UID") or ""
+            try:
+                want_uid = int(raw_uid) if raw_uid else None
+                if want_uid is not None and os.lstat(d).st_uid != want_uid:
+                    fix_posix_permissions(d)
+            except (OSError, ValueError):
+                pass
     return d
 
 
@@ -450,7 +487,9 @@ def is_hotswap_window(grace_sec=8.0):
             return False
         with open(p, "r", encoding="utf-8") as f:
             ts = float((f.read() or "0").strip())
-        return (time.time() - ts) <= float(grace_sec)
+        delta = time.time() - ts
+        # Небольшой допуск -0.05с компенсирует округление `:.3f` в mark_hotswap_restart()
+        return -0.05 <= delta <= float(grace_sec)
     except Exception:
         return False
 
@@ -585,6 +624,45 @@ def _backup_if_needed(path, bak_ext):
     return bak, True
 
 
+def _swap_file_belongs_to_live_pid(name, base):
+    suffix = name[len(base):]
+    if not suffix.startswith("."):
+        return False
+    my_pid = os.getpid()
+    for token in suffix.split("."):
+        if not token.isdigit() or len(token) < 2 or len(token) > 7:
+            continue
+        pid = int(token)
+        if pid <= 4:
+            continue
+        if pid == my_pid:
+            return True
+        if os.name == "posix":
+            try:
+                os.kill(pid, 0)
+                return True
+            except PermissionError:
+                return True
+            except OSError:
+                pass
+        elif os.name == "nt":
+            try:
+                import ctypes
+                from patcher.utils.admin import _win32_kernel32
+
+                k32 = _win32_kernel32()
+                SYNCHRONIZE = 0x00100000
+                h = k32.OpenProcess(SYNCHRONIZE, False, pid)
+                if h:
+                    k32.CloseHandle(h)
+                    return True
+                if ctypes.get_last_error() == 5:
+                    return True
+            except Exception:
+                pass
+    return False
+
+
 def cleanup_stale_swap_files(path):
     """Удаляет оставшиеся после горячей замены или сбоя временные файлы рядом с целевым файлом."""
     if not path:
@@ -597,7 +675,10 @@ def cleanup_stale_swap_files(path):
     prefixes = (
         base + ".depatch_old",
         base + ".depatch_new",
+        base + ".depatch_tmp.",
         base + ".depatch_restore",
+        base + ".depatch_restore.",
+        base + ".depatchbak.tmp.",
         base + ".old.",
         base + ".agybak.tmp",
         base + ".bak.tmp",
@@ -608,6 +689,7 @@ def cleanup_stale_swap_files(path):
         base + ".agybak.",
         base + ".bak.",
         base + ".vscodebak.",
+        base + ".depatchbak.",
     )
     try:
         for name in os.listdir(parent):
@@ -615,7 +697,7 @@ def cleanup_stale_swap_files(path):
                 any(name.startswith(pref) for pref in tmp_bak_prefixes)
                 and (name.endswith(".tmp") or name.endswith(".depatch.tmp"))
             )
-            if is_stale:
+            if is_stale and not _swap_file_belongs_to_live_pid(name, base):
                 fp = os.path.join(parent, name)
                 try:
                     os.remove(fp)
@@ -844,6 +926,12 @@ def resolve_watch_paths(overrides=None, only_targets=None):
         allowed_keys = set(paths.keys())
         items = list(paths.values())
 
+    if "manager" in allowed_keys and paths.get("manager"):
+        try:
+            items.extend(get_ag2_remote_watch_paths(paths["manager"]))
+        except Exception:
+            pass
+
     if "ide" in allowed_keys and paths.get("ide") and os.path.isfile(paths["ide"]):
         comp = find_ide_companion_files(paths["ide"])
         for cp in (
@@ -894,10 +982,11 @@ def discover_all(overrides=None):
         st, gate_desc = _cached_target_scan(
             "manager",
             mgr_path,
-            _scan_manager_fast,
+            _scan_manager_binary_fast,
         )
-        mgr_status = st
-        mgr_gate = gate_desc
+        # SSH Host (app.asar / dist/remote/*.js) проверяем вне кэша language_server,
+        # чтобы изменение JS/ASAR при неизменном бинаре никогда не маскировалось.
+        mgr_status, mgr_gate = _apply_ag2_ssh_overlay(mgr_path, st, gate_desc)
         mgr_ver = get_antigravity_version(mgr_path)
         mgr_size = file_size(mgr_path)
     items.append({
@@ -912,7 +1001,7 @@ def discover_all(overrides=None):
         "version": mgr_ver or "",
         "size_bytes": mgr_size,
         "size_human": format_bytes(mgr_size) if mgr_size else "—",
-        "has_backup": bool(mgr_found and os.path.isfile(mgr_path + MGR_BAK_EXT)),
+        "has_backup": bool(mgr_found and (os.path.isfile(mgr_path + MGR_BAK_EXT) or has_ag2_ssh_backup(mgr_path))),
         "gate": mgr_gate,
     })
 
@@ -968,6 +1057,27 @@ def discover_all(overrides=None):
         staged_openssh_status = _cached_target_scan("remote_js", staged_openssh_js, _scan_remote_js) if staged_openssh_js else ""
         staged_wsl_status = _cached_target_scan("remote_js", staged_wsl_js, _scan_remote_js) if staged_wsl_js else ""
 
+        remote_ok = (
+            (not builtin_openssh_js or openssh_status in ("patched", "skipped"))
+            and (not builtin_wsl_js or wsl_status in ("patched", "skipped"))
+            and (not staged_openssh_js or staged_openssh_status in ("patched", "skipped"))
+            and (not staged_wsl_js or staged_wsl_status in ("patched", "skipped"))
+        )
+        remote_unknown = any(
+            st == "unknown"
+            for p, st in (
+                (builtin_openssh_js, openssh_status),
+                (builtin_wsl_js, wsl_status),
+                (staged_openssh_js, staged_openssh_status),
+                (staged_wsl_js, staged_wsl_status),
+            )
+            if p
+        )
+        staged_ok = (
+            (not staged_main_js or staged_main_status == "patched")
+            and (not staged_agy_js or staged_agy_status == "patched")
+        )
+
         if builtin_agy_js:
             builtin_js_status = _cached_target_scan("vscode", builtin_agy_js, _scan_vs_js)
             gemini_agy = paths["vscode_agy"]
@@ -977,20 +1087,18 @@ def discover_all(overrides=None):
             if gemini_agy_found:
                 gemini_agy_status, gemini_agy_gate = _cached_target_scan("vscode_agy", gemini_agy, _scan_agy_fast)
 
-            remote_ok = (
-                (not builtin_openssh_js or openssh_status in ("patched", "skipped"))
-                and (not builtin_wsl_js or wsl_status in ("patched", "skipped"))
-                and (not staged_openssh_js or staged_openssh_status in ("patched", "skipped"))
-                and (not staged_wsl_js or staged_wsl_status in ("patched", "skipped"))
-            )
             js_parts_ok = (
                 main_status == "patched"
                 and builtin_js_status == "patched"
                 and remote_ok
-                and (not staged_main_js or staged_main_status == "patched")
-                and (not staged_agy_js or staged_agy_status == "patched")
+                and staged_ok
             )
-            if main_status == "unknown" or builtin_js_status == "unknown" or (gemini_agy_found and gemini_agy_status == "unknown"):
+            if (
+                main_status == "unknown"
+                or builtin_js_status == "unknown"
+                or remote_unknown
+                or (gemini_agy_found and gemini_agy_status == "unknown")
+            ):
                 ide_status = "unknown"
             elif js_parts_ok and (not gemini_agy_found or gemini_agy_status == "patched"):
                 ide_status = "patched"
@@ -1025,16 +1133,36 @@ def discover_all(overrides=None):
                 "staged_main_status": staged_main_status,
             }
         else:
-            if main_status == "patched" and staged_main_js and staged_main_status != "patched":
+            if main_status == "unknown" or remote_unknown:
+                ide_status = "unknown"
+            elif main_status == "patched" and (not remote_ok or not staged_ok):
                 ide_status = "unpatched"
-                ide_gate = "isGoogleInternal -> true + staged _/ (не пропатчен)"
             else:
                 ide_status = main_status
+            gate_parts = ["isGoogleInternal -> true"]
+            if builtin_openssh_js or builtin_wsl_js:
+                rem_tags = []
+                if builtin_openssh_js:
+                    rem_tags.append("SSH")
+                if builtin_wsl_js:
+                    rem_tags.append("WSL")
+                gate_parts.append("/".join(rem_tags) + " Remote")
             if staged_main_js:
+                gate_parts.append("staged _/ " + ("(OK)" if staged_main_status == "patched" else "(не пропатчен)"))
+            elif staged_agy_js:
+                gate_parts.append("staged _/agy " + ("(OK)" if staged_agy_status == "patched" else "(не пропатчен)"))
+            ide_gate = " + ".join(gate_parts)
+            if staged_main_js or staged_agy_js or builtin_openssh_js or builtin_wsl_js:
                 ide_extra = {
                     "main_status": main_status,
+                    "builtin_openssh_js": builtin_openssh_js,
+                    "openssh_status": openssh_status,
+                    "builtin_wsl_js": builtin_wsl_js,
+                    "wsl_status": wsl_status,
                     "staged_main_js": staged_main_js,
                     "staged_main_status": staged_main_status,
+                    "staged_agy_js": staged_agy_js,
+                    "staged_agy_status": staged_agy_status,
                 }
 
         ide_ver, _ = get_ag_version(ide_path)
@@ -1201,13 +1329,85 @@ def _patch_manager_core(path, force=False, auto_close=False, compute_hash=False)
     except OSError as e:
         return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка чтения: {e}"}
 
+    def _try_patch_ssh():
+        for ssh_attempt in range(2):
+            try:
+                return patch_ag2_ssh_remote(path), None
+            except PermissionError as e:
+                if ssh_attempt == 0 and auto_close:
+                    # Изолированно закрываем только Antigravity 2.0 (без Antigravity IDE)
+                    terminate_processes(["Antigravity", "antigravity", "language_server"])
+                    time.sleep(1.5)
+                    continue
+                return None, {
+                    "ok": False,
+                    "changed": False,
+                    "status": "locked",
+                    "message": (
+                        f"Файлы SSH Host (app.asar / dist/remote) заняты запущенным Antigravity 2.0 ({e}). "
+                        "Закройте Antigravity 2.0 или включите авто-закрытие."
+                    ),
+                }
+            except OSError as e:
+                return None, {
+                    "ok": False,
+                    "changed": False,
+                    "status": "error",
+                    "message": f"Ошибка патча SSH Host Antigravity 2.0: {e}",
+                }
+        return None, {
+            "ok": False,
+            "changed": False,
+            "status": "locked",
+            "message": "Файлы SSH Host заняты запущенным Antigravity 2.0.",
+        }
+
     all_desc = " + ".join(f"{g.desc} @ 0x{o:x}" for _k, o, g in matches)
     if overall == "patched" and not force:
+        ssh_res, ssh_err = _try_patch_ssh()
+        if ssh_err is not None:
+            return ssh_err
+        if ssh_res.get("changed"):
+            if sys.platform == "darwin" and not resign_macos_bundle(path):
+                rolled_back = False
+                try:
+                    rolled_back = bool(restore_ag2_ssh_remote(path))
+                    resign_macos_bundle(path)
+                except Exception:
+                    pass
+                invalidate_scan_cache(path)
+                rb_note = (
+                    "выполнен автоматический откат SSH Host из бэкапа."
+                    if rolled_back
+                    else "не удалось откатить SSH Host автоматически — проверьте резервную копию."
+                )
+                return {
+                    "ok": False,
+                    "changed": False,
+                    "rolled_back": rolled_back,
+                    "status": "error",
+                    "message": f"Ошибка переподписи codesign на macOS — {rb_note}",
+                }
+            invalidate_scan_cache(path)
+            restart_required = bool(is_target_app_running("manager"))
+            restart_note = " Перезапустите Antigravity 2.0 для активации SSH-хоста." if restart_required else ""
+            return {
+                "ok": True,
+                "changed": True,
+                "ssh_changed": True,
+                "restart_required": restart_required,
+                "status": "patched",
+                "message": f"Antigravity 2.0 + SSH Host пропатчены ({all_desc}).{restart_note}",
+                "details": [f"{g.desc} @ 0x{o:x}" for _k, o, g in matches] + [ssh_res.get("detail") or "SSH Host"],
+            }
+        ssh_suffix = " + SSH Host" if ssh_res.get("applicable") else ""
         return {
             "ok": True,
             "changed": False,
+            "ssh_changed": False,
+            "restart_required": False,
             "status": "patched",
-            "message": f"Antigravity 2.0 уже пропатчен ({all_desc}).",
+            "message": f"Antigravity 2.0 уже пропатчен ({all_desc}{ssh_suffix}).",
             "details": [f"{g.desc} @ 0x{o:x}" for _k, o, g in matches],
         }
 
@@ -1270,11 +1470,50 @@ def _patch_manager_core(path, force=False, auto_close=False, compute_hash=False)
 
             all_desc = " + ".join(f"{g.desc} @ 0x{o:x}" for _k, o, g in matches)
             if overall == "patched" and not force:
+                ssh_res, ssh_err = _try_patch_ssh()
+                if ssh_err is not None:
+                    return ssh_err
+                if ssh_res.get("changed"):
+                    if sys.platform == "darwin" and not resign_macos_bundle(path):
+                        rolled_back = False
+                        try:
+                            rolled_back = bool(restore_ag2_ssh_remote(path))
+                            resign_macos_bundle(path)
+                        except Exception:
+                            pass
+                        invalidate_scan_cache(path)
+                        rb_note = (
+                            "выполнен автоматический откат SSH Host из бэкапа."
+                            if rolled_back
+                            else "не удалось откатить SSH Host автоматически — проверьте резервную копию."
+                        )
+                        return {
+                            "ok": False,
+                            "changed": False,
+                            "rolled_back": rolled_back,
+                            "status": "error",
+                            "message": f"Ошибка переподписи codesign на macOS — {rb_note}",
+                        }
+                    invalidate_scan_cache(path)
+                    restart_required = bool(is_target_app_running("manager"))
+                    restart_note = " Перезапустите Antigravity 2.0 для активации SSH-хоста." if restart_required else ""
+                    return {
+                        "ok": True,
+                        "changed": True,
+                        "ssh_changed": True,
+                        "restart_required": restart_required,
+                        "status": "patched",
+                        "message": f"Antigravity 2.0 + SSH Host пропатчены ({all_desc}).{restart_note}",
+                        "details": [f"{g.desc} @ 0x{o:x}" for _k, o, g in matches] + [ssh_res.get("detail") or "SSH Host"],
+                    }
+                ssh_suffix = " + SSH Host" if ssh_res.get("applicable") else ""
                 return {
                     "ok": True,
                     "changed": False,
+                    "ssh_changed": False,
+                    "restart_required": False,
                     "status": "patched",
-                    "message": f"Antigravity 2.0 уже пропатчен ({all_desc}).",
+                    "message": f"Antigravity 2.0 уже пропатчен ({all_desc}{ssh_suffix}).",
                     "details": [f"{g.desc} @ 0x{o:x}" for _k, o, g in matches],
                 }
             all_unpatched = all(k == "unpatched" for k, _, _ in matches)
@@ -1315,7 +1554,18 @@ def _patch_manager_core(path, force=False, auto_close=False, compute_hash=False)
         except Exception as e:
             return {"ok": False, "changed": False, "status": "error", "message": f"Ошибка записи: {e}"}
 
-    # На macOS сначала переподписываем сам вложенный Mach-O бинарь, и только затем внешний .app-бандл!
+    ssh_res, ssh_err = _try_patch_ssh()
+    if ssh_err is not None:
+        # language_server уже пропатчен, но на macOS нужно корректно переподписать бинарь/бандл
+        if sys.platform == "darwin":
+            resign_macos_binary(path)
+            resign_macos_bundle(path)
+        invalidate_scan_cache(path)
+        return ssh_err
+
+    ssh_changed = bool(ssh_res.get("changed"))
+    # На macOS сначала переподписываем сам вложенный Mach-O бинарь, и затем внешний .app-бандл ровно один раз
+    # (уже после патча app.asar / Info.plist SSH Host).
     sig_bin_ok = resign_macos_binary(path)
     sig_app_ok = resign_macos_bundle(path)
     if sys.platform == "darwin" and (not sig_bin_ok or not sig_app_ok):
@@ -1324,30 +1574,52 @@ def _patch_manager_core(path, force=False, auto_close=False, compute_hash=False)
         if os.path.isfile(bak):
             try:
                 _restore_file_from_backup(bak, path)
-                resign_macos_bundle(path)
                 rolled_back = True
             except Exception:
                 pass
+        if ssh_changed:
+            try:
+                restore_ag2_ssh_remote(path)
+            except Exception:
+                pass
+        if rolled_back or ssh_changed:
+            try:
+                resign_macos_bundle(path)
+            except Exception:
+                pass
         invalidate_scan_cache(path)
+        rb_note = (
+            "выполнен автоматический откат бинаря из бэкапа."
+            if rolled_back
+            else "автоматический откат не выполнен (нет бэкапа или ошибка записи)."
+        )
         return {
             "ok": False,
             "changed": False,
             "rolled_back": rolled_back,
             "status": "error",
-            "message": "Ошибка переподписи codesign на macOS — выполнен автоматический откат бинаря из бэкапа.",
+            "message": f"Ошибка переподписи codesign на macOS — {rb_note}",
         }
 
     invalidate_scan_cache(path)
     hash_after = file_hash(path) if compute_hash else ""
     applied_desc = " + ".join(f"{g.desc} @ 0x{o:x}" for o, g in patches_to_write)
+    ssh_note = f" + {ssh_res.get('detail') or 'SSH Host'}" if ssh_changed else ""
     swap_note = ", горячая замена + перезапуск language_server" if hot_swapped else ""
+    restart_required = bool(ssh_changed and is_target_app_running("manager"))
+    restart_note = " Перезапустите Antigravity 2.0 для активации SSH-хоста." if restart_required else ""
+    details = [f"{g.desc} @ 0x{o:x}" for o, g in patches_to_write]
+    if ssh_changed:
+        details.append(ssh_res.get("detail") or "SSH Host")
     return {
         "ok": True,
         "changed": True,
         "hot_swapped": hot_swapped,
+        "ssh_changed": ssh_changed,
+        "restart_required": restart_required,
         "status": "patched",
-        "message": f"Antigravity 2.0 успешно пропатчен ({applied_desc}{swap_note}).",
-        "details": [f"{g.desc} @ 0x{o:x}" for o, g in patches_to_write],
+        "message": f"Antigravity 2.0 успешно пропатчен ({applied_desc}{ssh_note}{swap_note}).{restart_note}",
+        "details": details,
         "hash_before": hash_before,
         "hash_after": hash_after,
     }
@@ -1548,36 +1820,40 @@ def _patch_ide_companions(main_js_path, force=False, auto_close=False):
             ok_all = False
             details.append(f"extensions/agy/vscode/extension.js: {b_res.get('message', 'ошибка')}")
 
-        if staged_agy_js:
-            sa_res = _patch_extension_js_file(staged_agy_js)
-            if sa_res.get("changed"):
-                any_changed = True
-                details.append("staged _/extensions/agy: защита V3 применена")
-            elif sa_res.get("ok"):
-                details.append("staged _/extensions/agy: уже защищён")
+    if staged_agy_js:
+        sa_res = _patch_extension_js_file(staged_agy_js)
+        if sa_res.get("changed"):
+            any_changed = True
+            details.append("staged _/extensions/agy: защита V3 применена")
+        elif sa_res.get("ok"):
+            details.append("staged _/extensions/agy: уже защищён")
+        else:
+            ok_all = False
+            details.append(f"staged _/extensions/agy: {sa_res.get('message', 'ошибка')}")
 
-        for r_key, r_label in (
-            ("builtin_openssh_js", "extensions/antigravity-remote-openssh"),
-            ("builtin_wsl_js", "extensions/antigravity-remote-wsl"),
-            ("staged_openssh_js", "staged _/antigravity-remote-openssh"),
-            ("staged_wsl_js", "staged _/antigravity-remote-wsl"),
-        ):
-            r_path = comp.get(r_key, "")
-            if not r_path:
-                continue
-            r_res = _patch_remote_bootstrap_file(r_path)
+    for r_key, r_label in (
+        ("builtin_openssh_js", "extensions/antigravity-remote-openssh"),
+        ("builtin_wsl_js", "extensions/antigravity-remote-wsl"),
+        ("staged_openssh_js", "staged _/antigravity-remote-openssh"),
+        ("staged_wsl_js", "staged _/antigravity-remote-wsl"),
+    ):
+        r_path = comp.get(r_key, "")
+        if not r_path:
+            continue
+        r_res = _patch_remote_bootstrap_file(r_path)
+        if r_res.get("status") == "patched":
+            has_remote_patched = True
+        if r_res.get("changed"):
+            any_changed = True
+            details.append(f"{r_label}: автопатч удалённого сервера (SSH/WSL) применён")
+        elif r_res.get("ok"):
             if r_res.get("status") == "patched":
-                has_remote_patched = True
-            if r_res.get("changed"):
-                any_changed = True
-                details.append(f"{r_label}: автопатч удалённого сервера (SSH/WSL) применён")
-            elif r_res.get("ok"):
-                if r_res.get("status") == "patched":
-                    details.append(f"{r_label}: уже защищён")
-            else:
-                ok_all = False
-                details.append(f"{r_label}: {r_res.get('message', 'ошибка')}")
+                details.append(f"{r_label}: уже защищён")
+        else:
+            ok_all = False
+            details.append(f"{r_label}: {r_res.get('message', 'ошибка')}")
 
+    if builtin_agy_js:
         agy_bin = find_gemini_antigravity_binary()
         if agy_bin and os.path.isfile(agy_bin):
             agy_res = _patch_agy_core(agy_bin, force=force, auto_close=auto_close, copy_user_bin=False)
@@ -1677,13 +1953,18 @@ def _patch_ide_core(path, force=False, auto_close=False):
                 except Exception:
                     pass
             _restore_ide_companions(path)
+            rb_note = (
+                "выполнен автоматический откат IDE из бэкапа."
+                if rolled_back
+                else "автоматический откат main.js не выполнен (нет бэкапа или ошибка записи)."
+            )
             return {
                 "ok": False,
                 "changed": False,
                 "closed_for_restart": closed_for_restart,
                 "rolled_back": rolled_back,
                 "status": "error",
-                "message": "Ошибка переподписи codesign на macOS — выполнен автоматический откат IDE из бэкапа.",
+                "message": f"Ошибка переподписи codesign на macOS — {rb_note}",
             }
 
     hash_after = file_hash(path)
@@ -1769,6 +2050,7 @@ def _patch_agy_core(path, force=False, auto_close=False, copy_user_bin=True):
                     _backup_if_needed(path, AGY_BAK_EXT)
                 old_swap = _swap_locked_windows_binary(path, patches)
                 hot_swapped = True
+                mark_hotswap_restart()
                 terminate_processes([proc_name])
                 _remove_old_swap_with_wait(old_swap, max_wait=2.0)
                 break
@@ -1838,6 +2120,7 @@ def _patch_agy_core(path, force=False, auto_close=False, copy_user_bin=True):
                     try:
                         old_swap = _swap_locked_windows_binary(path, patches)
                         hot_swapped = True
+                        mark_hotswap_restart()
                         terminate_processes([proc_name])
                         _remove_old_swap_with_wait(old_swap, max_wait=2.0)
                         break
@@ -1864,12 +2147,17 @@ def _patch_agy_core(path, force=False, auto_close=False, copy_user_bin=True):
             except Exception:
                 pass
         invalidate_scan_cache(path)
+        rb_note = (
+            "выполнен автоматический откат agy из бэкапа."
+            if rolled_back
+            else "автоматический откат не выполнен (нет бэкапа или ошибка записи)."
+        )
         return {
             "ok": False,
             "changed": False,
             "rolled_back": rolled_back,
             "status": "error",
-            "message": "Ошибка переподписи codesign на macOS — выполнен автоматический откат agy из бэкапа.",
+            "message": f"Ошибка переподписи codesign на macOS — {rb_note}",
         }
 
     invalidate_scan_cache(path)
@@ -1978,10 +2266,17 @@ def patch_target(target_id, path=None, force=False, auto_close=False):
 
 def restore_target(target_id, path=None):
     """Non-interactive restore from backup for GUI and CLI."""
+    was_protected = False
     if target_id in TARGET_ORDER:
+        was_protected = target_id in (get_protected_targets() or [])
         # Убираем цель из защиты ДО отката, чтобы Update Guard не перепатчил её обратно
         unmark_target_protected(target_id)
     paths = _resolve_target_paths({target_id: path} if path else None)
+
+    def _finish(result):
+        if target_id in TARGET_ORDER and was_protected and not result.get("ok"):
+            mark_target_protected(target_id)
+        return result
 
     def _restore_file(target_path, bak_ext, resign_bin=False, resign_app=False):
         if not target_path or not os.path.isfile(target_path):
@@ -2009,7 +2304,34 @@ def restore_target(target_id, path=None):
         }
 
     if target_id == "manager":
-        return _restore_file(paths["manager"], MGR_BAK_EXT, resign_bin=True, resign_app=True)
+        res = _restore_file(paths["manager"], MGR_BAK_EXT, resign_bin=True, resign_app=False)
+        ssh_restored = False
+        ssh_restore_err = ""
+        try:
+            ssh_restored = bool(restore_ag2_ssh_remote(paths["manager"]))
+        except (PermissionError, OSError) as e:
+            ssh_restore_err = str(e)
+        if ssh_restored or res.get("ok"):
+            resign_macos_bundle(paths["manager"])
+            invalidate_scan_cache(paths["manager"])
+        if ssh_restore_err:
+            if res.get("ok"):
+                res["ok"] = False
+                res["message"] = (
+                    f"{res['message']} Однако не удалось восстановить SSH Host: {ssh_restore_err}"
+                )
+            else:
+                res["message"] = f"{res['message']} Ошибка восстановления SSH Host: {ssh_restore_err}"
+            return _finish(res)
+        if ssh_restored and not res.get("ok"):
+            return _finish({
+                "ok": True,
+                "changed": True,
+                "message": "SSH Host Antigravity 2.0 восстановлен из бэкапа.",
+            })
+        if ssh_restored:
+            res["message"] = "Antigravity 2.0 (+ SSH Host) восстановлен из бэкапа."
+        return _finish(res)
     if target_id == "ide":
         # Сначала откатываем main.js и вложенные расширения без промежуточной подписи, затем чистим V8-кэш и переподписываем .app один раз
         res = _restore_file(paths["ide"], ".bak", resign_app=False)
@@ -2020,12 +2342,12 @@ def restore_target(target_id, path=None):
                 resign_macos_bundle(paths["ide"])
         if comp_msgs:
             res["details"] = [res["message"]] + comp_msgs
-        return res
+        return _finish(res)
     if target_id == "agy":
         res = _restore_file(paths["agy"], AGY_BAK_EXT, resign_bin=True, resign_app=True)
         if res.get("ok") and os.name == "posix" and paths["agy"]:
             _copy_to_user_bin(paths["agy"])
-        return res
+        return _finish(res)
     if target_id == "vscode":
         res_js = _restore_file(paths["vscode"], VSCODE_BAK_EXT)
         extra_msgs = []
@@ -2049,8 +2371,8 @@ def restore_target(target_id, path=None):
             extra_msgs.append(res_bin["message"])
         if extra_msgs:
             res_js["details"] = [res_js["message"]] + extra_msgs
-        return res_js
-    return {"ok": False, "changed": False, "message": f"Неизвестная цель: {target_id}"}
+        return _finish(res_js)
+    return _finish({"ok": False, "changed": False, "message": f"Неизвестная цель: {target_id}"})
 
 
 def patch_all(auto_close=False):
@@ -2215,26 +2537,9 @@ def is_target_app_running(target_id):
         if not wanted:
             return False
         try:
-            r = subprocess.run(
-                ["tasklist", "/FO", "CSV", "/NH"],
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=6,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
-            )
-            if r.returncode != 0:
-                return False
-            for line in (r.stdout or "").splitlines():
-                line = line.strip()
-                if not line.startswith('"'):
-                    continue
-                img = line.split('"', 2)[1].lower()
-                if img in wanted:
-                    return True
+            return bool(_win32_find_pids_by_name(wanted))
         except Exception:
             return False
-        return False
 
     proc_map = {
         "manager": ("Antigravity", "antigravity"),

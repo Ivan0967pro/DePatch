@@ -33,7 +33,7 @@ from patcher.ide.discovery import (
 )
 
 IDE_RE = re.compile(
-    r"(resetIsTierGCPTos\s*\(\s*\)\s*,\s*)(?:this(?:\.[A-Za-z_$0-9]+)+|[A-Za-z_$][A-Za-z_$0-9]*)\.isGoogleInternal"
+    r"(resetIsTierGCPTos\s*\(\s*\)\s*,\s*)(?:this(?:\.[A-Za-z_$0-9]+)+|[A-Za-z_$][A-Za-z_$0-9]*(?:\.[A-Za-z_$0-9]+)*)\.isGoogleInternal\b(?!\s*=(?!=))"
 )
 IDE_DONE = "resetIsTierGCPTos(),true"
 IDE_DONE_RE = re.compile(r"resetIsTierGCPTos\s*\(\s*\)\s*,\s*true\b")
@@ -283,18 +283,21 @@ def do_patch(main_js_path, show_search_line=False):
         except Exception:
             pass
 
-    hash_after = file_hash(main_js_path)
-    resign_macos_bundle(main_js_path)
-
-    # Для Antigravity IDE v2.8+/v2.9+ дополнительно обрабатываем встроенное расширение extensions/agy,
-    # предзагруженное обновление InnoSetup (_/) и бинарь ~/.gemini/bin/agy (--hub).
+    # Для Antigravity IDE v2.8+/v2.9+/v2.10+ дополнительно обрабатываем встроенное расширение extensions/agy,
+    # предзагруженное обновление InnoSetup (_/) и бинарь ~/.gemini/bin/agy (--hub) ДО переподписи .app-бандла.
+    comp_ok = True
     try:
         from patcher.core.engine import _patch_ide_companions
         comp_res = _patch_ide_companions(main_js_path, force=current_is_patched, auto_close=False)
+        comp_ok = bool(comp_res.get("ok", True))
         for d_line in comp_res.get("details") or []:
             info(f"[IDE v2.8+] {d_line}")
     except Exception as e:
+        comp_ok = False
         warn(f"Дополнительные компоненты IDE v2.8+ не обработаны: {e}")
+
+    resign_macos_bundle(main_js_path)
+    hash_after = file_hash(main_js_path)
 
     panel_rows = [
         ("Цель", os.path.basename(main_js_path)),
@@ -310,7 +313,7 @@ def do_patch(main_js_path, show_search_line=False):
     panel_rows.append(("Время", time.strftime("%H:%M:%S")))
     print_panel("ПАТЧ ЗАВЕРШЁН", panel_rows)
     hint("Перезапустите Antigravity IDE и войдите в аккаунт.")
-    return True
+    return comp_ok
 
 
 def do_restore(main_js_path, show_search_line=False):
@@ -389,15 +392,22 @@ def do_restore(main_js_path, show_search_line=False):
                     pass
             return
 
-    hash_after = file_hash(main_js_path)
-    resign_macos_bundle(main_js_path)
-
     try:
         from patcher.core.engine import _restore_ide_companions
         for d_line in _restore_ide_companions(main_js_path):
             info(f"[IDE откат] {d_line}")
-    except Exception:
-        pass
+    except Exception as e:
+        warn(f"Не удалось откатить дополнительные компоненты IDE: {e}")
+
+    for c in _ide_cache_dirs():
+        try:
+            if os.path.isdir(c):
+                shutil.rmtree(c, ignore_errors=True)
+        except Exception:
+            pass
+
+    resign_macos_bundle(main_js_path)
+    hash_after = file_hash(main_js_path)
 
     panel_rows = [("Цель", os.path.basename(main_js_path))]
     if hash_before and hash_after and hash_before != hash_after:

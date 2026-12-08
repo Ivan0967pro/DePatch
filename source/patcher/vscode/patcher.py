@@ -33,9 +33,10 @@ V3_MARKER = "/*DEPATCH_VSCODE_V3*/"
 V3_SPAWN_MARKER = "/*DEPATCH_VSCODE_V3_SPAWN*/"
 V3_LOG_MARKER = "/*DEPATCH_VSCODE_V3_LOG*/"
 V3_CTX_MARKER = "/*DEPATCH_VSCODE_V3_CTX*/"
-EXT_REV_MARKER = "/*DEPATCH_EXT_REV7*/"
+EXT_REV_MARKER = "/*DEPATCH_EXT_REV8*/"
 REMOTE_V3_MARKER = "# DEPATCH_REMOTE_V3"
 SSH_RELAY_MARKER = "/*DEPATCH_SSH_RELAY_V1*/"
+SSH_RELAY_REV = "/*DEPATCH_SSH_RELAY_REV2*/"
 SSH_STDIN_MARKER = "/*DEPATCH_SSH_STDIN_V1*/"
 
 # v1.12+ (включая встроенное расширение Antigravity IDE v2.8+/v2.9+ и новое расширение VS Code):
@@ -105,10 +106,10 @@ _SSH_STDIN_ANCHOR_RE = re.compile(
     r'(\.opensshProcess\.stdin\.write\s*\(\s*)([A-Za-z_$][A-Za-z0-9_$]*)(\s*\))'
 )
 _SSH_RELAY_BLOCK_RE = re.compile(
-    r"/\*DEPATCH_SSH_RELAY_V1\*/[\s\S]*?/\*END_DEPATCH_SSH_RELAY_V1\*/"
+    r"/\*DEPATCH_SSH_RELAY_V\d+\*/[\s\S]*?/\*END_DEPATCH_SSH_RELAY_V\d+\*/"
 )
 _SSH_STDIN_BLOCK_RE = re.compile(
-    r"/\*DEPATCH_SSH_STDIN_V1\*/[\s\S]*?/\*END_DEPATCH_SSH_STDIN_V1\*/"
+    r"/\*DEPATCH_SSH_STDIN_V\d+\*/[\s\S]*?/\*END_DEPATCH_SSH_STDIN_V\d+\*/"
 )
 
 
@@ -134,8 +135,8 @@ def _build_node_agy_patcher_js():
         'const cacheDir=path.join(os.homedir(),".depatch");'
         'const cacheFile=path.join(cacheDir,"agy_js_cache.json");'
         'const normKey=process.platform==="win32"?path.resolve(__binPath).toLowerCase():path.resolve(__binPath);'
-        'const loadCache=()=>{try{const j=JSON.parse(fs.readFileSync(cacheFile,"utf8"));return j&&j.schema===1&&j.entries?j.entries:{};}catch{return{};}};'
-        'const saveCache=entries=>{try{fs.mkdirSync(cacheDir,{recursive:true});const ks=Object.keys(entries);if(ks.length>24){const slim={};for(const k of ks.slice(-24))slim[k]=entries[k];entries=slim;}const tmp=cacheFile+".tmp."+process.pid;fs.writeFileSync(tmp,JSON.stringify({schema:1,entries}));fs.renameSync(tmp,cacheFile);}catch{}};'
+        'const loadCache=()=>{try{const j=JSON.parse(fs.readFileSync(cacheFile,"utf8"));return j&&j.schema===2&&j.entries?j.entries:{};}catch{return{};}};'
+        'const saveCache=entries=>{try{fs.mkdirSync(cacheDir,{recursive:true});const ks=Object.keys(entries);if(ks.length>24){const slim={};for(const k of ks.slice(-24))slim[k]=entries[k];entries=slim;}const tmp=cacheFile+".tmp."+process.pid;fs.writeFileSync(tmp,JSON.stringify({schema:2,entries}));fs.renameSync(tmp,cacheFile);}catch{}};'
         'const entries=loadCache();'
         'const ce=entries[normKey];'
         'if(ce&&ce.size===st.size&&Math.abs((ce.mtimeMs||0)-st.mtimeMs)<2&&Array.isArray(ce.patches)&&ce.patches.length>0){'
@@ -178,6 +179,7 @@ def _build_node_agy_patcher_js():
         'const mLE=hdr.readUInt32LE(0),mBE=hdr.readUInt32BE(0);'
         'if(mLE===0xfeedfacf)parseMacho(0,fsize);'
         'else if(mBE===0xcafebabe){const nf=hdr.readUInt32BE(4);if(nf>=1&&nf<=16){for(let i=0;i<nf;i++){const eo=8+i*20;if(eo+20>hdr.length)break;const so=hdr.readUInt32BE(eo+8),ss=hdr.readUInt32BE(eo+12);if(so+ss<=fsize)parseMacho(so,ss);}}}'
+        'else if(mBE===0xcafebabf){const nf=hdr.readUInt32BE(4);if(nf>=1&&nf<=16){for(let i=0;i<nf;i++){const eo=8+i*32;if(eo+32>hdr.length)break;const so=Number(hdr.readBigUInt64BE(eo+8)),ss=Number(hdr.readBigUInt64BE(eo+16));if(so+ss<=fsize)parseMacho(so,ss);}}}'
         '}'
         'if(!ranges.length)ranges.push([0,fsize]);'
         'ranges.sort((a,b)=>a[0]-b[0]);'
@@ -198,14 +200,16 @@ def _build_node_agy_patcher_js():
         'const aCliA2U=Buffer.from([0x02,0x20,0x40,0x39]),aCliA2P=Buffer.from([0x22,0x00,0x80,0x52]);'
         'const aCliA4U=Buffer.from([0x04,0x20,0x40,0x39]),aCliA4P=Buffer.from([0x24,0x00,0x80,0x52]);'
         'const aMgrA64U=Buffer.from([0x03,0x20,0x40,0x39]),aMgrA64P=Buffer.from([0x23,0x00,0x80,0x52,0x03,0x20,0x00,0x39]);'
+        'const aOnbA64=Buffer.from([0x24,0x01,0x80,0xd2,0xe5,0x03,0x1f,0xaa,0xe6,0x03,0x1f,0xaa]);'
         'const fCliX64=Buffer.from([0x48,0x85,0xc0,0x90]);'
         'const fMgrX64=Buffer.from([0xc6,0x40,0x08,0x01,0x90,0x90]);'
         'const fOnbX64=Buffer.from([0x90,0x90]);'
         'const fMgrA64=Buffer.from([0x23,0x00,0x80,0x52,0x03,0x20,0x00,0x39]);'
+        'const fOnbA64=Buffer.from([0x1f,0x20,0x03,0xd5]);'
         'const tA1a=Buffer.from([0xe0,0x4b,0x00,0xf9,0xe1,0x33,0x00,0xf9,0xe2,0x43,0x00,0xf9]);'
         'const tA1b=Buffer.from([0xe0,0x4f,0x00,0xf9,0xe1,0x33,0x00,0xf9,0xe2,0x47,0x00,0xf9,0xe3,0x2f,0x00,0xf9]);'
         'const mMgrX64U8=[],mMgrX64P8=[],mMgrX64U32=[],mMgrX64P32=[],mOnbU=[],mOnbP=[];'
-        'const mMgrA64U=[],mMgrA64P=[],mMgrA64UW=[],mMgrA64PW=[];'
+        'const mMgrA64U=[],mMgrA64P=[],mMgrA64UW=[],mMgrA64PW=[],mOnbA64U=[],mOnbA64P=[];'
         'const addMatch=(kind,off,fix)=>{if(kind==="patched"){hadPatched=true;patchedOffs.push({off,fix});}else{hadUnpatched=true;toWrite.push({off,fix});patchedOffs.push({off,fix});}};'
         'for(const[rs,re]of lay.ranges){'
         'const buf=readRange(fd,rs,re-rs);const bl=buf.length;'
@@ -225,6 +229,7 @@ def _build_node_agy_patcher_js():
         'const chkStp=(pos,n)=>pos+8+n*4+4<=bl&&buf[pos+8+n*4]===0x03&&buf[pos+8+n*4+1]===0x10&&buf[pos+8+n*4+2]===0x06&&buf[pos+8+n*4+3]===0xa9;'
         'let i=0;while((i=buf.indexOf(aMgrA64P,i))!==-1){if(chkStp(i,1)||chkStp(i,2))mMgrA64P.push(rs+i);else if(chkStp(i,3))mMgrA64PW.push(rs+i);i++;}'
         'i=0;while((i=buf.indexOf(aMgrA64U,i))!==-1){if(i+16<=bl&&(buf[i+4]&0x1f)===3&&buf[i+7]===0x36){if(chkStp(i,1)||chkStp(i,2))mMgrA64U.push(rs+i);else if(chkStp(i,3))mMgrA64UW.push(rs+i);}i++;}'
+        'i=0;while((i=buf.indexOf(aOnbA64,i))!==-1){if(i+24<=bl&&buf[i+15]>=0x94&&buf[i+15]<=0x97&&buf[i+20]===0xe0&&buf[i+22]>=0x40&&buf[i+22]<=0x7f&&buf[i+23]===0xf9){if(buf[i+16]===0x1f&&buf[i+17]===0x20&&buf[i+18]===0x03&&buf[i+19]===0xd5)mOnbA64P.push(rs+i+16);else if((buf[i+16]&0x1f)===1&&(buf[i+18]<=7||buf[i+18]>=0xf8)&&buf[i+19]===0xb5)mOnbA64U.push(rs+i+16);}i++;}'
         '}'
         '}'
         'if(mMgrX64P8.length)addMatch("patched",mMgrX64P8[0],fMgrX64);'
@@ -237,6 +242,8 @@ def _build_node_agy_patcher_js():
         'else if(mMgrA64UW.length===1)addMatch("unpatched",mMgrA64UW[0],fMgrA64);'
         'if(mOnbP.length)addMatch("patched",mOnbP[0],fOnbX64);'
         'else if(mOnbU.length===1)addMatch("unpatched",mOnbU[0],fOnbX64);'
+        'if(mOnbA64P.length)addMatch("patched",mOnbA64P[0],fOnbA64);'
+        'else if(mOnbA64U.length===1)addMatch("unpatched",mOnbA64U[0],fOnbA64);'
         '}finally{try{fs.closeSync(fd);}catch{}}'
         'if(!patchedOffs.length)return{ok:false,changed:false};'
         'if(!toWrite.length){'
@@ -307,10 +314,10 @@ def _build_hub_diag_helper_js():
         'try{'
         'const __ln=String(__raw||"").replace(/[\\r\\n]+/g," ").trim().slice(0,600);'
         'if(!__ln)return;'
-        'if(/play\\.googleapis\\.com\\/log|falling back to ccpa|cs path \\/usr\\/bin\\/cs|cascadenuxes|listexperiments|you are not logged into antigravity|admin controls not applicable|failed to refresh marketplace|serving the cached copy|linpluginmigration|skipping empty or temp file|remote:listtriggers|remote:listtriggeroptions|remote:listcustomizations|remote:listconversations|oauth2\\/v2\\/userinfo|websocket: close 1005/i.test(__ln))return;'
+        'if(/play\\.googleapis\\.com\\/log|falling back to ccpa|cs path \\/usr\\/bin\\/cs|cascadenuxes|listexperiments|you are not logged into antigravity|admin controls not applicable|failed to refresh marketplace|serving the cached copy|linpluginmigration|skipping empty or temp file|remote:listtriggers|remote:listtriggeroptions|remote:listcustomizations|remote:listconversations|oauth2\\/v2\\/userinfo|websocket: close 1005|invalid rule trigger:|cortex_memory_trigger_unspecified/i.test(__ln))return;'
         'const __now=Date.now();'
         'const __isWarn=/(?:^|:\\s*)W\\d{4}\\s|\\[W\\]\\s/.test(__ln);'
-        'const __isHardErr=/failed to generate content|agent execution terminated|(?:http|status|code)\\s*[:=]?\\s*(?:400|401|403|429|451|500|502|503)\\b|permission_denied|failed_precondition|unauthenticated|resource_exhausted|user location|unsupported_location|location_not_eligible|not_eligible|ineligible|rpc error:/i.test(__ln);'
+        'const __isHardErr=/failed to generate content|agent execution terminated|(?:http|status|code)\\s*[:=]?\\s*(?:400|401|403|429|451|500|502|503)\\b|permission_denied|failed_precondition|unauthenticated|resource_exhausted|user location|unsupported_location|location_not_eligible|not_eligible|ineligible|proxyconnect|rpc error:/i.test(__ln);'
         'if(__isHardErr||(!__isWarn&&/(?:^|:\\s*)[EF]\\d{4}\\s|\\[[EF]\\]\\s|error_code|tls:|x509:|no such host|connection refused|context deadline exceeded/i.test(__ln))){'
         'if(globalThis.__depatchLastErr===__ln&&__now-(globalThis.__depatchLastErrTs||0)<2500)return;'
         'globalThis.__depatchLastErr=__ln;globalThis.__depatchLastErrTs=__now;'
@@ -349,8 +356,9 @@ def _build_hub_diag_helper_js():
         'const start=Math.max(pos,sz-32768);const len=sz-start;'
         'const buf=Buffer.alloc(len);const fd=fs.openSync(fp,"r");let n=0;'
         'try{n=fs.readSync(fd,buf,0,len,start);}finally{try{fs.closeSync(fd);}catch{}}'
-        'offs.set(fp,sz);'
-        'if(n>0){for(const ln of buf.subarray(0,n).toString("utf8").split(/\\r?\\n/)){if(ln.trim()&&typeof globalThis.__depatchEmitHubLine==="function")globalThis.__depatchEmitHubLine(ln);}}'
+        'const sub=buf.subarray(0,n);const lastNl=sub.lastIndexOf(10);'
+        'if(lastNl>=0){offs.set(fp,start+lastNl+1);for(const ln of sub.subarray(0,lastNl).toString("utf8").split(/\\r?\\n/)){if(ln.trim()&&typeof globalThis.__depatchEmitHubLine==="function")globalThis.__depatchEmitHubLine(ln);}}'
+        'else if(n===32768){offs.set(fp,start+n);}'
         '}catch{}'
         '}'
         '}catch{}'
@@ -395,33 +403,37 @@ def _build_prepare_spawn_js():
         '});'
         'if(!tcpAlive)return;'
         'if(!globalThis.__depatchBridgePort){'
-        'const gRe=/^(?:(?:daily-|autopush-|staging-)?cloudcode-pa\\.googleapis\\.com|generativelanguage\\.googleapis\\.com|aicode\\.googleapis\\.com|antigravity[a-z0-9-]*\\.googleapis\\.com|(?:[a-z0-9-]+\\.)?antigravity\\.google|antigravity-[a-z0-9-]+\\.run\\.app)$/i;'
+        'const gRe=/^(?:(?:daily-|autopush-|staging-)?cloudcode-pa\\.googleapis\\.com|generativelanguage\\.googleapis\\.com|aicode\\.googleapis\\.com|antigravity[a-z0-9-]*\\.googleapis\\.com|(?:[a-z0-9-]+\\.)?antigravity\\.google|antigravity-[a-z0-9-]+(?:\\.[a-z0-9-]+)?\\.run\\.app)$/i;'
         'await new Promise(res=>{'
         'const srv=http.createServer((q,s)=>{try{s.writeHead(405);s.end();}catch{}});'
         'srv.on("connect",(req,cSock,head)=>{'
-        'const m=/^([A-Za-z0-9.-]+):(\\d+)$/.exec(String(req.url||"").trim());'
-        'const host=m?m[1].toLowerCase():"";'
-        'const port=m?Number(m[2]):0;'
+        'let clientClosed=false;'
+        'cSock.on("error",()=>{clientClosed=true;});cSock.on("close",()=>{clientClosed=true;});'
+        'const m=/^(?:\\[([0-9a-fA-F:]+)\\]|([A-Za-z0-9.-]+)):(\\d+)$/.exec(String(req.url||"").trim());'
+        'const host=m?(m[1]||m[2]).toLowerCase():"";'
+        'const port=m?Number(m[3]):0;'
         'if(!host||port<=0||port>65535){try{cSock.write("HTTP/1.1 400 Bad Request\\r\\n\\r\\n");cSock.destroy();}catch{}return;}'
-        'const directConnect=()=>{const dSock=net.connect({host,port},()=>{'
+        'const directConnect=()=>{if(clientClosed||cSock.destroyed)return;const dSock=net.connect({host,port},()=>{'
+        'if(clientClosed||cSock.destroyed){try{dSock.destroy();}catch{}return;}'
         'try{cSock.setNoDelay(true);dSock.setNoDelay(true);cSock.setKeepAlive(true,30000);dSock.setKeepAlive(true,30000);'
         'cSock.write("HTTP/1.1 200 Connection Established\\r\\n\\r\\n");if(head&&head.length)dSock.write(head);cSock.pipe(dSock);dSock.pipe(cSock);}catch{try{dSock.destroy();cSock.destroy();}catch{}}'
         '});dSock.on("error",()=>{try{cSock.destroy();}catch{}});dSock.on("close",()=>{try{cSock.destroy();}catch{}});cSock.on("error",()=>{try{dSock.destroy();}catch{}});cSock.on("close",()=>{try{dSock.destroy();}catch{}});};'
         'if(!((port===443||port===80)&&gRe.test(host))){directConnect();return;}'
         'const up=readPort()||rPort;'
-        'let done=false;'
+        'let connected=false,fellBack=false;'
+        'const fallback=()=>{if(fellBack||connected)return;fellBack=true;try{uSock.destroy();}catch{}directConnect();};'
         'const uSock=net.connect({host:"127.0.0.1",port:up},()=>{'
-        'if(done){try{uSock.destroy();}catch{}return;}'
-        'done=true;uSock.setTimeout(0);'
+        'if(fellBack||clientClosed||cSock.destroyed){try{uSock.destroy();}catch{}return;}'
+        'connected=true;uSock.setTimeout(0);'
         'try{cSock.setNoDelay(true);uSock.setNoDelay(true);cSock.setKeepAlive(true,30000);uSock.setKeepAlive(true,30000);'
         'uSock.write("CONNECT "+host+":"+port+" HTTP/1.1\\r\\nHost: "+host+":"+port+"\\r\\n\\r\\n");'
         'if(head&&head.length)uSock.write(head);cSock.pipe(uSock);uSock.pipe(cSock);}catch{try{uSock.destroy();cSock.destroy();}catch{}}'
         '});'
-        'uSock.setTimeout(1500,()=>{if(!done){done=true;try{uSock.destroy();}catch{}directConnect();}});'
-        'uSock.on("error",()=>{if(!done){done=true;try{uSock.destroy();}catch{}directConnect();}else{try{cSock.destroy();}catch{}}});'
-        'uSock.on("close",()=>{if(done){try{cSock.destroy();}catch{}}});'
-        'cSock.on("error",()=>{try{uSock.destroy();}catch{}});'
-        'cSock.on("close",()=>{try{uSock.destroy();}catch{}});'
+        'uSock.setTimeout(1500,fallback);'
+        'uSock.on("error",()=>{if(!connected)fallback();else{try{cSock.destroy();}catch{}}});'
+        'uSock.on("close",()=>{if(connected&&!fellBack){try{cSock.destroy();}catch{}}});'
+        'cSock.on("error",()=>{clientClosed=true;try{uSock.destroy();}catch{}});'
+        'cSock.on("close",()=>{clientClosed=true;try{uSock.destroy();}catch{}});'
         '});'
         'srv.on("error",()=>res(0));'
         'srv.listen(0,"127.0.0.1",()=>{try{srv.unref();}catch{}const a=srv.address();globalThis.__depatchBridgePort=a&&typeof a==="object"?a.port:0;res(globalThis.__depatchBridgePort);});'
@@ -429,8 +441,10 @@ def _build_prepare_spawn_js():
         '}'
         'if(globalThis.__depatchBridgePort>0){'
         'const pUrl="http://127.0.0.1:"+globalThis.__depatchBridgePort;'
-        'env.HTTPS_PROXY=pUrl;env.https_proxy=pUrl;env.HTTP_PROXY=pUrl;env.http_proxy=pUrl;'
-        'env.NO_PROXY="localhost,127.0.0.1,::1";env.no_proxy="localhost,127.0.0.1,::1";'
+        'env.HTTPS_PROXY=pUrl;env.https_proxy=pUrl;'
+        'const curNp=String(env.NO_PROXY||env.no_proxy||"").split(",").map(s=>s.trim()).filter(Boolean);'
+        'for(const h of["localhost","127.0.0.1","::1"]){if(!curNp.includes(h))curNp.push(h);}'
+        'const npStr=curNp.join(",");env.NO_PROXY=npStr;env.no_proxy=npStr;'
         'try{fs.mkdirSync(dpDir,{recursive:true});fs.writeFileSync(path.join(dpDir,"hub_relay_active"),String(process.pid));}catch{}'
         'const msg="[DePatch] SSH API tunnel active for remote agy --hub ("+pUrl+")";'
         'try{if(__out&&typeof __out.appendLine==="function")__out.appendLine(msg);}catch{}'
@@ -495,7 +509,7 @@ def _build_v3_ctx_inject(arg_var):
         'console.error("[HUB STDERR] Agent execution terminated due to error (cascade="+__id.slice(0,8)+", steps="+__steps+")");'
         '}}else if(__run&&!__prev.run){'
         'globalThis.__depatchEmitHubLine("SEND_USER_CASCADE_MESSAGE (cascade="+__id.slice(0,8)+")");'
-        '}else if(!__run&&__prev.run&&!__isErr){'
+        '}else if(!__run&&__prev.run&&!__isErr&&__tr!==2&&!String(__tr||"").toUpperCase().includes("CANCEL")){'
         'globalThis.__depatchEmitHubLine("v1internal:streamGenerateContent (turn completed)");'
         '}'
         '__dpMap.set(__id,{tr:__tr,steps:__steps,run:__run});'
@@ -512,24 +526,30 @@ def _build_local_ssh_relay_inject(args_var):
     мог выходить в Google CloudCode через активный VPN на локальном ПК.
     """
     return (
-        f'{SSH_RELAY_MARKER}try{{'
+        f'{SSH_RELAY_MARKER}{SSH_RELAY_REV}try{{'
         'if(typeof globalThis.__depatchEnsureLocalRelay!=="function"){'
-        'globalThis.__depatchEnsureLocalRelay=async function(){'
+        'globalThis.__depatchEnsureLocalRelay=function(){'
         'if(globalThis.__depatchLocalRelayPort&&globalThis.__depatchLocalRelaySrv&&globalThis.__depatchLocalRelaySrv.listening)'
-        'return globalThis.__depatchLocalRelayPort;'
+        'return Promise.resolve(globalThis.__depatchLocalRelayPort);'
+        'if(globalThis.__depatchLocalRelayPromise)return globalThis.__depatchLocalRelayPromise;'
         'const http=require("http"),net=require("net");'
-        'return await new Promise(res=>{'
+        'globalThis.__depatchLocalRelayPromise=new Promise(res=>{'
         'const srv=http.createServer((q,s)=>{try{s.writeHead(405);s.end();}catch{}});'
-        'const refreshWinProxy=()=>{if(process.platform!=="win32")return;const now=Date.now();const st=globalThis.__depatchWinProxy||(globalThis.__depatchWinProxy={val:"",ts:0,busy:false});if(st.busy||now-st.ts<60000)return;st.busy=true;try{require("child_process").execFile("reg",["query","HKCU\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings"],{encoding:"utf8",timeout:600,windowsHide:true},(err,out)=>{st.busy=false;st.ts=Date.now();let val="";if(!err&&out){const en=/ProxyEnable\\s+REG_DWORD\\s+0x([0-9a-f]+)/i.exec(out);const sv=/ProxyServer\\s+REG_SZ\\s+([^\\r\\n]+)/i.exec(out);if(en&&parseInt(en[1],16)===1&&sv&&sv[1].trim()){let raw=sv[1].trim();if(raw.includes("=")){const ps=raw.split(";").map(s=>s.trim());const hp=ps.find(s=>/^https=/i.test(s))||ps.find(s=>/^http=/i.test(s))||"";raw=hp?hp.replace(/^https?=/i,""):"";}if(raw&&!/^socks/i.test(raw))val=/^https?:\\/\\//i.test(raw)?raw:"http://"+raw;}}st.val=val;});}catch{st.busy=false;}};'
+        'const refreshWinProxy=()=>{if(process.platform!=="win32")return;const now=Date.now();const st=globalThis.__depatchWinProxy||(globalThis.__depatchWinProxy={val:"",ts:0,busy:false});if(st.busy||now-st.ts<60000)return;st.busy=true;try{require("child_process").execFile("reg",["query","HKCU\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings"],{encoding:"utf8",timeout:1200,windowsHide:true},(err,out)=>{st.busy=false;if(err||!out){st.ts=Date.now()-50000;return;}st.ts=Date.now();let val="";const en=/(?:^|\\r?\\n)[ \\t]+ProxyEnable\\s+REG_DWORD\\s+0x([0-9a-f]+)/i.exec(out);const sv=/(?:^|\\r?\\n)[ \\t]+ProxyServer\\s+REG_(?:EXPAND_)?SZ\\s+([^\\r\\n]+)/i.exec(out);if(en&&parseInt(en[1],16)!==0&&sv&&sv[1].trim()){let raw=sv[1].trim();if(raw.includes("=")){const ps=raw.split(";").map(s=>s.trim()).filter(Boolean);const pick=rx=>{const hit=ps.find(s=>rx.test(s));return hit?hit.replace(rx,"").trim():"";};raw=pick(/^https\\s*=\\s*/i)||pick(/^http\\s*=\\s*/i)||"";}if(raw&&!/^socks/i.test(raw))val=/^https?:\\/\\//i.test(raw)?raw:"http://"+raw;}st.val=val;});}catch{st.busy=false;}};'
         'refreshWinProxy();'
         'srv.on("connect",(req,cSock,head)=>{'
+        'let clientClosed=false,activePreq=null;'
+        'const onGone=()=>{clientClosed=true;if(activePreq){try{activePreq.destroy();}catch{}activePreq=null;}};'
+        'cSock.on("error",onGone);cSock.on("close",onGone);'
         'const m=/^([A-Za-z0-9.-]+):(\\d+)$/.exec(String(req.url||"").trim());'
         'const host=m?m[1].toLowerCase():"";'
         'const port=m?Number(m[2]):0;'
-        'if(!host||!(port===443||port===80)||!/(?:^|\\.)(?:googleapis\\.com|google\\.com|gstatic\\.com|googleusercontent\\.com|gvt1\\.com|antigravity\\.google|run\\.app|pki\\.goog)$/i.test(host)){'
+        'const okHost=/(?:^|\\.)(?:googleapis\\.com|google\\.com|gstatic\\.com|googleusercontent\\.com|gvt1\\.com|antigravity\\.google|pki\\.goog)$/i.test(host)||/^antigravity-[a-z0-9-]+(?:\\.[a-z0-9-]+)?\\.run\\.app$/i.test(host);'
+        'if(!host||!(port===443||port===80)||!okHost){'
         'try{cSock.write("HTTP/1.1 403 Forbidden\\r\\n\\r\\n");cSock.destroy();}catch{}return;'
         '}'
-        'const direct=()=>{const up=net.connect({host,port},()=>{'
+        'const direct=()=>{if(clientClosed||cSock.destroyed)return;const up=net.connect({host,port},()=>{'
+        'if(clientClosed||cSock.destroyed){try{up.destroy();}catch{}return;}'
         'try{cSock.setNoDelay(true);up.setNoDelay(true);cSock.setKeepAlive(true,30000);up.setKeepAlive(true,30000);}catch{}'
         'try{cSock.write("HTTP/1.1 200 Connection Established\\r\\n\\r\\n");if(head&&head.length)up.write(head);up.pipe(cSock);cSock.pipe(up);}catch{try{up.destroy();cSock.destroy();}catch{}}'
         '});'
@@ -543,30 +563,36 @@ def _build_local_ssh_relay_inject(args_var):
         'if(/^http:\\/\\//i.test(envP)){'
         'try{'
         'const pu=new URL(envP);'
+        'const pHost=pu.hostname.replace(/^\\[|\\]$/g,"");'
         'const pPort=Number(pu.port)||80;'
         'const ownPort=globalThis.__depatchLocalRelayPort||0;'
-        'if((pu.hostname==="127.0.0.1"||pu.hostname==="localhost")&&pPort===ownPort){direct();return;}'
-        'const preq=http.request({host:pu.hostname,port:pPort,method:"CONNECT",path:host+":"+port,headers:{Host:host+":"+port}});'
+        'if((pHost==="127.0.0.1"||pHost==="localhost"||pHost==="::1")&&pPort===ownPort){direct();return;}'
+        'const hdrs={Host:host+":"+port};'
+        'if(pu.username||pu.password){hdrs["Proxy-Authorization"]="Basic "+Buffer.from(decodeURIComponent(pu.username)+":"+decodeURIComponent(pu.password)).toString("base64");}'
+        'const preq=http.request({host:pHost,port:pPort,method:"CONNECT",path:host+":"+port,headers:hdrs});'
+        'activePreq=preq;'
         'let handled=false;'
+        'preq.setTimeout(3000,()=>{if(!handled){handled=true;activePreq=null;try{preq.destroy();}catch{}direct();}});'
         'preq.on("connect",(pres,psock,phead)=>{'
-        'handled=true;'
+        'handled=true;activePreq=null;'
+        'if(clientClosed||cSock.destroyed){try{psock.destroy();}catch{}return;}'
         'if(pres.statusCode===200){'
         'try{cSock.setNoDelay(true);psock.setNoDelay(true);cSock.write("HTTP/1.1 200 Connection Established\\r\\n\\r\\n");if(phead&&phead.length)cSock.write(phead);if(head&&head.length)psock.write(head);psock.pipe(cSock);cSock.pipe(psock);}catch{try{psock.destroy();cSock.destroy();}catch{}}'
         'psock.on("error",()=>{try{cSock.destroy();}catch{}});psock.on("close",()=>{try{cSock.destroy();}catch{}});cSock.on("error",()=>{try{psock.destroy();}catch{}});cSock.on("close",()=>{try{psock.destroy();}catch{}});'
         '}else{try{psock.destroy();}catch{}direct();}'
         '});'
-        'preq.on("error",()=>{if(!handled){handled=true;direct();}});'
+        'preq.on("error",()=>{if(!handled){handled=true;activePreq=null;direct();}});'
         'preq.end();return;'
         '}catch{}'
         '}'
         'direct();'
         '});'
-        'srv.on("error",()=>res(0));'
-        'srv.listen(0,"127.0.0.1",()=>{try{srv.unref();}catch{}const a=srv.address();globalThis.__depatchLocalRelaySrv=srv;globalThis.__depatchLocalRelayPort=a&&typeof a==="object"?a.port:0;res(globalThis.__depatchLocalRelayPort);});'
-        '});};}'
+        'srv.on("error",()=>{globalThis.__depatchLocalRelayPromise=null;res(0);});'
+        'srv.listen(0,"127.0.0.1",()=>{try{srv.unref();}catch{}const a=srv.address();globalThis.__depatchLocalRelaySrv=srv;globalThis.__depatchLocalRelayPort=a&&typeof a==="object"?a.port:0;globalThis.__depatchLocalRelayPromise=null;res(globalThis.__depatchLocalRelayPort);});'
+        '});return globalThis.__depatchLocalRelayPromise;};}'
         'const __dpLocalPort=await globalThis.__depatchEnsureLocalRelay();'
         'if(__dpLocalPort>0){'
-        'const __dpRemPort=43100+Math.floor(Math.random()*800);'
+        'const __dpRemPort=40000+Math.floor(Math.random()*20000);'
         f'{args_var}.push("-o","ExitOnForwardFailure=no","-R","127.0.0.1:"+__dpRemPort+":127.0.0.1:"+__dpLocalPort);'
         'globalThis.__depatchSshEnvPrefix="DEPATCH_SSH_RELAY_PORT=\\""+__dpRemPort+"\\"\\n";'
         'try{this.logger&&this.logger.info("[DePatch] SSH API relay ready: local 127.0.0.1:"+__dpLocalPort+" <- remote 127.0.0.1:"+__dpRemPort);}catch{}'
@@ -768,7 +794,7 @@ function patchExtJs(p){
   if(!cur.includes(V2M)&&cur.includes(V3M)&&(!SPAWN_RE.test(cur)||(cur.includes(V3SM)&&cur.includes(REVM)))&&(!LOG_RE.test(cur)||cur.includes(V3LM))&&(!CTX_RE.test(cur)||cur.includes(V3CM)))return false;
   const bak=p+".vscodebak";
   let base=cur;
-  if(fs.existsSync(bak)){
+  if(hasAny(cur)&&fs.existsSync(bak)){
     const btxt=fs.readFileSync(bak,"utf8");
     if(!hasAny(btxt))base=btxt;
   }else if(!hasAny(cur)){
@@ -925,7 +951,7 @@ def is_remote_bootstrap_patched(content):
     ):
         return False
     if _SSH_ARGS_ANCHOR_RE.search(content):
-        if SSH_RELAY_MARKER not in content:
+        if SSH_RELAY_MARKER not in content or SSH_RELAY_REV not in content or "/*END_DEPATCH_SSH_RELAY_V1*/" not in content:
             return False
         if _SSH_STDIN_ANCHOR_RE.search(content) and SSH_STDIN_MARKER not in content:
             return False
@@ -936,7 +962,10 @@ def can_patch_remote_bootstrap_js(content):
     """True, если файл содержит поддерживаемый якорь SSH/WSL bootstrap-скрипта (или уже пропатчен)."""
     if not content:
         return False
-    return is_remote_bootstrap_patched(content) or (_REMOTE_ANCHOR_ESCAPED in content) or (_REMOTE_ANCHOR_RAW in content)
+    if is_remote_bootstrap_patched(content):
+        return True
+    stripped = strip_remote_bootstrap_markers(content)
+    return (_REMOTE_ANCHOR_ESCAPED in stripped) or (_REMOTE_ANCHOR_RAW in stripped)
 
 
 def strip_remote_bootstrap_markers(content):
