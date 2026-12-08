@@ -123,11 +123,13 @@ def _print_help():
 
 def _windows_targets_require_admin():
     """Возвращает True, только если хотя бы одна найденная цель лежит в системном каталоге Windows."""
+    import ntpath
+
     sys_roots = []
     for var in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData", "WINDIR"):
         raw = os.environ.get(var, "").strip()
         if raw:
-            norm = os.path.normcase(os.path.abspath(raw)).rstrip("\\/") + os.sep
+            norm = ntpath.normcase(ntpath.normpath(raw)).rstrip("\\/") + "\\"
             if norm not in sys_roots:
                 sys_roots.append(norm)
     if not sys_roots:
@@ -140,7 +142,7 @@ def _windows_targets_require_admin():
     for p in (paths or {}).values():
         if not p:
             continue
-        np = os.path.normcase(os.path.abspath(str(p)))
+        np = ntpath.normcase(ntpath.normpath(str(p)))
         if any(np.startswith(root) for root in sys_roots):
             return True
     return False
