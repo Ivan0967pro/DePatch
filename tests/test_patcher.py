@@ -33,7 +33,7 @@ class DummyGate:
 class TestConstantsAndAtomic(unittest.TestCase):
     def test_versions(self):
         self.assertEqual(constants.APP_NAME, "DePatch")
-        self.assertEqual(constants.VERSION, "1.5.0")
+        self.assertEqual(constants.VERSION, "1.6.0")
         self.assertEqual(constants.MIN_AG_VERSION, "2.5.5")
         self.assertEqual(constants.MIN_ANTIGRAVITY_VERSION, "2.15.0")
 
@@ -3588,6 +3588,187 @@ class TestAuditAndMacOSFixes(unittest.TestCase):
             self.assertEqual(popen_calls[0][0], [str(mac_bin)])
             self.assertEqual(popen_calls[0][1]["env"].get("DEPATCH_RELAUNCH"), "1")
             self.assertEqual(popen_calls[0][1]["env"].get("PYINSTALLER_RESET_ENVIRONMENT"), "1")
+
+    def test_v240_x64_manager_gates_resolve_patch_and_verify(self):
+        import io
+        from patcher.agy import patcher as agy_patcher
+        from patcher.core import engine
+        from patcher.manager import patcher as mgr_patcher
+
+        self.assertGreaterEqual(engine._DISK_CACHE_SCHEMA, 3)
+
+        # Synthetic x64 .text buffer containing all 5 v2.40.0 manager gates
+        buf = bytearray(0x600)
+        # 1) MANAGER_GATE_X64_DISP32
+        g1 = b"\x80\x78\x08\x00\x74\x47\x48\x8b\x94\x24\x90\x00\x00\x00\x48\x89\x50\x60"
+        # 2) ONBOARD_GATE_X64_JE (4-byte nop + call + test rbx,rbx + je rel8)
+        g2 = b"\xbe\x09\x00\x00\x00\x45\x31\xc0\x45\x31\xc9\x0f\x1f\x40\x00\xe8\x9b\x51\xfa\xff\x48\x85\xdb\x74\x7d"
+        # 3) UNIFIED_LOGIN_GATE_X64
+        g3 = b"\x81\x38true\x75\x07\xb8\x01\x00\x00\x00\xc9\xc3\x31\xc0\xc9\xc3\x0f\xb6\x44\x24\x20\xc9\xc3"
+        # 4) FREE_TIER_GATE_X64
+        g4 = (
+            b"\x48\x85\xc0\x74\x0a\x48\x8b\x50\x10\x48\x8b\x70\x18\xeb\x04\x31\xf6\x31\xd2\x31\xff"
+            b"\xeb\x03\x48\xff\xc7\x48\x39\xfe\x7e\x47\x4c\x8b\x04\xfa\x4d\x85\xc0"
+        )
+        # 5) CONSUMER_ONBOARD_GATE_X64
+        g5 = b"\xbe\x09\x00\x00\x00\x45\x31\xc0\x45\x31\xc9\xe8\xe1\xe6\xfa\xff\x90\x48\x85\xdb\x75\x60\x48\x85\xc0"
+
+        for off, blob in ((0x40, g1), (0x100, g2), (0x180, g3), (0x200, g4), (0x280, g5)):
+            buf[off : off + len(blob)] = blob
+
+        overall, p_kind, matches = mgr_patcher.resolve_manager_gates(bytes(buf))
+        self.assertEqual(overall, "unpatched")
+        self.assertEqual(p_kind, "unpatched")
+        descs = [g.desc for _k, _o, g in matches]
+        self.assertEqual(
+            descs,
+            [
+                "hasValidAuth=true (x64, disp32)",
+                "onboardUser bypass (x64, je->jmp)",
+                "unifiedLogin=false (x64)",
+                "freeTierEligibility=ok (x64)",
+                "onboardConsumer bypass (x64)",
+            ],
+        )
+        for d in descs:
+            self.assertIn(d, agy_patcher._ALL_AGY_CONCRETE_GATES)
+
+        # Verify hints before patching
+        bio = io.BytesIO(buf)
+        for kind, off, g in matches:
+            self.assertEqual(kind, "unpatched")
+            self.assertEqual(g.verify_at_offset(bio, off), "unpatched")
+            buf[off : off + len(g.fix)] = g.fix
+
+        overall2, p_kind2, matches2 = mgr_patcher.resolve_manager_gates(bytes(buf))
+        self.assertEqual(overall2, "patched")
+        self.assertEqual(p_kind2, "patched")
+        self.assertEqual(len(matches2), 5)
+        bio2 = io.BytesIO(buf)
+        for kind, off, g in matches2:
+            self.assertEqual(kind, "patched")
+            self.assertEqual(g.verify_at_offset(bio2, off), "patched")
+
+    def test_v240_linux_nonop_gates_and_remote_elf_patcher_and_self_update_150_to_160(self):
+        import hashlib
+        import struct
+        import subprocess
+        from patcher.manager import patcher as mgr_patcher
+        from patcher.manager import remote_patcher
+        from patcher.utils import update as update_utils
+
+        # 1) Verify Linux/macOS x64 no-nop variants & remote ELF64 patcher script on synthetic ELF64 x64
+        text_off, text_sz = 0x100, 0x400
+        elf = bytearray(text_off + text_sz)
+        elf[0:4] = b"\x7fELF"
+        elf[4] = 2  # ELFCLASS64
+        elf[5] = 1  # ELFDATA2LSB
+        struct.pack_into("<H", elf, 18, 62)  # EM_X86_64
+        struct.pack_into("<Q", elf, 32, 64)  # e_phoff
+        struct.pack_into("<H", elf, 54, 56)  # e_phentsize
+        struct.pack_into("<H", elf, 56, 1)  # e_phnum
+        # PT_LOAD (1), PF_X|PF_R (5), p_offset=text_off, p_filesz=text_sz
+        struct.pack_into("<II", elf, 64, 1, 5)
+        struct.pack_into("<Q", elf, 64 + 8, text_off)
+        struct.pack_into("<Q", elf, 64 + 32, text_sz)
+
+        g1 = b"\x80\x78\x08\x00\x74\x47\x48\x8b\x94\x24\x90\x00\x00\x00\x48\x89\x50\x60"
+        g2_nonop = b"\xbe\x09\x00\x00\x00\x45\x31\xc0\x45\x31\xc9\xe8\x11\x22\x33\x44\x48\x85\xdb\x74\x7d"
+        g3 = b"\x81\x38true\x75\x07\xb8\x01\x00\x00\x00\xc9\xc3\x31\xc0\xc9\xc3\x0f\xb6\x44\x24\x28\xc9\xc3"
+        g4_flex = (
+            b"\x48\x85\xc0\x74\x0a\x48\x8b\x50\x10\x48\x8b\x70\x18\xeb\x04\x31\xf6\x31\xd2\x31\xff"
+            b"\xeb\x03\x48\xff\xc7\x48\x39\xfe\x7e\x49\x4c\x8b\x04\xfa\x4d\x85\xc0"
+        )
+        g5_nonop = b"\xbe\x09\x00\x00\x00\x45\x31\xc0\x45\x31\xc9\xe8\xaa\xbb\xcc\xdd\x48\x85\xdb\x75\x60\x48\x85\xc0"
+
+        for rel_off, blob in ((0x20, g1), (0x80, g2_nonop), (0x100, g3), (0x180, g4_flex), (0x220, g5_nonop)):
+            elf[text_off + rel_off : text_off + rel_off + len(blob)] = blob
+
+        overall, _pk, matches = mgr_patcher.resolve_manager_gates(bytes(elf))
+        self.assertEqual(overall, "unpatched")
+        self.assertEqual(len(matches), 5)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            elf_path = Path(tmp) / "language_server"
+            elf_path.write_bytes(elf)
+            script_path = Path(tmp) / "remote_patch.py"
+            script_path.write_text(remote_patcher._REMOTE_ELF_PATCHER_SOURCE, encoding="utf-8")
+            r1 = subprocess.run([sys.executable, str(script_path), str(elf_path)], capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 10, r1.stdout + r1.stderr)
+            self.assertIn("5 gate(s)", r1.stdout)
+            ov_after, _, m_after = mgr_patcher.resolve_manager_gates(elf_path.read_bytes())
+            self.assertEqual(ov_after, "patched")
+            self.assertEqual(len(m_after), 5)
+            # Re-running remote patcher is idempotent (exit 0)
+            r2 = subprocess.run([sys.executable, str(script_path), str(elf_path)], capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+
+        # 2) Verify cross-OS self-updater selection & version comparison from v1.5.0 -> v1.6.0
+        self.assertTrue(update_utils._is_newer_version("v1.6.0", "1.5.0"))
+        self.assertFalse(update_utils._is_newer_version("v1.6.0", "1.6.0"))
+        rel_160 = {
+            "tag": "v1.6.0",
+            "from_redirect": False,
+            "assets": [
+                {"name": "DePatch_v1.6.0_Windows_x64.exe", "url": "https://example.com/v1.6.0/DePatch_v1.6.0_Windows_x64.exe", "size": 15000000},
+                {"name": "DePatch_v1.6.0_Windows_arm64.exe", "url": "https://example.com/v1.6.0/DePatch_v1.6.0_Windows_arm64.exe", "size": 15000000},
+                {"name": "DePatch_v1.6.0_Linux_x64", "url": "https://example.com/v1.6.0/DePatch_v1.6.0_Linux_x64", "size": 15000000},
+                {"name": "DePatch_v1.6.0_Linux_arm64", "url": "https://example.com/v1.6.0/DePatch_v1.6.0_Linux_arm64", "size": 15000000},
+                {"name": "DePatch_v1.6.0_macOS", "url": "https://example.com/v1.6.0/DePatch_v1.6.0_macOS", "size": 25000000},
+                {"name": "SHA256SUMS.txt", "url": "https://example.com/v1.6.0/SHA256SUMS.txt", "size": 512},
+            ],
+        }
+        for plat, mach, want in (
+            ("win32", "AMD64", "DePatch_v1.6.0_Windows_x64.exe"),
+            ("win32", "ARM64", "DePatch_v1.6.0_Windows_arm64.exe"),
+            ("linux", "x86_64", "DePatch_v1.6.0_Linux_x64"),
+            ("linux", "aarch64", "DePatch_v1.6.0_Linux_arm64"),
+            ("darwin", "arm64", "DePatch_v1.6.0_macOS"),
+            ("darwin", "x86_64", "DePatch_v1.6.0_macOS"),
+        ):
+            asset, sums_url = update_utils.select_release_asset(rel_160, sys_platform=plat, machine=mach)
+            self.assertIsNotNone(asset, (plat, mach))
+            self.assertEqual(asset["name"], want)
+            self.assertTrue(sums_url and sums_url.endswith("SHA256SUMS.txt"))
+
+        # Verify Linux frozen self-update succeeds cleanly with SHA-256 verification and relaunch
+        with tempfile.TemporaryDirectory() as tmp:
+            lin_bin = Path(tmp) / "DePatch_Linux_x64"
+            lin_bin.write_bytes(b"OLD_LINUX_BIN")
+            new_payload = b"NEW_LINUX_160" * 60000
+            new_sha = hashlib.sha256(new_payload).hexdigest()
+            popen_calls = []
+
+            def _fake_dl(_url, dst, **_kw):
+                Path(dst).write_bytes(new_payload)
+                return len(new_payload), new_sha
+
+            with (
+                mock.patch.object(update_utils, "VERSION", "1.5.0"),
+                mock.patch.object(update_utils.sys, "frozen", True, create=True),
+                mock.patch.object(update_utils.sys, "executable", str(lin_bin)),
+                mock.patch.object(update_utils.sys, "platform", "linux"),
+                mock.patch.object(update_utils.os, "name", "posix"),
+                mock.patch.object(update_utils.platform, "machine", return_value="x86_64"),
+                mock.patch.object(update_utils, "cleanup_stale_update_files"),
+                mock.patch.object(update_utils, "_download_file", side_effect=_fake_dl),
+                mock.patch.object(update_utils, "_fetch_expected_sha256", return_value=new_sha),
+                mock.patch.object(update_utils, "_write_installed_release_tag"),
+                mock.patch.object(update_utils, "sync_desktop_shortcuts"),
+                mock.patch("patcher.utils.file.fix_posix_permissions"),
+                mock.patch("patcher.core.guard.append_guard_log"),
+                mock.patch("patcher.core.guard._stop_running_guard"),
+                mock.patch.object(update_utils.os, "chmod"),
+                mock.patch.object(update_utils.subprocess, "Popen", side_effect=lambda cmd, **kw: popen_calls.append((cmd, kw)) or mock.MagicMock()),
+            ):
+                upd_res = update_utils.perform_self_update(release_info=rel_160)
+
+            self.assertTrue(upd_res["ok"], upd_res)
+            self.assertTrue(upd_res["updated"])
+            self.assertTrue(upd_res["restart_required"])
+            self.assertEqual(lin_bin.read_bytes(), new_payload)
+            self.assertEqual(popen_calls[0][0], [str(lin_bin)])
+            self.assertEqual(popen_calls[0][1]["env"].get("DEPATCH_RELAUNCH"), "1")
 
 
 if __name__ == "__main__":

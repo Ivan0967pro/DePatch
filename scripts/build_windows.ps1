@@ -73,6 +73,7 @@ try {
         --windowed `
         --icon=icon.ico `
         --add-data "icon.ico;." `
+        --add-data "patcher/flow/extension;patcher/flow/extension" `
         --name=$OutputName `
         --noupx `
         --clean `

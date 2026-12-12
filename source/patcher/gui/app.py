@@ -633,9 +633,9 @@ def run_gui(skip_update_check=False, _test_hook=None):
             scr_w = self.root.winfo_screenwidth()
             scr_h = self.root.winfo_screenheight()
             win_w = min(int(790 * dpi_scale), int(scr_w * 0.92))
-            win_h = min(int(770 * dpi_scale), int(scr_h * 0.90))
+            win_h = min(int(870 * dpi_scale), int(scr_h * 0.92))
             min_w = min(int(700 * dpi_scale), win_w)
-            min_h = min(int(680 * dpi_scale), win_h)
+            min_h = min(int(740 * dpi_scale), win_h)
             pos_x = max(0, (scr_w - win_w) // 2)
             pos_y = max(0, (scr_h - win_h) // 2 - 16)
             self.root.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
@@ -953,6 +953,68 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._btn_guard_toggle.pack(side="right")
             self._all_buttons.append(self._btn_guard_toggle)
 
+            # ── Блок Google Flow ─────────────────────────────────────────────
+            tk.Label(
+                body, text="GOOGLE FLOW (FLOW.GOOGLE.COM)", bg=THEME["bg"], fg=THEME["text_muted"], font=fonts["section"]
+            ).pack(anchor="w", pady=(10, 5))
+
+            flow_border = tk.Frame(body, bg=THEME["border"], padx=1, pady=1)
+            flow_border.pack(fill="x")
+            flow_card = tk.Frame(flow_border, bg=THEME["surface"], padx=14, pady=8)
+            flow_card.pack(fill="x")
+
+            f_top = tk.Frame(flow_card, bg=THEME["surface"])
+            f_top.pack(fill="x")
+            f_title_left = tk.Frame(f_top, bg=THEME["surface"])
+            f_title_left.pack(side="left")
+            tk.Label(
+                f_title_left, text="DePatch · Google Flow", bg=THEME["surface"], fg=THEME["text"], font=fonts["card_title"]
+            ).pack(side="left")
+            tk.Label(
+                f_title_left,
+                text="Расширение",
+                bg=THEME["tag_bg"],
+                fg=THEME["tag_text"],
+                font=fonts["small"],
+                padx=6,
+                pady=1,
+            ).pack(side="left", padx=(8, 0))
+            self._flow_status_lbl = tk.Label(
+                f_top, text="...", bg=THEME["surface"], fg=THEME["text_sec"], font=fonts["body"]
+            )
+            self._flow_status_lbl.pack(side="right")
+
+            f_bottom = tk.Frame(flow_card, bg=THEME["surface"])
+            f_bottom.pack(fill="x", pady=(5, 0))
+            tk.Label(
+                f_bottom,
+                text="Снимает региональный блок в Chrome и передаёт логи патча в Умные логи.",
+                bg=THEME["surface"],
+                fg=THEME["text_sec"],
+                font=fonts["small"],
+            ).pack(side="left", fill="x", expand=True)
+
+            f_btns = tk.Frame(f_bottom, bg=THEME["surface"])
+            f_btns.pack(side="right", padx=(12, 0))
+            self._btn_flow_check = FlatButton(
+                f_btns, "Сеть", command=self._on_flow_check, variant="secondary", padx=10, pady=3
+            )
+            self._btn_flow_check.pack(side="right", padx=(6, 0))
+            self._all_buttons.append(self._btn_flow_check)
+
+            self._btn_flow_open = FlatButton(
+                f_btns, "Открыть Flow", command=self._on_flow_open_site, variant="secondary", padx=10, pady=3
+            )
+            self._btn_flow_open.pack(side="right", padx=(6, 0))
+            self._all_buttons.append(self._btn_flow_open)
+
+            self._btn_flow_install = FlatButton(
+                f_btns, "Подключить", command=self._on_flow_install, variant="primary", padx=10, pady=3
+            )
+            self._btn_flow_install.pack(side="right")
+            self._all_buttons.append(self._btn_flow_install)
+            self._refresh_flow_status()
+
             # ── Компактный журнал и умная диагностика ───────────────────────
             log_head = tk.Frame(body, bg=THEME["bg"])
             log_head.pack(fill="x", pady=(10, 4))
@@ -1153,6 +1215,11 @@ def run_gui(skip_update_check=False, _test_hook=None):
             threading.Thread(target=_worker, daemon=True).start()
 
         def _collect_state(self):
+            try:
+                from patcher.flow import sync_chrome_flow_logs
+                sync_chrome_flow_logs(append_guard_log)
+            except Exception:
+                pass
             return {
                 "targets": discover_all(),
                 "guard": get_autostart_status(),
@@ -1793,6 +1860,262 @@ def run_gui(skip_update_check=False, _test_hook=None):
             action_lbl = "Отключение авто-защиты..." if enabled else "Включение авто-защиты..."
             self._run_async(action_lbl, _work, _done)
 
+        def _refresh_flow_status(self):
+            try:
+                from patcher.flow import get_flow_extension_status
+                st = get_flow_extension_status()
+                br = st.get("browser") or {}
+                if br.get("connected") and br.get("enabled"):
+                    bname = br.get("browser") or "Chrome"
+                    if st.get("needs_update"):
+                        self._flow_status_lbl.configure(
+                            text=f"Обнови в {bname} (v{st['installed_version']} → v{st['bundled_version']})",
+                            fg=THEME["warn"],
+                        )
+                        self._btn_flow_install.set_text("Обновить")
+                        self._btn_flow_install.set_variant("primary")
+                    else:
+                        self._flow_status_lbl.configure(
+                            text=f"Подключено в {bname} (v{st['installed_version']})", fg=THEME["ok"]
+                        )
+                        self._btn_flow_install.set_text("Обновить")
+                        self._btn_flow_install.set_variant("secondary")
+                elif br.get("connected"):
+                    bname = br.get("browser") or "Chrome"
+                    self._flow_status_lbl.configure(
+                        text=f"Выключено в {bname}", fg=THEME["warn"]
+                    )
+                    self._btn_flow_install.set_text("Подключить")
+                    self._btn_flow_install.set_variant("primary")
+                elif st["installed"]:
+                    self._flow_status_lbl.configure(
+                        text=f"Готово (подключи в Chrome · v{st['installed_version']})", fg=THEME["warn"]
+                    )
+                    self._btn_flow_install.set_text("Подключить")
+                    self._btn_flow_install.set_variant("primary")
+                else:
+                    self._flow_status_lbl.configure(text="Не подключено", fg=THEME["text_sec"])
+                    self._btn_flow_install.set_text("Подключить")
+                    self._btn_flow_install.set_variant("primary")
+            except Exception:
+                self._flow_status_lbl.configure(text="Ошибка", fg=THEME["err"])
+
+        def _copy_flow_path(self, ext_path):
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(ext_path)
+                self.root.update_idletasks()
+            except Exception:
+                pass
+
+        def _show_flow_connect_dialog(self, ext_path):
+            dlg = tk.Toplevel(self.root)
+            dlg.title("DePatch — Подключение к Chrome")
+            dlg.configure(bg=THEME["bg"])
+            dlg.resizable(False, False)
+            dlg.transient(self.root)
+            dlg.grab_set()
+
+            wrap = tk.Frame(dlg, bg=THEME["bg"], padx=20, pady=16)
+            wrap.pack(fill="both", expand=True)
+
+            tk.Label(
+                wrap,
+                text="Как подключить расширение DePatch — Google Flow",
+                bg=THEME["bg"],
+                fg=THEME["text"],
+                font=fonts["card_title"],
+            ).pack(anchor="w")
+
+            path_card = tk.Frame(
+                wrap,
+                bg=THEME["surface"],
+                highlightbackground=THEME["border"],
+                highlightthickness=1,
+                padx=12,
+                pady=8,
+            )
+            path_card.pack(fill="x", pady=(10, 10))
+
+            tk.Label(
+                path_card,
+                text="Путь к расширению (уже скопирован в буфер обмена):",
+                bg=THEME["surface"],
+                fg=THEME["text_sec"],
+                font=fonts["small"],
+            ).pack(anchor="w")
+
+            p_row = tk.Frame(path_card, bg=THEME["surface"])
+            p_row.pack(fill="x", pady=(5, 0))
+            tk.Label(
+                p_row,
+                text=ext_path,
+                bg=THEME["surface_alt"],
+                fg=THEME["ok"],
+                font=fonts["small"],
+                padx=8,
+                pady=4,
+            ).pack(side="left", fill="x", expand=True)
+
+            def _copy_dir():
+                self._copy_flow_path(ext_path)
+                b_copy_dir.set_text("Скопировано!")
+
+            b_copy_dir = FlatButton(
+                p_row, "Скопировать путь", command=_copy_dir, variant="primary", padx=12, pady=4
+            )
+            b_copy_dir.pack(side="right", padx=(10, 0))
+
+            steps_card = tk.Frame(
+                wrap,
+                bg=THEME["surface"],
+                highlightbackground=THEME["border"],
+                highlightthickness=1,
+                padx=12,
+                pady=10,
+            )
+            steps_card.pack(fill="x")
+
+            paste_key = "Cmd+V" if sys.platform == "darwin" else "Ctrl+V"
+            steps_lines = [
+                "1. Скопируй путь выше (он уже в буфере обмена).",
+                "2. Зайди в Расширения в браузере (⋮ → Расширения → Управление расширениями).",
+                "3. Включи «Режим разработчика» (переключатель справа сверху).",
+                f"4. Нажми «Загрузить распакованное расширение», вставь путь ({paste_key}) и нажми Enter.",
+                "5. В панели расширений появится «DePatch — Google Flow» — нажми на него и открой Flow.",
+            ]
+            for idx, line in enumerate(steps_lines):
+                tk.Label(
+                    steps_card,
+                    text=line,
+                    bg=THEME["surface"],
+                    fg=THEME["text"],
+                    font=fonts["body"],
+                    justify="left",
+                    wraplength=580,
+                ).pack(anchor="w", pady=(0 if idx == 0 else 4, 0))
+
+            live_lbl = tk.Label(
+                wrap,
+                text="Ожидание подключения расширения в браузере...",
+                bg=THEME["bg"],
+                fg=THEME["warn"],
+                font=fonts["small"],
+            )
+            live_lbl.pack(anchor="w", pady=(10, 8))
+
+            btns = tk.Frame(wrap, bg=THEME["bg"])
+            btns.pack(fill="x")
+
+            poll_state = {"after_id": None, "closed": False}
+
+            def _poll_attach():
+                if poll_state["closed"]:
+                    return
+                try:
+                    from patcher.flow import get_browser_flow_status
+                    br = get_browser_flow_status()
+                    if br.get("connected"):
+                        bname = br.get("browser") or "Chrome"
+                        live_lbl.configure(
+                            text=f"✓ Расширение подключено в {bname}! Открой его в панели расширений и перейди на flow.google.com.",
+                            fg=THEME["ok"],
+                        )
+                        self._refresh_flow_status()
+                except Exception:
+                    pass
+                if not poll_state["closed"]:
+                    poll_state["after_id"] = dlg.after(1000, _poll_attach)
+
+            def _close_dlg():
+                poll_state["closed"] = True
+                if poll_state["after_id"] is not None:
+                    try:
+                        dlg.after_cancel(poll_state["after_id"])
+                    except Exception:
+                        pass
+                self._dialog_open = False
+                self._refresh_flow_status()
+                dlg.destroy()
+
+            b_close = FlatButton(btns, "Готово", command=_close_dlg, variant="secondary", padx=14, pady=4)
+            b_close.pack(side="right")
+
+            self._copy_flow_path(ext_path)
+
+            dlg.protocol("WM_DELETE_WINDOW", _close_dlg)
+            _apply_windows_dark_titlebar(dlg)
+            dlg.update_idletasks()
+            dw, dh = 640, 355
+            rx = self.root.winfo_rootx()
+            ry = self.root.winfo_rooty()
+            rw = self.root.winfo_width() or 790
+            rh = self.root.winfo_height() or 870
+            dlg.geometry(f"{dw}x{dh}+{max(0, rx + (rw - dw) // 2)}+{max(0, ry + (rh - dh) // 2)}")
+            self._dialog_open = True
+            poll_state["after_id"] = dlg.after(1000, _poll_attach)
+            self.root.wait_window(dlg)
+
+        def _on_flow_install(self):
+            if not self._can_start_action():
+                return
+            try:
+                from patcher.flow import install_flow_extension
+                st = install_flow_extension()
+                ext_path = st["installed_path"]
+                self._copy_flow_path(ext_path)
+                self._refresh_flow_status()
+                append_guard_log(f"[DePatch · Flow] Файлы v{st['installed_version']} установлены -> {ext_path}")
+                self._render_state(self._collect_state())
+                br = st.get("browser") or {}
+                if br.get("connected"):
+                    bname = br.get("browser") or "Chrome"
+                    self._set_status(
+                        f"DePatch Flow v{st['installed_version']} обновлён ({bname}). Обнови расширение/вкладку flow.google.com.",
+                        THEME["ok"],
+                    )
+                else:
+                    self._set_status("Путь скопирован в буфер — подключи в chrome://extensions.", THEME["ok"])
+                    if _test_hook is None:
+                        self._show_flow_connect_dialog(ext_path)
+            except Exception as exc:
+                append_guard_log(f"[DePatch · Flow] Ошибка установки: {exc}")
+                self._set_status(f"Ошибка установки Flow: {exc}", THEME["err"])
+
+        def _on_flow_open_site(self):
+            try:
+                webbrowser.open("https://flow.google.com/")
+                append_guard_log("[DePatch · Flow] Открыт https://flow.google.com/")
+                self._render_state(self._collect_state())
+            except Exception as exc:
+                append_guard_log(f"[DePatch · Flow] Не удалось открыть сайт: {exc}")
+                self._set_status(f"Ошибка: {exc}", THEME["err"])
+
+        def _on_flow_check(self):
+            if not self._can_start_action():
+                return
+
+            def _work():
+                from patcher.flow import check_flow_domains, sync_chrome_flow_logs
+                sync_chrome_flow_logs(append_guard_log)
+                results = check_flow_domains()
+                for item in results:
+                    ok = f"OK ({item['ip']})" if item["tcp_443_ok"] else f"FAIL ({item['error']})"
+                    append_guard_log(f"[DePatch · Flow · Сеть] {item['domain']} -> {ok}")
+                return results, self._collect_state()
+
+            def _done(payload):
+                results, st = payload
+                self._render_state(st)
+                all_ok = all(r.get("tcp_443_ok") for r in results)
+                if all_ok:
+                    self._set_status("Все домены Google Flow доступны (DNS + TCP:443 OK).", THEME["ok"])
+                else:
+                    failed = ", ".join(r["domain"] for r in results if not r.get("tcp_443_ok"))
+                    self._set_status(f"Недоступны домены Flow: {failed}", THEME["warn"])
+
+            self._run_async("Проверка доменов Google Flow...", _work, _done)
+
         def _on_guard_once(self):
             if not self._can_start_action():
                 return
@@ -2115,6 +2438,16 @@ def run_gui(skip_update_check=False, _test_hook=None):
             self._log_poll_after_id = None
             if not self._ui_alive():
                 return
+            try:
+                from patcher.flow import get_browser_flow_status, sync_chrome_flow_logs
+                synced = sync_chrome_flow_logs(append_guard_log)
+                br = get_browser_flow_status()
+                br_sig = (bool(br.get("connected")), bool(br.get("enabled")), br.get("browser"))
+                if synced > 0 or br_sig != getattr(self, "_last_flow_browser_sig", None):
+                    self._last_flow_browser_sig = br_sig
+                    self._refresh_flow_status()
+            except Exception:
+                pass
             try:
                 log_path = os.path.join(get_state_dir(), "guard.log")
                 sig = None

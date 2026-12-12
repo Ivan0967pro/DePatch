@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="ru" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; object-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none';">
+<title>DePatch — Google Flow</title>
+<link rel="stylesheet" href="panel.css">
+</head>
+<body>
+<main class="dp-wrap">
+  <header class="dp-head">
+    <div class="dp-brand">
+      <div class="dp-title-row">
+        <span class="dp-title">DePatch</span>
+        <span class="dp-sub-badge">Google Flow</span>
+        <span class="dp-ver">v1.5.0</span>
+      </div>
+      <div class="dp-subtitle">Снятие региональных ограничений</div>
+    </div>
+    <div class="dp-head-actions">
+      <button id="copy-logs-btn" class="dp-icon-btn" type="button" title="Скопировать журнал">Копия</button>
+      <a href="info.html" target="_blank" rel="noopener noreferrer" class="dp-icon-btn" title="Справка">?</a>
+    </div>
+  </header>
+
+  <section id="status-card" class="dp-card" data-state="idle">
+    <div class="dp-card-top">
+      <div class="dp-status-left">
+        <span id="status-dot" class="dp-dot"></span>
+        <span id="status-title" class="dp-card-title">Проверка...</span>
+      </div>
+      <label class="dp-switch" title="Включить или выключить перехват">
+        <input id="toggle-chk" type="checkbox" disabled>
+        <span class="dp-slider"></span>
+      </label>
+    </div>
+    <div id="status-desc" class="dp-card-desc">Ожидание данных вкладки...</div>
+    <div class="dp-meta-row">
+      <span id="spec-pill" class="dp-tag">Схема v2 · cPZSdc</span>
+      <span id="status-badge" class="dp-badge">СТАРТ</span>
+    </div>
+  </section>
+
+  <div id="error-box" class="dp-error" hidden>
+    <span id="error-text"></span>
+  </div>
+
+  <div class="dp-actions">
+    <button id="open-btn" class="dp-btn dp-btn-primary" type="button">Открыть Flow</button>
+    <button id="reload-btn" class="dp-btn dp-btn-secondary" type="button">Обновить вкладку</button>
+  </div>
+
+  <section class="dp-log-section">
+    <div class="dp-log-head">
+      <span class="dp-section-lbl">ЖИВОЙ ЖУРНАЛ CHROME</span>
+      <button id="clear-logs-btn" class="dp-link-btn" type="button">Очистить</button>
+    </div>
+    <div id="log-list" class="dp-log-box">
+      <div class="dp-log-empty">Событий пока нет — открой flow.google.com</div>
+    </div>
+  </section>
+
+  <footer class="dp-footer">
+    <span>Локальный режим · без телеметрии</span>
+    <a href="https://github.com/Ivan0967pro/DePatch" target="_blank" rel="noopener noreferrer" class="dp-footer-link">GitHub · DePatch</a>
+  </footer>
+</main>
+<script src="panel.js"></script>
+</body>
+</html>

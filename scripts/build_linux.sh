@@ -48,6 +48,7 @@ cd "$SRC_DIR"
     --onefile \
     --icon=icon.ico \
     --add-data "icon.ico:." \
+    --add-data "patcher/flow/extension:patcher/flow/extension" \
     --name="$OUTPUT_NAME" \
     --noupx \
     --hidden-import=tkinter \

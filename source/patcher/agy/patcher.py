@@ -39,12 +39,7 @@ from patcher.utils.binary import (
     inspect_binary_layout,
 )
 from patcher.manager.patcher import (
-    MANAGER_GATE_X64,
-    MANAGER_GATE_X64_DISP32,
-    MANAGER_GATE_ARM64,
-    MANAGER_GATE_ARM64_WIDE,
-    ONBOARD_GATE_X64,
-    ONBOARD_GATE_ARM64,
+    _ALL_MANAGER_CONCRETE_GATES,
     resolve_manager_gates,
 )
 
@@ -203,19 +198,16 @@ ALL_GATES = [
 ]
 
 _ALL_AGY_CONCRETE_GATES = {
-    g.desc: g
-    for g in (
-        CLI_GATE_X64,
-        CLI_GATE_ARM64,
-        CLI_GATE_ARM64_W2,
-        CLI_GATE_ARM64_W4,
-        MANAGER_GATE_X64,
-        MANAGER_GATE_X64_DISP32,
-        MANAGER_GATE_ARM64,
-        MANAGER_GATE_ARM64_WIDE,
-        ONBOARD_GATE_X64,
-        ONBOARD_GATE_ARM64,
-    )
+    **_ALL_MANAGER_CONCRETE_GATES,
+    **{
+        g.desc: g
+        for g in (
+            CLI_GATE_X64,
+            CLI_GATE_ARM64,
+            CLI_GATE_ARM64_W2,
+            CLI_GATE_ARM64_W4,
+        )
+    },
 }
 
 

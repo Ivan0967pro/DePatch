@@ -1,0 +1,65 @@
+{
+  "manifest_version": 3,
+  "name": "DePatch — Google Flow",
+  "version": "1.6.0",
+  "minimum_chrome_version": "111",
+  "description": "Локальное снятие региональных ограничений на flow.google.com от DePatch с передачей логов в панель.",
+  "homepage_url": "https://github.com/Ivan0967pro/DePatch",
+  "permissions": [
+    "scripting",
+    "tabs",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://flow.google.com/*"
+  ],
+  "background": {
+    "service_worker": "app.js"
+  },
+  "action": {
+    "default_title": "DePatch · Google Flow",
+    "default_popup": "panel.html",
+    "default_icon": {
+      "16": "assets/icon-16.png",
+      "32": "assets/icon-32.png",
+      "48": "assets/icon-48.png",
+      "128": "assets/icon-128.png"
+    }
+  },
+  "icons": {
+    "16": "assets/icon-16.png",
+    "32": "assets/icon-32.png",
+    "48": "assets/icon-48.png",
+    "128": "assets/icon-128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://flow.google.com/*"
+      ],
+      "js": [
+        "link.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://flow.google.com/*"
+      ],
+      "js": [
+        "stat.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "ota-spec.json"
+      ],
+      "matches": [
+        "https://flow.google.com/*"
+      ]
+    }
+  ]
+}

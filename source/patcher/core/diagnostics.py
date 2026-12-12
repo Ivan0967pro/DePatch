@@ -1253,7 +1253,7 @@ def _is_benign_ls_noise(src_file, body):
         return True
     if "you are not logged into antigravity" in low_body:
         return True
-    if "play.googleapis.com/log" in low_body:
+    if "play.googleapis.com/log" in low_body or "clearcut responded with http code:" in low_body:
         return True
     if "falling back to ccpa" in low_body:
         return True
@@ -2769,6 +2769,23 @@ def build_diagnostic_report(analysis=None, trigger_reason="", extra_notes=None):
         lines.append("--- 10b. ЛОГ САМООБНОВЛЕНИЯ (~/.depatch/update_apply.log) ---")
         for ln in (analysis.get("update_apply_logs") or [])[-15:]:
             lines.append(f"  {ln}")
+
+    try:
+        from patcher.flow import get_flow_extension_status, read_chrome_flow_logs
+        fst = get_flow_extension_status()
+        fbr = fst.get("browser") or {}
+        lines.append("")
+        lines.append("--- 10c. GOOGLE FLOW (РАСШИРЕНИЕ БРАУЗЕРА) ---")
+        lines.append(
+            f"  Распаковано: {fst.get('installed')} (v{fst.get('installed_version')}) | "
+            f"Браузер: {fbr.get('browser') or 'нет'} | Подключено: {fbr.get('connected')} | "
+            f"Включено: {fbr.get('enabled')}"
+        )
+        flogs = read_chrome_flow_logs(limit=10)
+        for fl in flogs:
+            lines.append(f"  [{fl.get('code', 'FLOW')}] {fl.get('msg', '')}")
+    except Exception:
+        pass
 
     if extra_notes:
         lines.append("")

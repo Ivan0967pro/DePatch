@@ -595,6 +595,19 @@ def run_watch_launch():
 
 def run_cli(cli_args=None, skip_update_check=None):
     effective_args = sys.argv[1:] if cli_args is None else list(cli_args)
+    if "--flow-install" in effective_args:
+        from .flow import install_flow_extension
+        status = install_flow_extension()
+        print(f"FlowPass {status['installed_version']} installed to: {status['installed_path']}")
+        return
+    if "--flow-check" in effective_args:
+        from .flow import check_flow_domains, get_flow_extension_status
+        st = get_flow_extension_status()
+        print(f"FlowPass installed: {st['installed']} (version={st['installed_version']}, path={st['installed_path']})")
+        for item in check_flow_domains():
+            ok = "OK" if item["tcp_443_ok"] else f"FAIL ({item['error']})"
+            print(f"  {item['domain']} -> DNS={item['dns_ok']} ({item['ip']}), TCP:443={ok}")
+        return
     ensure_guard_enabled_by_default()
     manager_path, main_js_path, agy_path, vscode_path, vscode_agy_path, searched = _discover_targets(cli_args=effective_args)
 

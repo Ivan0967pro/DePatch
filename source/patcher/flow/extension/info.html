@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>DePatch — Google Flow · Справка</title>
+<style>
+  body {
+    margin: 0;
+    background: #141416;
+    color: #ededf0;
+    font-family: "Segoe UI", system-ui, sans-serif;
+    font-size: 14px;
+    line-height: 1.55;
+    padding: 32px 20px;
+  }
+  .box {
+    max-width: 680px;
+    margin: 0 auto;
+    background: #1c1c20;
+    border: 1px solid #2a2a32;
+    border-radius: 6px;
+    padding: 24px;
+  }
+  h1 { margin: 0 0 8px; font-size: 20px; }
+  .sub { color: #9c9ca8; margin: 0 0 20px; }
+  h2 { font-size: 15px; margin: 18px 0 8px; color: #8ab4f8; }
+  ul { margin: 0; padding-left: 20px; color: #c4c4cf; }
+  li { margin-bottom: 6px; }
+  a { color: #5896ff; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+  <div class="box">
+    <h1>DePatch — Google Flow (v1.5.0)</h1>
+    <p class="sub">Локальное расширение для снятия региональной блокировки на flow.google.com без телеметрии и сторонних серверов.</p>
+
+    <h2>Как это работает</h2>
+    <ul>
+      <li>На этапе <code>document_start</code> в контексте страницы перехватываются ответы <code>batchexecute</code> (<code>cPZSdc</code>).</li>
+      <li>Флаги региональной доступности корректируются в памяти, а навигация на <code>/unsupported-country</code> блокируется.</li>
+      <li>Все события перехвата сохраняются локально и отображаются в журнале расширения и в «Умных логах» программы <strong>DePatch</strong>.</li>
+    </ul>
+
+    <h2>Ссылки проекта</h2>
+    <ul>
+      <li>Репозиторий и обновления: <a href="https://github.com/Ivan0967pro/DePatch" target="_blank" rel="noopener noreferrer">github.com/Ivan0967pro/DePatch</a></li>
+    </ul>
+  </div>
+</body>
+</html>

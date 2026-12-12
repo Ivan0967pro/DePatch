@@ -10,7 +10,7 @@ a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[('icon.ico', '.')],
+    datas=[('icon.ico', '.'), ('patcher/flow/extension', 'patcher/flow/extension')],
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

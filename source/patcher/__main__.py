@@ -38,6 +38,8 @@ _KNOWN_CLI_FLAGS = {
     "--clean-hosts",
     "--guard",
     "--guard-once",
+    "--flow-install",
+    "--flow-check",
     "--uninstall",
     "--no-color",
     "--skip-update-check",
@@ -219,6 +221,25 @@ def _run_main_inner(argv):
         err(f"Неизвестный параметр: {unknown_flags[0]}")
         hint("Используйте --help для просмотра списка поддерживаемых параметров.")
         return 2
+
+    if "--flow-install" in argv:
+        _attach_windows_console(allocate_if_missing=False)
+        setup_console(no_color=no_color)
+        from patcher.flow import install_flow_extension
+        status = install_flow_extension()
+        safe_print(f"FlowPass {status['installed_version']} installed to: {status['installed_path']}")
+        return 0
+
+    if "--flow-check" in argv:
+        _attach_windows_console(allocate_if_missing=False)
+        setup_console(no_color=no_color)
+        from patcher.flow import check_flow_domains, get_flow_extension_status
+        st = get_flow_extension_status()
+        safe_print(f"FlowPass installed: {st['installed']} (version={st['installed_version']}, path={st['installed_path']})")
+        for item in check_flow_domains():
+            ok = "OK" if item["tcp_443_ok"] else f"FAIL ({item['error']})"
+            safe_print(f"  {item['domain']} -> DNS={item['dns_ok']} ({item['ip']}), TCP:443={ok}")
+        return 0
 
     if "--guard" in argv:
         ensure_std_streams()

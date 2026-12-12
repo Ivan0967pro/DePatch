@@ -119,6 +119,9 @@ def collect_uninstall_paths(current_exe=None):
                 for p in glob.glob(os.path.join(esc_dl, pat)):
                     if _is_regular_or_link(p) and _MACOS_DEPATCH_BIN_RE.match(os.path.basename(p)):
                         binaries.append(os.path.abspath(p))
+        mac_support_dir = os.path.join(home, "Library", "Application Support", "DePatch")
+        if os.path.isdir(mac_support_dir):
+            dirs_to_remove.append(mac_support_dir)
     else:
         shortcuts.extend([
             os.path.join(home, ".local", "share", "applications", "depatch.desktop"),
@@ -132,6 +135,12 @@ def collect_uninstall_paths(current_exe=None):
                 for p in glob.glob(os.path.join(esc_dl, pat)):
                     if _is_regular_or_link(p) and _LINUX_DEPATCH_BIN_RE.match(os.path.basename(p)):
                         binaries.append(os.path.abspath(p))
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        if hasattr(os, "getuid") and os.getuid() == 0 and os.environ.get("SUDO_USER") and xdg and xdg.startswith("/root"):
+            xdg = ""
+        linux_cfg_dir = os.path.join(xdg or os.path.join(home, ".config"), "depatch")
+        if os.path.isdir(linux_cfg_dir):
+            dirs_to_remove.append(linux_cfg_dir)
 
     if cur and (frozen or bool(current_exe)) and os.path.isfile(cur):
         binaries.append(cur)

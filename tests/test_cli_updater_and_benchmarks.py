@@ -301,6 +301,7 @@ class TestAdminAndUpdaterSecurity(unittest.TestCase):
 
             with (
                 mock.patch.dict(os.environ, {"_PYI_PARENT_PROCESS_LEVEL": "1", "_MEIPASS": fake_mei}, clear=False),
+                mock.patch.object(update_utils, "_windows_update_log_path", return_value=str(Path(tmp) / "update_apply.log")),
                 mock.patch.object(update_utils, "sync_desktop_shortcuts") as mock_sync,
                 mock.patch.object(update_utils.subprocess, "Popen", side_effect=_fake_inplace_popen),
             ):

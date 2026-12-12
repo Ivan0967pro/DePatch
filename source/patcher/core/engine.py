@@ -116,7 +116,7 @@ TARGET_ORDER = ("manager", "ide", "agy", "vscode")
 # Кэш результатов сканирования бинарей/JS по (kind, abspath, size, mtime_ns) для мгновенного повторного опроса
 _SCAN_CACHE = {}
 _SCAN_CACHE_LOCK = threading.Lock()
-_DISK_CACHE_SCHEMA = 2
+_DISK_CACHE_SCHEMA = 3
 _DISK_SCAN_CACHE_MEM = {"sig": None, "entries": {}}
 
 

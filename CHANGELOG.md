@@ -5,6 +5,22 @@
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-12
+
+### Added & Improved
+- **Полная поддержка Antigravity 2.0 `v2.40.0+` (5-гейтовый движок x64, Windows / Linux / macOS + SSH Host):**
+  - Добавлены новые гейты для обновлённой схемы авторизации `v2.40.0`: `ONBOARD_GATE_X64_JE` (+ вариант `no-nop` для Linux/macOS x64 — 4-байтный `nop` перед `call OnboardUser` и инвертированный `je` → `jmp`), `UNIFIED_LOGIN_GATE_X64` (`authclient.unifiedLoginEnabled` возвращает `false` по умолчанию при незаданной `AGY_UNIFIED_LOGIN`), `FREE_TIER_GATE_X64` (`authclient.checkFreeTierEligibility` возвращает `nil` сразу для всех 3 точек: `ValidateConsumerPlan`, `ValidateAndOnboardAccount`, `discoverPlanSourcesWithBusinessCtx.func3`) и `CONSUMER_ONBOARD_GATE_X64` (+ `no-nop` — обход `OnboardUser` в `ValidateConsumerPlan`).
+  - Все новые x64-гейты продублированы во встроенном удалённом ELF64-патчере `SSH-хост` (`manager/remote_patcher.py`), а словарь `_ALL_AGY_CONCRETE_GATES` в `agy/patcher.py` теперь автоматически наследует `_ALL_MANAGER_CONCRETE_GATES`.
+  - Повышена схема дискового кэша сканирования `_DISK_CACHE_SCHEMA` (`2` → `3`), чтобы старые 1-гейтовые записи `scan_cache.json` от `v1.5.0` автоматически пересканировались при обновлении до `v1.6.0`.
+- **Интеграция расширения Google Flow (`flow.google.com`) в DePatch (`patcher/flow/`, GUI, CLI и Умные логи):**
+  - Встроенное локальное расширение **DePatch — Google Flow** (`patcher/flow/extension`, без внешних запросов) упаковано во все сборки Windows, Linux и macOS (`build_windows.ps1`, `build_linux.sh`, `build_macos.sh`, `.github/workflows/build-python.yml`, `DePatch_Windows_x64.spec`).
+  - Добавлена карточка **Google Flow** в GUI (установка/обновление в 1 клик, диалог подключения с авто-детектом Chrome/Edge/Brave, индикатор доступного обновления расширения, проверка доменов DNS/TCP:443 и живой мост логов из LevelDB WAL браузера в Умные логи и секцию `10c` диагностического отчёта), а также CLI-флаги `--flow-install` и `--flow-check`.
+  - Кроссплатформенная поддержка Flow для Windows, Linux и macOS: определение реального домашнего каталога (`get_real_user_home()`) и прав файлов (`fix_posix_permissions()`) при работе под `sudo`, поддержка `open -a` для Chrome/Edge/Brave/Chromium на macOS, хранение курсора в `get_state_dir()` и очистка каталогов расширения в `core/uninstall.py`.
+
+### Fixed
+- В `core/diagnostics.py` отфильтрован сетевой шум `clearcut responded with http code:` в логах `language_server`.
+- Устранён линт-дефект `F541` в `gui/app.py` и изолирована запись `update_apply.log` в юнит-тестах самообновления.
+
 ## [1.5.0] - 2026-12-08
 
 ### Added & Improved
@@ -282,7 +298,8 @@
 ### Added
 - Кроссплатформенные лаунчеры (`run_windows.bat`, `run_ubuntu.sh`, `run_linux.sh`, `run_macos.command`), набор юнит-тестов и GitHub Actions CI/CD для Windows, Linux и macOS.
 
-[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/Ivan0967pro/DePatch/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/Ivan0967pro/DePatch/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/Ivan0967pro/DePatch/compare/v1.2.0...v1.5.0
 [1.2.0]: https://github.com/Ivan0967pro/DePatch/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/Ivan0967pro/DePatch/compare/v1.0.3...v1.1.0

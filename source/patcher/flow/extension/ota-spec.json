@@ -1,0 +1,20 @@
+{
+  "version": "1.6.0",
+  "localOnly": true,
+  "spec": {
+    "v": 2,
+    "origin": "https://flow.google.com",
+    "path": "/_/AiSandboxAngularFrontend/data/batchexecute",
+    "rpcids": ["cPZSdc"],
+    "tag": "wrb.fr",
+    "flagIndex": 30,
+    "rules": {
+      "30": true,
+      "31": true
+    },
+    "minLength": 32
+  },
+  "minExtensionVersion": "1.3.0",
+  "releaseUrl": "https://github.com/Ivan0967pro/DePatch/releases/latest",
+  "changelog": "Локальная сборка DePatch v1.6.0: поддержка нескольких rpcids/rules и мост логов без внешних запросов."
+}

@@ -206,6 +206,25 @@ ONBOARD_GATE_X64 = Gate(
     desc="onboardUser bypass (x64)",
 )
 
+# Gate 2 (x64, v2.40.0+): ValidateAndOnboardAccount — перед call OnboardUser добавлен 4-байтный
+# `nop dword ptr [rax]` (0f 1f 40 00) и инвертирован переход: `je ok` (74 xx) вместо `jne err` (75 xx).
+# Заменяем `je` (74) на безусловный `jmp` (eb). Вариант без NOP покрывает сборки Linux/macOS x64.
+ONBOARD_GATE_X64_JE = Gate(
+    rb"\xbe\x09\x00\x00\x00\x45\x31\xc0\x45\x31\xc9\x0f\x1f\x40\x00\xe8....\x48\x85\xdb\x74.",
+    rb"\xbe\x09\x00\x00\x00\x45\x31\xc0\x45\x31\xc9\x0f\x1f\x40\x00\xe8....\x48\x85\xdb\xeb.",
+    b"\xeb",
+    offset=23,
+    desc="onboardUser bypass (x64, je->jmp)",
+)
+
+ONBOARD_GATE_X64_JE_NONOP = Gate(
+    rb"\xbe\x09\x00\x00\x00\x45\x31\xc0\x45\x31\xc9\xe8....\x48\x85\xdb\x74.",
+    rb"\xbe\x09\x00\x00\x00\x45\x31\xc0\x45\x31\xc9\xe8....\x48\x85\xdb\xeb.",
+    b"\xeb",
+    offset=19,
+    desc="onboardUser bypass (x64, je->jmp, no-nop)",
+)
+
 # Gate 2 (arm64): ValidateAndOnboardAccount — skips OnboardUser("free-tier") error on Apple Silicon / ARM64:
 #   mov x4,#9 ; mov x5,xzr ; mov x6,xzr ; bl OnboardUser ; cbnz x1,err ; ldr x0,[sp,#...]
 #   -> replace 4-byte `cbnz x1,err` with `nop` (1f 20 03 d5).
@@ -219,8 +238,62 @@ ONBOARD_GATE_ARM64 = Gate(
 
 ONBOARD_GATE = MultiGate(
     ONBOARD_GATE_X64,
+    ONBOARD_GATE_X64_JE,
+    ONBOARD_GATE_X64_JE_NONOP,
     ONBOARD_GATE_ARM64,
     desc="onboardUser bypass",
+)
+
+# Gate 3 (x64, v2.40.0+): authclient.unifiedLoginEnabled(defaultVal bool) — в v2.40.0 при не заданной
+# AGY_UNIFIED_LOGIN возвращает defaultVal=true (movzx eax, byte ptr [rsp+0x20]).
+# Заменяем fallback на `xor eax, eax ; nop ; nop ; nop`, возвращая поведение v2.39.0 (unified=false).
+UNIFIED_LOGIN_GATE_X64 = Gate(
+    rb"\x81\x38\x74\x72\x75\x65\x75\x07\xb8\x01\x00\x00\x00\xc9\xc3\x31\xc0\xc9\xc3\x0f\xb6\x44\x24.\xc9\xc3",
+    rb"\x81\x38\x74\x72\x75\x65\x75\x07\xb8\x01\x00\x00\x00\xc9\xc3\x31\xc0\xc9\xc3\x31\xc0\x90\x90\x90\xc9\xc3",
+    b"\x31\xc0\x90\x90\x90",
+    offset=19,
+    desc="unifiedLogin=false (x64)",
+)
+UNIFIED_LOGIN_GATE = MultiGate(
+    UNIFIED_LOGIN_GATE_X64,
+    desc="unifiedLogin=false",
+)
+
+# Gate 4 (x64, v2.40.0+): authclient.checkFreeTierEligibility — общая проверка региона для
+# ValidateConsumerPlan, ValidateAndOnboardAccount и discoverPlanSourcesWithBusinessCtx.func3.
+# Заменяем входную проверку (test rax,rax ; je +0x0a) на немедленный возврат nil (`xor eax,eax ; leave ; ret ; nop`).
+FREE_TIER_GATE_X64 = Gate(
+    rb"\x48\x85\xc0\x74\x0a\x48\x8b\x50\x10\x48\x8b\x70\x18\xeb\x04\x31\xf6\x31\xd2\x31\xff\xeb\x03\x48\xff\xc7\x48\x39\xfe\x7e.\x4c\x8b\x04\xfa\x4d\x85\xc0",
+    rb"\x31\xc0\xc9\xc3\x90\x48\x8b\x50\x10\x48\x8b\x70\x18\xeb\x04\x31\xf6\x31\xd2\x31\xff\xeb\x03\x48\xff\xc7\x48\x39\xfe\x7e.\x4c\x8b\x04\xfa\x4d\x85\xc0",
+    b"\x31\xc0\xc9\xc3\x90",
+    offset=0,
+    desc="freeTierEligibility=ok (x64)",
+)
+FREE_TIER_GATE = MultiGate(
+    FREE_TIER_GATE_X64,
+    desc="freeTierEligibility=ok",
+)
+
+# Gate 5 (x64, v2.40.0+): authclient.ValidateConsumerPlan — обход ошибки OnboardUser("free-tier")
+# в unified-пути (`call OnboardUser ; [nop] ; test rbx,rbx ; jne err ; test rax,rax` -> `nop; nop`).
+CONSUMER_ONBOARD_GATE_X64 = Gate(
+    rb"\xbe\x09\x00\x00\x00\x45\x31\xc0\x45\x31\xc9\xe8....\x90\x48\x85\xdb\x75.\x48\x85\xc0",
+    rb"\xbe\x09\x00\x00\x00\x45\x31\xc0\x45\x31\xc9\xe8....\x90\x48\x85\xdb\x90\x90\x48\x85\xc0",
+    b"\x90\x90",
+    offset=20,
+    desc="onboardConsumer bypass (x64)",
+)
+CONSUMER_ONBOARD_GATE_X64_NONOP = Gate(
+    rb"\xbe\x09\x00\x00\x00\x45\x31\xc0\x45\x31\xc9\xe8....\x48\x85\xdb\x75.\x48\x85\xc0",
+    rb"\xbe\x09\x00\x00\x00\x45\x31\xc0\x45\x31\xc9\xe8....\x48\x85\xdb\x90\x90\x48\x85\xc0",
+    b"\x90\x90",
+    offset=19,
+    desc="onboardConsumer bypass (x64, no-nop)",
+)
+CONSUMER_ONBOARD_GATE = MultiGate(
+    CONSUMER_ONBOARD_GATE_X64,
+    CONSUMER_ONBOARD_GATE_X64_NONOP,
+    desc="onboardConsumer bypass",
 )
 
 
@@ -232,16 +305,33 @@ _ALL_MANAGER_CONCRETE_GATES = {
         MANAGER_GATE_ARM64,
         MANAGER_GATE_ARM64_WIDE,
         ONBOARD_GATE_X64,
+        ONBOARD_GATE_X64_JE,
+        ONBOARD_GATE_X64_JE_NONOP,
         ONBOARD_GATE_ARM64,
+        UNIFIED_LOGIN_GATE_X64,
+        FREE_TIER_GATE_X64,
+        CONSUMER_ONBOARD_GATE_X64,
+        CONSUMER_ONBOARD_GATE_X64_NONOP,
     )
 }
 
 _PRIMARY_FUNC_SUFFIX = b"(*PersonalAuthValidator).Validate"
 _ONBOARD_FUNC_SUFFIX = b"authclient.ValidateAndOnboardAccount"
+_UNIFIED_LOGIN_FUNC_SUFFIX = b"authclient.unifiedLoginEnabled"
+_FREE_TIER_FUNC_SUFFIX = b"authclient.checkFreeTierEligibility"
+_CONSUMER_ONBOARD_FUNC_SUFFIX = b"authclient.ValidateConsumerPlan"
+
+_OPTIONAL_MANAGER_GATES = (
+    (ONBOARD_GATE, _ONBOARD_FUNC_SUFFIX),
+    (UNIFIED_LOGIN_GATE, _UNIFIED_LOGIN_FUNC_SUFFIX),
+    (FREE_TIER_GATE, _FREE_TIER_FUNC_SUFFIX),
+    (CONSUMER_ONBOARD_GATE, _CONSUMER_ONBOARD_FUNC_SUFFIX),
+)
 
 
 def resolve_manager_gates(data):
-    """Находит обязательный гейт hasValidAuth и (если присутствует в сборке) гейт обхода ошибки OnboardUser.
+    """Находит обязательный гейт hasValidAuth и присутствующие в сборке опциональные гейты
+    (обход OnboardUser, отключение unifiedLogin, обход checkFreeTierEligibility и ValidateConsumerPlan).
 
     Сканирует только секции исполняемого кода (.text) с фильтрацией по архитектуре PE/ELF/Mach-O.
     При коллизии сигнатуры (неуникальность в большой сборке) сужает поиск до границ целевой
@@ -256,9 +346,8 @@ def resolve_manager_gates(data):
     def _get_go_ranges(suffix):
         nonlocal go_funcs_cache
         if go_funcs_cache is None:
-            go_funcs_cache = find_go_function_ranges(
-                data, (_PRIMARY_FUNC_SUFFIX, _ONBOARD_FUNC_SUFFIX), layout=layout
-            )
+            suffixes = (_PRIMARY_FUNC_SUFFIX,) + tuple(fn for _, fn in _OPTIONAL_MANAGER_GATES)
+            go_funcs_cache = find_go_function_ranges(data, suffixes, layout=layout)
         return go_funcs_cache.get(suffix) or []
 
     try:
@@ -273,18 +362,19 @@ def resolve_manager_gates(data):
     matches = [(p_kind, p_off, p_gate)]
 
     if not arches or "x64" in arches or "arm64" in arches:
-        try:
-            o_kind, o_off, o_gate = ONBOARD_GATE.resolve(data, layout=layout, ranges=code_ranges)
-            matches.append((o_kind, o_off, o_gate))
-        except LookupError as o_err:
-            if "не уникальна" in str(o_err):
-                fn_ranges = _get_go_ranges(_ONBOARD_FUNC_SUFFIX)
-                if fn_ranges:
-                    try:
-                        o_kind, o_off, o_gate = ONBOARD_GATE.resolve(data, layout=layout, ranges=fn_ranges)
-                        matches.append((o_kind, o_off, o_gate))
-                    except LookupError:
-                        pass
+        for opt_gate, fn_suffix in _OPTIONAL_MANAGER_GATES:
+            try:
+                o_kind, o_off, o_gate = opt_gate.resolve(data, layout=layout, ranges=code_ranges)
+                matches.append((o_kind, o_off, o_gate))
+            except LookupError as o_err:
+                if "не уникальна" in str(o_err):
+                    fn_ranges = _get_go_ranges(fn_suffix)
+                    if fn_ranges:
+                        try:
+                            o_kind, o_off, o_gate = opt_gate.resolve(data, layout=layout, ranges=fn_ranges)
+                            matches.append((o_kind, o_off, o_gate))
+                        except LookupError:
+                            pass
 
     overall = "patched" if all(k == "patched" for k, _, _ in matches) else "unpatched"
     return overall, p_kind, matches
